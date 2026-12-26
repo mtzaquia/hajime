@@ -36,8 +36,10 @@ Map it to localized copy before showing it to the user.
 
 ## Build a local list
 
-The same step ID is emitted as that step changes phase. Keep the latest value
-for each ID when a screen needs to render several sequential or parallel steps.
+For a timeline, keep the latest phase for each step ID. The list below
+keeps the previous attempt visible through teardown until the first event of
+the new attempt arrives. For a list that resets immediately, use the same
+attempt filtering and view identity as the [weighted bar](#show-a-progress-bar).
 
 ```swift
 @State private var attempt: UInt64?
@@ -93,19 +95,84 @@ The stream is nonthrowing. A step failure appears as
 failure leaves the overall state alone. Use `waitUntilReady()` when subsequent
 work must suspend for readiness and receive the original error through `throw`.
 
+## Count steps and identify final phases
+
+`boot.stepCount` counts declared step occurrences, including duplicate names,
+nested steps, background work and steps with `.when` conditions. A builder
+`if` that excludes a step at construction leaves it out of the count.
+The total stays fixed across attempts, even if a failure prevents an attempt
+from reaching every step.
+
+To record final outcomes, filter the existing stream.
+
+```swift
+for await step in boot.progress where step.phase.isTerminal {
+  recordOutcome(id: step.id, attempt: step.attempt, phase: step.phase)
+}
+```
+
+`.skipped`, `.succeeded`, `.failed` and `.cancelled` are terminal. Both
+`.running` and `.continuing` mean work is still in flight. A late subscriber
+can receive a terminal phase during replay. Use the attempt and step ID
+together to avoid counting the same outcome twice across subscriptions.
+
 ## Show a progress bar
 
-The stream has no total. Dividing by the number of rows seen so far can
-show 100% as soon as the first step finishes. Use an indeterminate indicator
-until [readiness](bootstrap.md#observe-initialization) if the goal is to show
-when the app can open.
+Choose weights in the app when steps differ in cost. Here the database
+accounts for 75 of 100 points. The app gives full credit for a skipped
+milestone because no more work is needed for it. It gives no credit for
+failure or cancellation. Background work has no weight in this example.
 
-For a determinate indicator, choose a fixed set of milestones in the app.
-For example, count a unique restore step and a routing step once each when
-they succeed or are skipped. Reset on each `.booting(attempt:)` and ignore
-older events during teardown. Handle failure and cancellation separately.
-A released group can still be active when the app is ready.
+```swift
+import Hajime
+import SwiftUI
 
-For telemetry, [root intervals](diagnostics.md#interpret-a-measurement) expose
-`stepNames.count`. This counts every declaration, including duplicates, skipped
-steps and background work. An early failure can leave some of them unreached.
+struct BootProgressBar: View {
+  let boot: Bootstrap
+  let attempt: UInt64
+
+  private let weights: [String: Double] = [
+    "configuration": 5,
+    "session": 10,
+    "database": 75,
+    "routing": 10,
+  ]
+
+  @State private var completed: Set<String> = []
+
+  var body: some View {
+    let earned = completed.compactMap { weights[$0] }.reduce(0, +)
+    ProgressView(value: earned, total: weights.values.reduce(0, +))
+      .task {
+        for await step in boot.progress where step.attempt == attempt {
+          switch step.phase {
+          case .succeeded, .skipped:
+            completed.insert(step.name)
+          case .running, .continuing, .failed, .cancelled:
+            break
+          }
+        }
+      }
+  }
+}
+```
+
+Show the bar while booting. Give each attempt its own view identity so a
+restart clears the previous result immediately. Filtering by attempt ignores
+late events from the previous run.
+
+```swift
+if case .booting(let attempt) = boot.state {
+  BootProgressBar(boot: boot, attempt: attempt)
+    .id(attempt)
+}
+```
+
+Use a unique name for each weighted milestone and declare it on every run.
+The set makes replay safe and counts each name once. If several steps share
+a name, the first success or skip would earn all its points. For a list of
+individual occurrences, [key by step ID](#build-a-local-list).
+
+Treat the bar as an estimate. Use [bootstrap state](bootstrap.md#observe-initialization)
+to present success, failure or cancellation. Use `waitUntilReady()` to decide
+when dependent work can start.

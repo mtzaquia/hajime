@@ -31,7 +31,8 @@ try await openAccount.run()
 ## Install
 
 Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
-It has no package dependencies. These guides describe **2.0.0-beta.1**.
+It has no package dependencies. The latest prerelease is **2.0.0-beta.1**.
+See the [release notes](CHANGELOG.md) for changes since 1.1.0.
 For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 or [migrate from 1.1](docs/migration.md).
 
@@ -54,8 +55,9 @@ Add the product to your target.
 
 ## Five-minute start
 
-Keep an application-owned coordinator. This example starts two independent
-operations, then prepares routing. The consumer waits for both stages.
+Keep one coordinator for the services it prepares. Here two steps update the
+same actor, so their writes are serialized. `Parallel` lets either step go
+first. Routing starts only after both return.
 
 ```swift
 import Hajime
@@ -93,7 +95,7 @@ background work. Use `await boot.cancel()` to stop and join the current attempt.
 - [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and local error handling.
 - [Coordinate initialization](docs/bootstrap.md), route deep links and give background work a readiness budget.
 - [Resume from a callback](docs/resumable.md) for push registration, bank linking or repeated unlocks.
-- [Observe progress](docs/progress.md) across attempts and present step failures.
+- [Observe progress](docs/progress.md) across attempts and [show a weighted progress bar](docs/progress.md#show-a-progress-bar).
 - [Diagnose slow work](docs/diagnostics.md) with Instruments, live traces and debug logs.
 - [LLM guidance](llms.txt) for integrating Hajime into an app.
 - [Changelog](CHANGELOG.md) and [migration from 1.1](docs/migration.md).

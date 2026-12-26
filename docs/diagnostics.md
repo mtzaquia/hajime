@@ -77,9 +77,14 @@ let instrumentation = BootInstrumentation.intervals { interval in
 
 The example assumes a thread-safe, sendable trace handle. Each returned
 closure receives its matching measurement exactly once when the work ends.
-Both callbacks are synchronous and may run on different tasks. Root and
-scheduling callbacks begin on the scheduled task. Their measurements include
-time since the start request. Skipped steps have no timing intervals.
+Both callbacks are synchronous and may run on different tasks. The bootstrap
+records the request timestamp in `start()`. Its root and scheduling begin
+callbacks and signposts run later on the scheduled task. Use the completed
+measurement's `duration` to include time before a live tracer could start.
+
+Step conditions run before `.step` and `.operation` intervals begin. Slow
+conditions can explain gaps between steps in a root trace. Skipped steps
+have no timing intervals.
 
 ## Interpret a measurement
 
@@ -103,16 +108,17 @@ Start with the root interval and inspect its children. Overlapping durations do 
 | `.bootstrap` | From the synchronous `start()` request through plan success, failure, or cancellation. |
 | `.plan` | A standalone plan or one phase of a resumable, through completion of its work. |
 | `.scheduling` | From `start()` until plan execution can begin, including the previous attempt’s teardown. |
-| `.step` | A complete step, including any callback waits. |
+| `.step` | Execution after conditions pass, including callback waits inside the step. |
 | `.operation` | Only the closure passed to `Step`. |
 | `.parallel` | A group from child launch until every child finishes or releases readiness. |
-| `.readinessBudget(steps:)` | How long the group delayed the next declaration, ending with `.releasedReadiness` if the budget expired. |
+| `.readinessBudget(steps:)` | Time spent waiting for a group with a positive budget, ending with `.releasedReadiness` if the budget expired. |
 | `.background(steps:)` | The complete group, including time spent inside the budget. |
 
 A background interval can finish after the bootstrap interval. Both have the
 same `runID`. The scopes carry the names in that group. For the total declared
 step count, use `interval.stepNames.count` on the root interval. This also
-works at trace start. Count completed steps separately with [progress](progress.md).
+works at trace start. For a progress view, use
+[`boot.stepCount` and final step phases](progress.md#count-steps-and-identify-final-phases).
 
 To instrument a standalone plan, use `try await plan.run(instrumentation: instrumentation)`.
 Each invocation has its own `runID`. Standalone plans have no scheduling or

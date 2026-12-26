@@ -33,6 +33,11 @@ let boot = Bootstrap {
 }
 ```
 
+This example lets the token delay readiness for two seconds. An unhandled
+registration or server failure during that wait fails boot. If registration
+should never block initialization, use `Background { … }` with no budget.
+After release, failures appear in `boot.nonFatalFailures`.
+
 Deliver the delegate result synchronously.
 
 ```swift
@@ -61,62 +66,93 @@ need a fresh instance or a service that publishes updates over time.
 
 ## Run a continuation after confirmation
 
-A bank-linking operation can open another app and finish after a return URL.
-The app creates a request, persists its correlation data and retains this
-instance before the first read.
+When linking a bank account, a new request opens the bank app. After process
+termination, a validated return URL can finish an existing request without
+opening the bank app again. Both paths use the same completion plan.
+
+In this example, the app provides `Sendable` request and confirmation values,
+plus concurrency-safe services. The app persists a new request before the first read. It
+retains one operation per pending request.
 
 ```swift
-let linking = Resumable<BankConfirmation>("bank-linking") {
-  Step("authorize") { try await bank.open(request) }
-} resume: { confirmation in
-  bootstrap.readiness
-  Step("complete") { try await bank.complete(request, confirmation) }
-  Step("refresh") { try await accounts.refresh() }
-}
+@MainActor
+func makeLink(for request: BankRequest, restoring: Bool) -> Resumable<BankConfirmation> {
+  @Sendable func finish(_ confirmation: BankConfirmation) -> Plan {
+    Plan {
+      bootstrap.readiness
+      Step("complete") { try await bank.complete(request, confirmation) }
+      Step("refresh") { try await accounts.refresh() }
+    }
+  }
 
-let reader = Task { try await linking.value }
+  if restoring {
+    return Resumable<BankConfirmation>("bank-linking") { input in
+      finish(input)
+    }
+  }
+
+  return Resumable<BankConfirmation>("bank-linking") {
+    Step("authorize") { try await bank.open(request) }
+  } resume: { input in
+    finish(input)
+  }
+}
 ```
 
-In the app’s URL handler, validate the callback and match it to the pending
-request. Deliver it immediately. Put any readiness dependency in the
-continuation so the callback can arrive during startup.
+Have the request owner consume the result, even if the initiating screen
+disappears. For a new request, this read starts authorization. The owner
+settles its stored record once. The example treats failures as terminal and
+requires a new request to try again.
+
+```swift
+@MainActor
+func observeLink(_ link: Resumable<BankConfirmation>, for request: BankRequest) {
+  Task {
+    do {
+      let confirmation = try await link.value
+      pending.complete(request, confirmation)
+    } catch is CancellationError {
+      pending.invalidate(request)
+    } catch {
+      pending.fail(request, error)
+    }
+  }
+}
+
+let linking = makeLink(for: request, restoring: false)
+observeLink(linking, for: request)
+```
+
+In the URL handler, validate the callback and match it to the pending
+request. Deliver it immediately. Put any readiness dependency in `finish`.
 
 ```swift
 linking.resume(returning: confirmation)
 ```
 
-The reader receives the confirmation only after the account refresh finishes.
-If any step fails, all readers receive the error. A callback failure skips
-the continuation entirely.
+The reader receives the confirmation after the refresh succeeds. A callback
+failure skips the continuation. A plan failure reaches every reader.
 
-To dismiss one screen, call `reader.cancel()`. To abandon the request,
-invalidate its stored record and call `await linking.cancel()`. That stops
-Hajime from accepting a later success. Any cancellation of the external bank
-request is up to the app.
+Cancelling a screen's separate reader only stops that wait. To abandon the
+request, invalidate the record, then call `await linking.cancel()`. Make
+invalidation idempotent and reject further callbacks for that request.
+Cancelling the external bank request remains the app's responsibility.
 
 ### Restore on cold launch
 
-After process termination, use the app’s pending request to reconstruct just
-the continuation. Share the steps with the warm path through a `Plan` or a
-function that builds one.
+Validate and claim a matching pending request once before reconstructing
+the operation. Ignore unknown, completed and cancelled requests. If the
+operation already exists in memory, deliver to that instance instead.
 
 ```swift
-let restored = Resumable<BankConfirmation>("bank-linking") { confirmation in
-  bootstrap.readiness
-  Step("complete") { try await bank.complete(request, confirmation) }
-  Step("refresh") { try await accounts.refresh() }
-}
-
+let restored = makeLink(for: request, restoring: true)
 restored.resume(returning: confirmation)
+observeLink(restored, for: request)
 ```
 
-This form begins in `.awaitingResume`. Delivery schedules its continuation even
-without readers. Keep the instance to observe its outcome or cancel it.
-
-The app owns persistence, authorization checks and request matching.
-Claim a pending request once before restoring it. Ignore unmatched callbacks.
-Invalidate the record on explicit cancellation and after completion.
-Hajime only deduplicates deliveries to the same instance.
+The restored form begins in `.awaitingResume`. Success schedules the
+continuation even before the first read. Hajime deduplicates deliveries
+only within one instance. The app owns persistence and request matching.
 
 ## Wait for an event
 
@@ -146,6 +182,7 @@ step that looks up the event when execution reaches it.
 @MainActor
 final class Authentication {
   private var gate: Resumable<Void>?
+  var isUnlocked: Bool { gate == nil }
 
   var unlocked: Step {
     Step("unlock") { @MainActor in
@@ -169,13 +206,18 @@ final class Authentication {
 let openAccount = Plan {
   bootstrap.readiness
   authentication.unlocked
-  Step("navigate") { @MainActor in try await router.openAccount() }
+  Step("navigate") { @MainActor in
+    try Task.checkCancellation()
+    guard bootstrap.isReady, authentication.isUnlocked else { return }
+    try await router.openAccount()
+  }
 }
 ```
 
 Each lock creates a fresh event. The loop rechecks the gate if the app locks
-again while a reader is waking up. The router still needs to enforce access at
-the point of navigation. See the [sample](../SampleApp/README.md).
+again while a reader is waking up. Readiness can also change during that wait. Cancel old links on a session
+change and enforce access when navigating. See the
+[root handler](bootstrap.md#connect-a-deep-link) and [sample](../SampleApp/README.md).
 
 ## Lifetime and cancellation
 

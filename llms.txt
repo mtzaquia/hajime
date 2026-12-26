@@ -4,7 +4,7 @@
 
 ## Match the app’s version
 
-- Check `Package.resolved` or the local package checkout before proposing code. These examples target [2.0.0-beta.1](README.md#install). A requirement starting at 1.1.0 will stay on 1.x.
+- Check `Package.resolved` or the local package checkout before proposing code. The [installation example](README.md#install) pins 2.0.0-beta.1. The updated tag includes `Bootstrap.stepCount` and `BootProgress.Phase.isTerminal`. A pin at `4ce325c` still uses the original beta without these properties. A requirement starting at 1.1.0 will stay on 1.x.
 - For [1.1.0](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme), use the matching tag's source and guides. [Migration](docs/migration.md) covers `BootPlan`, `BootStep`, `BootSignal`, `.waiting(for:)`, `.nonBlocking()` and `Bootstrap.run()`. They are absent in 2.0.
 - Compile app examples with plain `import Hajime`. The [package manifest](Package.swift) declares one library product. The [quick start](README.md#five-minute-start) is self-contained.
 
@@ -16,21 +16,33 @@
 
 ## Compose work
 
-- `Step("restore") { try await session.restore() }` runs in sequence. Use `Parallel { … }` only for independent branches. Wrap a reusable branch in `Plan { … }` to preserve its ordering. Declare UI operations with `@MainActor in`. Priority defaults to `.userInitiated`.
+- `Step("restore") { try await session.restore() }` runs in sequence. Use `Parallel { … }` only for independent branches. Return `Plan { … }` from a helper returning `Plan`. Annotating that helper with `@PlanBuilder<Plan>` produces the wrong return type. Declare UI operations with `@MainActor in`. Priority defaults to `.userInitiated`.
 - [Builder control flow](docs/plans.md#check-a-condition-each-time) runs at construction. Attach `.when { await session.isSignedIn }` to a step or plan to evaluate at execution. The first false condition skips the remaining checks and all enclosed steps. Catch a recoverable error inside the step when later work must wait for recovery.
-- [Background](docs/bootstrap.md#give-work-a-readiness-budget) is available in `Bootstrap` and its parallel branches. `Background { … }` releases immediately. `Background(waitingUpTo: .seconds(2)) { … }` shares one budget across the group. Expiry lets the same work continue. Errors before release fail boot. Later failures stop the group, appear in `boot.nonFatalFailures` and emit release warnings. Never nest background groups.
-- Cancellation is cooperative. Cancelling a readiness waiter or a resumable reader stops just that wait. From outside, `await boot.cancel()` or `await operation.cancel()` cancels and joins the owner's work. Cancelling boot leaves independent resumables alone. Never rely on a replacement run to unblock its predecessor.
+- [Background](docs/bootstrap.md#give-work-a-readiness-budget) is available in `Bootstrap` and its parallel branches. `Background { … }` releases immediately. `Background(waitingUpTo: .seconds(2)) { … }` shares one budget across the group. Expiry lets the same work continue. Errors before release fail boot. Later failures stop the group, appear in `boot.nonFatalFailures` and emit release warnings. Never nest background groups. A thrown `CancellationError` cancels required work and ends released work without recording a failure.
+- Cancellation is cooperative. Cancelling a readiness waiter or a resumable reader stops just that wait. From outside, `await boot.cancel()` or `await operation.cancel()` cancels and joins the owner's work. Cancelling boot leaves independent resumables alone. Self-cancellation only requests cancellation. Never rely on a replacement run to unblock its predecessor.
+- Released background work may await readiness. Required steps waiting on their own bootstrap throw `Bootstrap.ReadinessCycle`. A resumable plan waiting directly on itself throws `DependencyCycle`. Keep indirect dependencies acyclic.
+
+## Choose the callback initializer
+
+The closure before `resume:` declares initial work. A closure taking the callback input declares a continuation. A `Resumable` has no `start()`. Observing `state` never starts work.
+
+| Shape | Use |
+| --- | --- |
+| `Resumable<T>("event")` | Share a single input delivered by another component. |
+| `Resumable<T>("request") { … }` | Start a request on first read and return the input to each reader. |
+| `Resumable<T>("restored") { input in … }` | Run a continuation on successful delivery, even without readers. |
+| `Resumable<T>("request") { … } resume: { input in … }` | Run both phases once and return the input after the continuation succeeds. |
 
 ## Route links and callbacks
 
-- [Ordinary URL](docs/bootstrap.md#connect-a-deep-link) — install the handler at the scene root, validate the route and run a `Plan` with `boot.readiness` followed by a navigation `Step`. The app starts boot independently. Retain the task to cancel superseded navigation. Keep [repeated locks](docs/resumable.md#reuse-a-plan-across-locks) in a service whose stable step looks up the current event on every run.
+- [Ordinary URL](docs/bootstrap.md#connect-a-deep-link) — install the handler at the scene root, validate the route and run a `Plan` with `boot.readiness` followed by a navigation `Step`. The app starts boot independently. Retain the task to cancel superseded navigation on a new URL, account change or explicit restart. Recheck readiness and access after unlock before navigating. Keep [repeated locks](docs/resumable.md#reuse-a-plan-across-locks) in a service whose stable step looks up the current event on every run.
 - [Typed callback](docs/resumable.md#start-a-request-on-first-use) — the first `try await operation.value` runs the optional initial plan. Deliver `operation.resume(returning: input)` or `operation.resume(throwing: error)` synchronously to that instance. First delivery wins. An initial failure overrides buffered input. The original input becomes available after the optional continuation succeeds.
 - [Void event](docs/resumable.md#wait-for-an-event) — put `Resumable<Void>` directly in the builder and call `event.resume()` from the producer. The builder captures that instance.
-- [Bank return URL](docs/resumable.md#restore-on-cold-launch) — route a matched callback immediately. Put any readiness wait in the continuation. Never make boot wait for a continuation that depends on boot. A continuation-only instance starts on successful delivery even without a reader. The app persists, validates and claims the pending request once, and invalidates it on cancellation or completion.
+- [Bank return URL](docs/resumable.md#restore-on-cold-launch) — route a validated callback to the existing operation immediately. Reconstruct only if it is absent. Use the same [completion plan](docs/resumable.md#run-a-continuation-after-confirmation) for both paths. Put any readiness wait in the continuation. Never make boot wait for a continuation that depends on boot. A continuation-only instance starts on successful delivery even without a reader. The app persists, validates and claims the pending request once, and invalidates it on cancellation or completion.
 
 ## Observe and verify
 
-- [State](docs/bootstrap.md#observe-initialization) drives SwiftUI. `.booting(attempt: 1)` identifies the first request. Use `stateUpdates` to receive a snapshot and ordered transitions. Await readiness to sequence work.
-- [Progress](docs/progress.md) replays the latest phase of reached steps, then streams changes. Key rows by `id` and separate attempts by `attempt`. Names may repeat. `.continuing` is still active. `.cancelled` arrives when work returns. The stream has no denominator.
-- [Timing](docs/diagnostics.md) — use `.measurements` for completed intervals or `.intervals` for a paired start and stop. Read `stepNames.count` from the root interval for declared count. Use stable public names without user data. Keep synchronous handlers short and thread-safe.
+- [State](docs/bootstrap.md#observe-initialization) drives SwiftUI. `.booting(attempt: 1)` identifies the first request. Use `stateUpdates` for a snapshot and ordered transitions. Await readiness to sequence work. `nonFatalFailures` is a snapshot that resets on start. Subscribe to `progress` for live step failures.
+- [Progress](docs/progress.md) replays the latest phase of reached steps, then streams changes. Key rows by `id` and separate attempts by `attempt`. Names may repeat. `.continuing` is still active. `.cancelled` arrives when work returns. `boot.stepCount` counts declarations and `step.phase.isTerminal` includes skips, successes, failures and cancellations. Keep [weights and percentages](docs/progress.md#show-a-progress-bar) in the app. Use state for readiness.
+- [Timing](docs/diagnostics.md) — use `.measurements` for completed intervals or `.intervals` for a paired start and stop. Read `stepNames.count` from the root interval for declared count. Conditions precede step timing. A bootstrap measurement includes scheduling time before the trace callback. Use stable public names without user data. Keep synchronous handlers short and thread-safe.
 - Verify [replacement and cancellation](Tests/HajimeTests/RunLifecycleTests.swift), [budget boundaries](Tests/HajimeTests/BackgroundTests.swift), [callback delivery](Tests/HajimeTests/ResumableValueTests.swift) and [continuations](Tests/HajimeTests/ResumablePlanTests.swift). Exercise cold and warm links in the [sample](SampleApp/README.md).

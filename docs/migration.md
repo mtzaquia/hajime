@@ -28,12 +28,31 @@ boot.start()
 try await boot.waitUntilReady()
 ```
 
+## Migrate builder helpers
+
+For a helper that returned `BootPlan` with `@BootPlanBuilder`, remove the
+builder attribute and return a `Plan` directly.
+
+```swift
+func prepare() -> Plan {
+  Plan {
+    Step("restore") { try await session.restore() }
+    Step("routing") { try await router.prepare() }
+  }
+}
+
+let boot = Bootstrap { prepare() }
+```
+
+`@PlanBuilder<Plan>` produces `PlanBuilder<Plan>`, so a mechanical attribute
+rename on a function returning `Plan` fails to compile. Let `Plan { … }` or
+`Bootstrap { … }` infer the appropriate context.
+
 ## Update declarations and observers
 
 - Rename `BootStep` to `Step` and `BootPlan` to `Plan`. Change `Bootstrap(plan: plan)`
-  to `Bootstrap { plan }`. Builder extensions now use `PlanBuilder<Plan>` or
-  `PlanBuilder<Bootstrap>` in place of `BootPlanBuilder`. Store a standalone
-  parallel group as `Plan { Parallel { … } }` so Swift can infer its context.
+  to `Bootstrap { plan }`. Store a standalone parallel group as
+  `Plan { Parallel { … } }` so Swift can infer its context.
 - Use [`.when`](plans.md#check-a-condition-each-time) for per-run checks.
   Builder control flow still chooses declarations once.
 - Move `step.nonBlocking()` to `Background { step }` in the bootstrap.

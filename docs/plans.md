@@ -55,6 +55,8 @@ execution reaches it. The example above checks the session after restoration
 on every start. Chained conditions run in order until the first false result.
 
 When a bootstrap skips a plan, it reports `.skipped` for every nested step in declaration order.
+Checks finish before `.running` and step timing begin. Put slow or fallible
+prerequisites in a named step so they appear in progress and diagnostics.
 The skipped plan runs no operations and emits no step timings. Skipping a
 [resumable](resumable.md) declaration leaves its shared operation alone.
 

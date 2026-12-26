@@ -16,26 +16,36 @@ struct RootView: View {
   let bootstrap: Bootstrap
   let authentication: Authentication
   let router: Router
+  let sessionID: UUID
+
+  @State private var navigation: Task<Void, Never>?
 
   var body: some View {
     AppShell(router: router)
       .task {
         if case .idle = bootstrap.state { bootstrap.start() }
       }
+      .onChange(of: sessionID) { navigation?.cancel() }
+      .onDisappear { navigation?.cancel() }
       .onOpenURL { url in
         guard url.scheme == "example", url.host == "account" else { return }
+        navigation?.cancel()
         let openAccount = Plan {
           bootstrap.readiness
           authentication.unlocked
-          Step("navigate") { @MainActor in try await router.openAccount() }
+          Step("navigate") { @MainActor in
+            try Task.checkCancellation()
+            guard bootstrap.isReady, authentication.isUnlocked else { return }
+            try await router.openAccount()
+          }
         }
-        Task {
+        navigation = Task {
           do {
             try await openAccount.run()
           } catch is CancellationError {
             return
           } catch {
-            router.presentFailure(error)
+            if !Task.isCancelled { router.presentFailure(error) }
           }
         }
       }
@@ -50,16 +60,22 @@ The [authentication service](resumable.md#reuse-a-plan-across-locks) owns the cu
 Locking again leaves initialization intact. If your router also needs a mounted
 navigation view, let the router queue navigation until that view is available.
 
-Keep the task handle if another URL or a change of account should cancel
-pending navigation. In the [sample](../SampleApp/README.md), `.onOpenURL`
-and the **Open account** button both call `BootLab.openAccount()`. The lab
-starts boot on demand so you can also test it manually.
+This example lets the latest account URL supersede earlier ones. The app
+changes `sessionID` when the account changes. A replacement or cancellation
+can revoke readiness while the plan waits for unlock. Recheck access and
+readiness when navigating, including inside the router if it suspends.
+This example drops a link that can no longer open. The
+[sample](../SampleApp/README.md#route-an-account-link) also cancels pending
+navigation on an explicit restart. A link can still start an idle bootstrap.
 
 If initialization needs a [callback](resumable.md#run-a-continuation-after-confirmation),
 deliver it directly to the waiting operation. Waiting for readiness first would form a cycle.
 Hajime throws `Bootstrap.ReadinessCycle` for direct self-waits inside the
-current initialization, including through a nested plan. It cannot infer
-indirect dependencies between services or detached tasks.
+current initialization, including through a nested plan. A background group
+can wait for readiness once it has released its budget. An independently
+owned `Resumable` may receive a callback from a boot step and await readiness
+in its continuation, provided boot can finish without that result.
+Hajime cannot infer indirect dependencies between services.
 
 ## Start, wait and stop
 
@@ -83,8 +99,11 @@ An idle coordinator waits indefinitely for its first start.
 ## Observe initialization
 
 Read `boot.state` in SwiftUI or iterate `boot.stateUpdates` for the current
-snapshot followed by ordered transitions. Each independent stream ends when
-the coordinator is released. Cancelling a subscription leaves the run alone.
+snapshot followed by ordered transitions. Equality distinguishes boot attempt
+numbers and ignores failure payloads. Read `failure.error` to inspect a failure.
+Each subscription buffers transitions until consumed and ends when the
+coordinator is released. Iterate in a view's `.task` so leaving the view
+cancels the subscription and leaves initialization running.
 
 ```swift
 switch boot.state {
@@ -157,14 +176,19 @@ and `Background` inside `Plan` are compile-time errors.
 
 - **Before release**, an unhandled error fails initialization.
 - **After release**, an error stops that group and cancels its unfinished
-  parallel siblings. The bootstrap keeps its readiness. Inspect
+  parallel siblings. This leaves the rest of initialization unaffected. Inspect
   `boot.nonFatalFailures` for the original error, step ID, name and attempt.
+  This is a snapshot. Subscribe to `boot.progress` for live step failures.
   The list resets on the next start. Release builds log a warning with the
   step name, attempt and error type.
 - **On cancellation or replacement**, every group receives cancellation.
   `await boot.cancel()` and the next attempt’s first step both wait for owned
   work to return. A step waiting for a shared resumable relinquishes its wait.
   The resumable’s owner can cancel the operation separately. A step reports `.cancelled` only after it returns.
+
+A thrown `CancellationError` counts as cancellation, including when a shared
+event is cancelled while a step awaits it. Before release this cancels boot.
+After release it ends the group without adding a non-fatal failure.
 
 [Progress](progress.md) reports `.continuing` for active steps at release and
 for later steps when they start in the released group. The [timing
