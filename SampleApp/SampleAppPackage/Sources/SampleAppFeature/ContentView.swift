@@ -296,7 +296,9 @@ private final class BootLab {
             access.unlocked
             Step("open-account") { @MainActor [weak self] in
                 try Task.checkCancellation()
-                guard let self, !access.isLocked else { throw CancellationError() }
+                guard let self, bootstrap.isReady, !access.isLocked else {
+                    throw CancellationError()
+                }
                 showAccount = true
                 append("Account opened", kind: .completed)
             }
@@ -323,7 +325,7 @@ private final class BootLab {
         linkTask = Task { [weak self] in
             await self?.resetTask?.value
             guard !Task.isCancelled, let plan = self?.accountPlan else { return }
-            if self?.hasRun == false { self?.run() }
+            if self?.hasRun == false { self?.startBoot() }
             self?.append("Account link received", kind: .plan)
             do {
                 try await plan.run()
@@ -336,6 +338,12 @@ private final class BootLab {
     }
 
     func run() {
+        // An explicit restart invalidates an earlier link, even while locked.
+        cancelNavigation()
+        startBoot()
+    }
+
+    private func startBoot() {
         guard resetTask == nil else { return }
         clearTrace()
         hasRun = true
@@ -372,8 +380,14 @@ private final class BootLab {
         }
     }
 
-    func reset() {
+    private func cancelNavigation() {
         linkTask?.cancel()
+        linkTask = nil
+        showAccount = false
+    }
+
+    func reset() {
+        cancelNavigation()
         access.setLocked(false)
         clearTrace()
         resetTask = Task { [weak self, bootstrap] in

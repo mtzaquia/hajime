@@ -33,6 +33,12 @@ Enable **Lock account** and tap **Open account**. Unlock to let navigation
 finish. Go back and repeat to check that [each lock uses a new event](../docs/resumable.md#reuse-a-plan-across-locks).
 Reset while locked to cancel the pending link.
 
+To test a restart during unlock, let the first boot finish while **Lock account**
+is enabled and a link is pending. Enable **Simulate a flag load failure**, tap
+**Restart boot**, then unlock. The account stays closed through the failed
+attempt. An explicit restart cancels pending links. Disable the failure and
+restart before opening a fresh link.
+
 ## Read the trace
 
 The lab observes `Bootstrap.state` and [step progress](../docs/progress.md).
