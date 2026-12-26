@@ -1,29 +1,41 @@
-# Hajime Sample App
+# Hajime Boot Lab
 
-Open `SampleApp.xcworkspace` and run the **SampleApp** scheme on an iOS 17 or
-later simulator. The workspace links `SampleAppPackage` to the parent Hajime
-checkout, so edits to `Sources/Hajime` are available immediately.
+Open [SampleApp.xcworkspace](SampleApp.xcworkspace) and run **SampleApp** on
+an iOS 17 or later simulator. [The lab](SampleAppPackage/Sources/SampleAppFeature/ContentView.swift)
+uses the parent checkout of Hajime and simulated services.
 
-The app is a focused orchestration lab for Hajime's boot DSL:
+## Compare attempts
 
-- **Start and await readiness** uses one application-owned `Bootstrap`, calls
-  `start()`, and awaits `waitUntilReady()` while a foundation step, two service
-  steps inside `Parallel`, a utility-priority cache warmup that releases
-  readiness after 0.3 seconds, and a final routing step execute.
-- The running presentation reads the observable `Bootstrap.state` directly and
-  consumes `Bootstrap.progress` to project step phases into its rows and
-  timeline. Boot operations contain no sample-owned presentation mutations.
-- **Inspect execution** presents start and completion events with elapsed times,
-  making sequential ordering, explicit parallel overlap, readiness, and the
-  still-running non-blocking step visible without relying on console output.
-- **Inspect performance** renders Hajime's real `BootInstrumentation`
-  measurements for the same run, including scheduling, step, operation,
-  parallel, readiness-budget, post-readiness, and complete
-  request-to-readiness intervals.
-- `Hajime.debug = .trace` is enabled so the Xcode console also shows correlated
-  boot, step, parallel-group, and readiness-release lifecycle events.
-- **Reset** explicitly cancels the coordinator or clears a completed trace. A
-  replay calls `start()` on the same coordinator and replaces its prior run.
+1. Tap **Start boot**. Session restoration and flag loading overlap. The cache
+   gets 300 ms before routing can proceed. Look for **App ready** while the
+   two-second cache operation is still running.
+2. Disable **Restore session**, enable **Simulate a flag load failure** and
+   tap **Restart boot**. Session restoration is skipped and routing never runs.
+3. Disable the failure and restart. Compare attempt numbers, the step timeline
+   and measured durations. Delays are fixed, but scheduling can vary.
+4. Use **Reset** to cancel work and clear the presentation. Start again to
+   reuse the coordinator.
 
-All timings are deterministic, so each run makes sequential ordering, parallel
-overlap, readiness release, and post-readiness completion directly observable.
+## Route an account link
+
+Run the app once to install it. Quit it, then open a Terminal window with
+one simulator running.
+
+```sh
+xcrun simctl openurl booted 'hajime-sample://account'
+```
+
+On cold launch, the root URL handler starts initialization on demand. Go back
+and open the URL again. The same [navigation plan](../docs/bootstrap.md#connect-a-deep-link)
+can now pass readiness immediately. **Open account** enters the same handler.
+
+Enable **Lock account** and tap **Open account**. Unlock to let navigation
+finish. Go back and repeat to check that [each lock uses a new event](../docs/resumable.md#reuse-a-plan-across-locks).
+Reset while locked to cancel the pending link.
+
+## Read the trace
+
+The lab observes `Bootstrap.state` and [step progress](../docs/progress.md).
+Compare those events with [timing intervals](../docs/diagnostics.md) to
+distinguish time spent waiting for readiness from the full cache duration.
+Debug builds also print `.trace` diagnostics to the Xcode console.

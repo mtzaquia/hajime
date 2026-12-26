@@ -20,8 +20,19 @@ public struct ContentView: View {
                 .padding(.bottom, 32)
             }
             .background(Color.secondary.opacity(0.05))
+            .navigationDestination(isPresented: $lab.showAccount) {
+                ContentUnavailableView(
+                    "Account", systemImage: "person.crop.circle",
+                    description: Text("Routing was ready when the link opened.")
+                )
+                .navigationTitle("Account")
+            }
         }
         .tint(.orange)
+        .onOpenURL { url in
+            guard url.scheme == "hajime-sample", url.host == "account" else { return }
+            lab.openAccount()
+        }
     }
 
     private var planCard: some View {
@@ -48,7 +59,7 @@ public struct ContentView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.tertiary)
 
-                NonBlockingStepGroup {
+                BackgroundStepGroup {
                     StepRow(step: lab.step(.cache))
                 }
 
@@ -58,6 +69,12 @@ public struct ContentView: View {
 
                 StepRow(step: lab.step(.routing))
             }
+
+            Group {
+                Toggle("Restore session", isOn: $lab.restoreSession)
+                Toggle("Simulate a flag load failure", isOn: $lab.failFlags)
+            }
+            .disabled(lab.isRunning)
 
             Button {
                 lab.run()
@@ -75,11 +92,26 @@ public struct ContentView: View {
             .buttonStyle(PrimaryActionButtonStyle())
             .disabled(lab.isRunning)
 
-            Button("Reset", systemImage: "arrow.counterclockwise") {
-                lab.reset()
+            Toggle("Lock account", isOn: Binding(
+                get: { lab.access.isLocked },
+                set: { lab.access.setLocked($0) }
+            ))
+            if lab.access.isLocked {
+                Label("Account links wait here until you unlock.", systemImage: "lock")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Button("Open account", systemImage: "link") {
+                    lab.openAccount()
+                }
+                Button("Reset", systemImage: "arrow.counterclockwise") {
+                    lab.reset()
+                }
+                .disabled(!lab.hasRun)
             }
             .buttonStyle(.bordered)
-            .disabled(!lab.hasRun && !lab.isRunning)
         }
     }
 
@@ -178,6 +210,27 @@ public struct ContentView: View {
     }
 }
 
+// Keep the plan stable across locks. Only the service replaces the callback.
+@Observable
+@MainActor
+private final class AccountAccess {
+    private var gate: Resumable<Void>?
+    var isLocked: Bool { gate != nil }
+
+    var unlocked: Step {
+        Step("unlock") { @MainActor in
+            while let gate = self.gate { try await gate.value }
+        }
+    }
+
+    func setLocked(_ locked: Bool) {
+        guard locked != isLocked else { return }
+        let previous = gate
+        gate = locked ? Resumable<Void>("unlock") : nil
+        previous?.resume()
+    }
+}
+
 @Observable
 @MainActor
 private final class BootLab {
@@ -208,7 +261,7 @@ private final class BootLab {
         .cache: LabStep(
             id: .cache,
             title: "Warm disk cache",
-            detail: "Demotes after 0.3s · utility · 2.0s total"
+            detail: "Utility · 2 seconds total"
         ),
         .routing: LabStep(
             id: .routing,
@@ -224,44 +277,91 @@ private final class BootLab {
     private var runTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
     private var bootstrap: Bootstrap?
-    private var runAttempt: UInt64 = 0
+    private var attempt: UInt64?
+    let access = AccountAccess()
+    private var accountPlan: Plan?
+    private var linkTask: Task<Void, Never>?
+    private var resetTask: Task<Void, Never>?
+    var showAccount = false
+    var restoreSession = true
+    var failFlags = false
+    private enum DemoError: Error { case flagsUnavailable }
 
     init() {
         Hajime.debug = .trace
-        bootstrap = makeBootstrap()
+        let bootstrap = makeBootstrap()
+        self.bootstrap = bootstrap
+        accountPlan = Plan {
+            bootstrap.readiness
+            access.unlocked
+            Step("open-account") { @MainActor [weak self] in
+                try Task.checkCancellation()
+                guard let self, !access.isLocked else { throw CancellationError() }
+                showAccount = true
+                append("Account opened", kind: .completed)
+            }
+        }
     }
 
     var isRunning: Bool {
-        bootstrap?.state == .booting
+        if resetTask != nil { return true }
+        if case .booting = bootstrap?.state { return true }
+        return false
+    }
+
+    var hasFailed: Bool {
+        if case .failed = bootstrap?.state { return true }
+        return false
     }
 
     func step(_ id: StepID) -> LabStep {
         steps[id]!
     }
 
+    func openAccount() {
+        linkTask?.cancel()
+        linkTask = Task { [weak self] in
+            await self?.resetTask?.value
+            guard !Task.isCancelled, let plan = self?.accountPlan else { return }
+            if self?.hasRun == false { self?.run() }
+            self?.append("Account link received", kind: .plan)
+            do {
+                try await plan.run()
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.append("Account unavailable", kind: .failure)
+            }
+        }
+    }
+
     func run() {
-        reset()
-        runAttempt &+= 1
+        guard resetTask == nil else { return }
+        clearTrace()
         hasRun = true
         startedAt = .now
-        append("Boot started", kind: .plan)
 
         guard let bootstrap else { return }
+        bootstrap.start()
+        if case .booting(let number) = bootstrap.state {
+            attempt = number
+            append("Attempt \(number)", kind: .plan)
+        }
         let progress = bootstrap.progress
         progressTask = Task { [weak self] in
             for await step in progress {
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 record(step)
             }
         }
-        bootstrap.start()
 
         runTask = Task { [weak self] in
             guard let self else { return }
 
             do {
                 try await bootstrap.waitUntilReady()
-                append("App ready · isReady=\(bootstrap.isReady)", kind: .plan)
+                try Task.checkCancellation()
+                append("App ready", kind: .plan)
             } catch is CancellationError {
                 return
             } catch {
@@ -273,7 +373,17 @@ private final class BootLab {
     }
 
     func reset() {
-        bootstrap?.cancel()
+        linkTask?.cancel()
+        access.setLocked(false)
+        clearTrace()
+        resetTask = Task { [weak self, bootstrap] in
+            await bootstrap?.cancel()
+            self?.resetTask = nil
+        }
+    }
+
+    private func clearTrace() {
+        attempt = nil
         runTask?.cancel()
         progressTask?.cancel()
         runTask = nil
@@ -297,28 +407,29 @@ private final class BootLab {
                 }
             }
         ) {
-            BootStep("configure-foundation") {
+            Step("configure-foundation") {
                 try await Task.sleep(for: .milliseconds(600))
             }
 
             Parallel {
-                BootStep("restore-session") {
+                Step("restore-session") {
                     try await Task.sleep(for: .milliseconds(1_200))
                 }
-                BootStep("load-feature-flags") {
+                .when { @MainActor [weak self] in self?.restoreSession == true }
+
+                Step("load-feature-flags") { @MainActor [weak self] in
                     try await Task.sleep(for: .milliseconds(800))
+                    if self?.failFlags == true { throw DemoError.flagsUnavailable }
                 }
             }
 
-            BootStep(
-                "warm-disk-cache",
-                priority: .utility
-            ) {
-                try await Task.sleep(for: .seconds(2))
+            Background(waitingUpTo: .milliseconds(300)) {
+                Step("warm-disk-cache", priority: .utility) {
+                    try await Task.sleep(for: .seconds(2))
+                }
             }
-            .nonBlocking(after: .milliseconds(300))
 
-            BootStep("prepare-routing") {
+            Step("prepare-routing") {
                 try await Task.sleep(for: .milliseconds(500))
             }
         }
@@ -326,7 +437,7 @@ private final class BootLab {
 
     private func record(_ progress: BootProgress) {
         guard hasRun,
-              progress.attempt == runAttempt,
+              progress.attempt == attempt,
               let id = StepID(rawValue: progress.name)
         else { return }
 
@@ -334,6 +445,10 @@ private final class BootLab {
         let message: String
         let kind: LabEvent.Kind
         switch progress.phase {
+        case .skipped:
+            state = .skipped
+            message = "\(step(id).title) skipped"
+            kind = .plan
         case .running:
             state = .running
             message = "\(step(id).title) started"
@@ -361,7 +476,7 @@ private final class BootLab {
     }
 
     private func record(_ measurement: BootInstrumentation.Measurement) {
-        guard hasRun, measurement.attempt == runAttempt else { return }
+        guard hasRun, measurement.attempt == attempt else { return }
         measurements.append(measurement)
         measurements.sort { $0.startOffset < $1.startOffset }
     }
@@ -382,33 +497,32 @@ private extension BootInstrumentation.Measurement {
     var scopeTitle: String {
         switch scope {
         case .bootstrap: "Complete boot"
+        case .plan: "Complete plan"
         case .scheduling: "Scheduling"
         case .step(let name, _): name
         case .operation(let step): "\(step) operation"
-        case .signalWait(let signal, _): "Wait for \(signal)"
-        case .signalHandler(let signals, _): "Handle \(signals.joined(separator: ", "))"
         case .parallel: "Parallel group"
-        case .nonBlocking(let step): "\(step) after readiness"
-        case .readinessBudget(let step): "\(step) readiness budget"
+        case .background(let names): "\(names.joined(separator: ", ")) background"
+        case .readinessBudget(let names): "\(names.joined(separator: ", ")) readiness budget"
         }
     }
 
     var scopeDetail: String {
         switch scope {
         case .bootstrap:
-            "attempt \(attempt) · request to readiness"
+            "attempt \(attempt) · \(stepNames.count) steps"
+        case .plan:
+            "all steps"
         case .scheduling:
             "request to execution"
         case .step(_, let priority):
             "complete step · priority \(priority.sampleDescription)"
         case .operation:
             "step closure only"
-        case .signalWait(_, let step), .signalHandler(_, let step):
-            "step \(step)"
         case .parallel:
             "all children"
-        case .nonBlocking:
-            "continued after releasing readiness"
+        case .background:
+            "full group duration"
         case .readinessBudget:
             "blocking until completion or configured budget"
         }
@@ -453,6 +567,7 @@ private extension TaskPriority {
 private struct LabStep: Identifiable {
     enum State: Equatable {
         case pending
+        case skipped
         case running
         case continuing
         case completed
@@ -461,6 +576,7 @@ private struct LabStep: Identifiable {
 
         var title: String {
             switch self {
+            case .skipped: "Skipped"
             case .pending: "Pending"
             case .running: "Running"
             case .continuing: "Continuing"
@@ -472,6 +588,7 @@ private struct LabStep: Identifiable {
 
         var symbol: String {
             switch self {
+            case .skipped: "arrow.right.to.line.circle"
             case .pending: "circle.dashed"
             case .running: "arrow.trianglehead.2.clockwise.rotate.90"
             case .continuing: "arrow.turn.up.right"
@@ -483,7 +600,7 @@ private struct LabStep: Identifiable {
 
         var tint: Color {
             switch self {
-            case .pending: .secondary
+            case .pending, .skipped: .secondary
             case .running: .orange
             case .continuing: .teal
             case .completed: .green
@@ -558,7 +675,7 @@ private struct HeroCard: View {
                 Spacer()
                 Label("Parallel", systemImage: "arrow.left.and.right")
                 Spacer()
-                Label("Non-blocking", systemImage: "arrow.turn.up.right")
+                Label("Background", systemImage: "arrow.turn.up.right")
             }
             .font(.caption.weight(.semibold))
             .padding(12)
@@ -580,6 +697,7 @@ private struct HeroCard: View {
 
     private var status: String {
         if lab.isRunning { return "BOOTING" }
+        if lab.hasFailed { return "FAILED" }
         if lab.hasRun { return "READY" }
         return "IDLE"
     }
@@ -604,12 +722,12 @@ private struct ParallelGroup<Content: View>: View {
     }
 }
 
-private struct NonBlockingStepGroup<Content: View>: View {
+private struct BackgroundStepGroup<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Non-blocking after 0.3s", systemImage: "arrow.turn.up.right")
+            Label("Background · waits up to 0.3s", systemImage: "arrow.turn.up.right")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.teal)
             content()
