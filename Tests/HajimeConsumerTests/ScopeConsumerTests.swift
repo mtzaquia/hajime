@@ -1,0 +1,82 @@
+//
+//  Copyright (c) 2026 @mtzaquia
+//
+//  Permission is hereby granted, free of charge, to any person obtaining a copy
+//  of this software and associated documentation files (the "Software"), to deal
+//  in the Software without restriction, including without limitation the rights
+//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//  copies of the Software, and to permit persons to whom the Software is
+//  furnished to do so, subject to the following conditions:
+//
+//  The above copyright notice and this permission notice shall be included in all
+//  copies or substantial portions of the Software.
+//
+//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//  SOFTWARE.
+//
+
+import Hajime
+import Testing
+
+private enum AuthorizationError: Error { case denied }
+
+@Suite("Scoped operations through the public module", .timeLimit(.minutes(1)))
+struct ScopeConsumerTests {
+    @Test("Beginning a payment starts presentation without a reader")
+    func payment() async throws {
+        let session = Scope()
+        let opened = Resumable<Void>("opened")
+        let payment = Resumable<Int>("payment") {
+            Step("present") { opened.resume() }
+        }
+        session.begin(payment, policy: .replace)
+        try await opened.value
+        #expect(!payment.state.isTerminal)
+        payment.resume(with: .success(7))
+        #expect(try await payment.value == 7)
+        #expect(payment.state.isTerminal)
+        await session.cancel()
+        #expect(try await payment.value == 7)
+    }
+
+    @Test("A typed callback settles the selected shared attempt and a retry is fresh")
+    func authorization() async throws {
+        let session = Scope()
+        let first = session.begin(Resumable<Int>("authorization"), policy: .reuse)
+        let shared = session.begin(Resumable<Int>("authorization"), policy: .reuse)
+        #expect(first === shared)
+        let callback: @Sendable (Result<Int, AuthorizationError>) -> Void = shared.resume(with:)
+        callback(.failure(.denied))
+        #expect(first.state.isTerminal)
+        await #expect(throws: AuthorizationError.self) { try await first.value }
+
+        let retry = session.begin(Resumable<Int>("authorization"), policy: .reuse)
+        #expect(retry !== first)
+        callback(.success(1))
+        #expect(!retry.state.isTerminal)
+        retry.resume(with: .success(2))
+        #expect(try await retry.value == 2)
+        await session.cancel()
+    }
+
+    @Test("An independent operation belongs to the session across bootstrap restarts")
+    func sessionLifetime() async throws {
+        let session = Scope()
+        let approval = session.begin(Resumable<Void>("approval"))
+        let boot = Bootstrap { Background { approval } }
+        boot.start()
+        try await boot.waitUntilReady()
+        boot.start()
+        try await boot.waitUntilReady()
+        await boot.cancel()
+        #expect(!approval.state.isTerminal)
+        await session.cancel()
+        #expect(approval.state == .cancelled)
+        #expect(approval.state.isTerminal)
+    }
+}

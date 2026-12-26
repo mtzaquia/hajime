@@ -26,7 +26,8 @@ import os
 
 /// A single-use operation that receives one external success or failure.
 ///
-/// Reading ``value`` starts the optional initial plan once. A successful input
+/// The first read of ``value`` or a call to ``Scope/begin(_:policy:)``
+/// starts the optional initial plan once. A successful input
 /// becomes available to all readers after both plans succeed. A callback can
 /// arrive early, including synchronously inside the initial step.
 ///
@@ -38,9 +39,9 @@ import os
 public final class Resumable<Input: Sendable>: Observable, Sendable {
     /// The observable phase of this operation. Equality ignores error payloads.
     public enum State: Equatable, Sendable {
-        /// The initial plan has no reader yet.
+        /// The initial plan has not started yet.
         case idle
-        /// The initial plan is executing. Early input is buffered.
+        /// Waiting for prior teardown or executing the initial plan. Early input is buffered.
         case running
         /// The operation is waiting for its first callback.
         case awaitingResume
@@ -52,6 +53,14 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         case failed(Hajime.Failure)
         /// Cancellation was requested. Owned work can still be returning.
         case cancelled
+
+        /// Whether the outcome is permanent, even if cancellation cleanup is still running.
+        public var isTerminal: Bool {
+            switch self {
+            case .idle, .running, .awaitingResume, .resuming: false
+            case .completed, .failed, .cancelled: true
+            }
+        }
 
         /// Compares the phases, treating all failures as equal.
         public static func == (lhs: State, rhs: State) -> Bool {
@@ -77,6 +86,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         var continuation: Continuation?
         var response: Outcome?
         var task: Task<Void, Never>?
+        var onFinish: (@Sendable () -> Void)?
         var waiters: [UUID: Waiter] = [:]
 
         var outcome: Outcome? {
@@ -94,7 +104,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     }
 
     let name: String
-    private let id = UUID()
+    let id = UUID()
     private let lock: OSAllocatedUnfairLock<Storage>
     private let registrar = ObservationRegistrar()
 
@@ -114,7 +124,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         self.init(name, initial: nil, continuation: nil)
     }
 
-    /// Builds the initial declarations once. The first reader runs the plan.
+    /// Builds the initial declarations once. A first read or scoped start runs the plan.
     public convenience init(
         _ name: String,
         @PlanBuilder<Plan> _ initial: () -> PlanBuilder<Plan>
@@ -133,7 +143,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         }
     }
 
-    /// Runs an initial plan on first access, then builds and runs the
+    /// Runs an initial plan on first read or scoped start, then runs the
     /// continuation once both initial work and the callback succeed.
     public convenience init(
         _ name: String,
@@ -172,11 +182,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
                         if let outcome = storage.outcome { return outcome }
                         if ExecutionOwner.current?.resumableID == id { return .failure(DependencyCycle()) }
                         storage.waiters[key] = waiter
-                        if let plan = storage.initial {
-                            storage.initial = nil
-                            storage.state = .running
-                            storage.task = execute { plan }
-                        }
+                        startInitial(&storage)
                         return nil
                     }
                     if let immediate { waiter.resume(with: immediate) }
@@ -202,17 +208,63 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         receive(.failure(error))
     }
 
+    /// Supplies a callback result with an inferred or erased error type.
+    public func resume(with result: Result<Input, any Error>) {
+        receive(result)
+    }
+
+    /// Supplies a typed callback result, following the same first-delivery rule
+    /// as ``resume(returning:)`` and ``resume(throwing:)``.
+    public func resume<Failure: Error>(with result: Result<Input, Failure>) {
+        receive(result.mapError { $0 as any Error })
+    }
+
     /// Ends pending waits and joins any running plan. Later callbacks are ignored.
     /// Calling this from the operation's own step requests cancellation without
     /// waiting for that step to return. The same applies to tasks it creates
     /// while its operation is active. Completed outcomes are preserved.
     public func cancel() async {
-        let task = update { storage in
-            if storage.outcome == nil { storage.state = .cancelled }
+        let cancellation = prepareCancellation()
+        cancellation.deliver()
+        if ExecutionOwner.current?.resumableID != id { await cancellation.task?.value }
+    }
+
+    func prepareCancellation(onlyIfUnbound: Bool = false) -> OperationCancellation {
+        let (task, publish) = prepareUpdate { storage -> Task<Void, Never>? in
+            if onlyIfUnbound, storage.onFinish != nil { return nil }
+            if !storage.state.isTerminal { storage.state = .cancelled }
             return storage.task
         }
-        task?.cancel()
-        if ExecutionOwner.current?.resumableID != id { await task?.value }
+        return OperationCancellation(task: task, publish: publish)
+    }
+
+    var isPending: Bool { lock.withLock { !$0.state.isTerminal } }
+
+    // Only the owning scope serializes replacement. A candidate can be
+    // claimed once. Notifications and cancellation handlers may reenter it.
+    func bind(
+        replacing previous: Resumable?, onFinish: @escaping @Sendable () -> Void
+    ) -> (@Sendable () -> Void)? {
+        lock.withLock { storage in
+            guard storage.onFinish == nil, !storage.state.isTerminal else { return nil }
+            storage.onFinish = onFinish
+            let retired = previous?.prepareCancellation()
+            let changed = startInitial(&storage, after: retired?.task)
+            return { [self] in
+                retired?.deliver()
+                if changed { notifyStateChanged() }
+            }
+        }
+    }
+
+    @discardableResult
+    private func startInitial(_ storage: inout Storage, after prior: Task<Void, Never>? = nil) -> Bool {
+        guard storage.task == nil, storage.initial != nil || prior != nil else { return false }
+        let plan = storage.initial
+        storage.initial = nil
+        storage.state = .running
+        storage.task = execute(after: prior) { plan }
+        return true
     }
 
     var pendingWaiterCount: Int { lock.withLock { $0.waiters.count } }
@@ -227,12 +279,21 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
 
     // Only the operation owns these tasks. No reader awaits a task handle,
     // so a cancelled reader can leave without affecting the other readers.
-    private func execute(_ build: @escaping @Sendable () async -> Plan) -> Task<Void, Never> {
+    private func execute(
+        after prior: Task<Void, Never>? = nil,
+        _ build: @escaping @Sendable () async -> Plan?
+    ) -> Task<Void, Never> {
         ExecutionOwner(resumable: id).task { [self] in
+            // Even a cancelled intermediate replacement must join its
+            // predecessor before the next attempt can begin.
+            await prior?.value
             do {
+                // A scope can settle this attempt before delivering Task.cancel().
+                guard isPending else { throw CancellationError() }
                 try Task.checkCancellation()
-                let plan = await ExecutionOwner.scoped(build)
-                try await plan.run(named: name, instrumentation: .automatic)
+                if let plan = await ExecutionOwner.scoped(build) {
+                    try await plan.run(named: name, instrumentation: .automatic)
+                }
                 finished(error: nil)
             } catch {
                 finished(error: error)
@@ -274,7 +335,21 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     }
 
     private func update<T: Sendable>(_ change: @Sendable (inout Storage) -> T) -> T {
-        let (result, changed, outcome, waiters, retained) = lock.withLock { storage in
+        let (result, publish) = prepareUpdate(change)
+        publish()
+        return result
+    }
+
+    private func notifyStateChanged() {
+        registrar.withMutation(of: self, keyPath: \.state) {}
+    }
+
+    // Separate the state transition from delivery so a scope can reserve a
+    // successor atomically without invoking user code under either lock.
+    private func prepareUpdate<T: Sendable>(
+        _ change: @Sendable (inout Storage) -> T
+    ) -> (T, @Sendable () -> Void) {
+        let (result, changed, outcome, waiters, retained, finish) = lock.withLock { storage in
             let previous = storage.state
             let result = change(&storage)
             let changed = storage.state != previous
@@ -288,14 +363,18 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
                 storage.continuation = nil
                 if storage.state != .completed { storage.response = nil }
             }
-            return (result, changed, outcome, waiters, retained)
+            let finish = storage.state.isTerminal && storage.task == nil ? storage.onFinish : nil
+            if finish != nil { storage.onFinish = nil }
+            return (result, changed, outcome, waiters, retained, finish)
         }
-        defer { withExtendedLifetime(retained) {} }
-        if changed { registrar.withMutation(of: self, keyPath: \.state) {} }
-        if let outcome {
-            for waiter in waiters.values { waiter.resume(with: outcome) }
-        }
-        return result
+        return (result, { [self] in
+            defer { withExtendedLifetime(retained) {} }
+            finish?()
+            if changed { notifyStateChanged() }
+            if let outcome {
+                for waiter in waiters.values { waiter.resume(with: outcome) }
+            }
+        })
     }
 }
 

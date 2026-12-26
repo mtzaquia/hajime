@@ -1,0 +1,153 @@
+//
+//  Copyright (c) 2026 @mtzaquia
+//
+//  Permission is hereby granted, free of charge, to any person obtaining a copy
+//  of this software and associated documentation files (the "Software"), to deal
+//  in the Software without restriction, including without limitation the rights
+//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//  copies of the Software, and to permit persons to whom the Software is
+//  furnished to do so, subject to the following conditions:
+//
+//  The above copyright notice and this permission notice shall be included in all
+//  copies or substantial portions of the Software.
+//
+//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//  SOFTWARE.
+//
+
+import Foundation
+import os
+
+/// Owns related callback operations until they finish or the scope is cancelled.
+///
+/// Keep one scope for the lifetime of a session or feature. Beginning an
+/// operation schedules its initial work without requiring a reader. Standalone
+/// resumables and bootstrap attempts have independent lifetimes.
+///
+/// ``cancel()`` closes the scope permanently. Releasing it also requests
+/// cancellation. Await cancellation before disposing shared resources.
+public final class Scope: Sendable {
+    /// How to handle another operation with the same name and input type.
+    public enum Policy: Sendable {
+        /// Run separately. Independent operations never participate in matching.
+        case independent
+        /// Cancel the matching attempt and wait for its work before starting the new one.
+        case replace
+        /// Return the matching pending attempt, leaving the unused candidate untouched.
+        case reuse
+    }
+
+    private struct Key: Hashable {
+        let name: String
+        let type: ObjectIdentifier
+    }
+
+    private struct Storage {
+        var closed = false
+        var members: [UUID: any ScopedOperation] = [:]
+        var current: [Key: UUID] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: Storage())
+
+    /// Creates an open scope with no operations.
+    public init() {}
+
+    deinit {
+        for cancellation in close().values { cancellation.deliver() }
+    }
+
+    /// Binds an operation to this scope and schedules its initial plan.
+    ///
+    /// Pass a fresh instance for each attempt. A replacement can receive
+    /// callbacks while its predecessor returns. Deliver callbacks to the
+    /// returned operation and correlate external responses with their requests.
+    /// A closed scope cancels new candidates. Beginning an already bound or
+    /// terminal operation does not restart it.
+    ///
+    /// - Parameters:
+    ///   - operation: The candidate to start and retain until teardown finishes.
+    ///   - policy: Whether to run independently, replace a match or reuse one.
+    /// - Returns: The selected operation, which may be an existing instance for `.reuse`.
+    @discardableResult
+    public func begin<Input: Sendable>(
+        _ operation: Resumable<Input>, policy: Policy = .independent
+    ) -> Resumable<Input> {
+        let id = operation.id
+        let key = policy == .independent ? nil : Key(
+            name: operation.name, type: ObjectIdentifier(Resumable<Input>.self)
+        )
+        let (selected, publish) = lock.withLock { storage -> (Resumable<Input>, (@Sendable () -> Void)?) in
+            guard !storage.closed else {
+                let rejection = operation.prepareCancellation(onlyIfUnbound: true)
+                return (operation, { rejection.deliver() })
+            }
+            guard storage.members[id] == nil else { return (operation, nil) }
+            let previous = key.flatMap { storage.current[$0] }
+                .flatMap { storage.members[$0] as? Resumable<Input> }
+            if policy == .reuse, let previous, previous.isPending {
+                return (previous, nil)
+            }
+            let publish = operation.bind(replacing: previous) { [weak self] in
+                self?.remove(id, key: key)
+            }
+            if publish != nil {
+                storage.members[id] = operation
+                if let key { storage.current[key] = id }
+            }
+            return (operation, publish)
+        }
+        publish?()
+        return selected
+    }
+
+    /// Permanently closes the scope, cancels all members and awaits their teardown.
+    ///
+    /// All members receive cancellation before this call waits for any of them.
+    /// From a member's own work, the call only requests cancellation to avoid
+    /// waiting on itself. Call again from outside to join outstanding work.
+    public func cancel() async {
+        let cancellations = close()
+        for cancellation in cancellations.values { cancellation.deliver() }
+        if let caller = ExecutionOwner.current?.resumableID, cancellations[caller] != nil { return }
+        for cancellation in cancellations.values { await cancellation.task?.value }
+    }
+
+    // Mark every outcome before observers or cancellation handlers can
+    // synchronously deliver a callback to another member.
+    private func close() -> [UUID: OperationCancellation] {
+        lock.withLock {
+            $0.closed = true
+            return $0.members.mapValues { $0.prepareCancellation(onlyIfUnbound: false) }
+        }
+    }
+
+    private func remove(_ id: UUID, key: Key?) {
+        let removed = lock.withLock { storage in
+            if let key, storage.current[key] == id { storage.current[key] = nil }
+            return storage.members.removeValue(forKey: id)
+        }
+        withExtendedLifetime(removed) {}
+    }
+}
+
+struct OperationCancellation: Sendable {
+    let task: Task<Void, Never>?
+    let publish: @Sendable () -> Void
+
+    func deliver() {
+        task?.cancel()
+        publish()
+    }
+}
+
+private protocol ScopedOperation: Sendable {
+    func prepareCancellation(onlyIfUnbound: Bool) -> OperationCancellation
+}
+
+extension Resumable: ScopedOperation {}
