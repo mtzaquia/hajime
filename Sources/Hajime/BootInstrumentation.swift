@@ -124,7 +124,9 @@ public struct BootInstrumentation: Sendable {
     /// Capture the trace in the returned closure to pair overlapping intervals
     /// even when their names match. Return `nil` for scopes you ignore. Both
     /// callbacks run synchronously on the reporting task and may overlap
-    /// callbacks for other intervals. Keep them short and thread-safe.
+    /// callbacks for other intervals. There is no main actor guarantee.
+    /// Keep them short and thread-safe. Count `.step` starts per `runID`
+    /// for executed occurrences. Skipped steps have no timing interval.
     public static func intervals(
         _ begin: @escaping @Sendable (Interval) -> (@Sendable (Measurement) -> Void)?
     ) -> BootInstrumentation {

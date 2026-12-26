@@ -82,9 +82,39 @@ records the request timestamp in `start()`. Its root and scheduling begin
 callbacks and signposts run later on the scheduled task. Use the completed
 measurement's `duration` to include time before a live tracer could start.
 
+There is no main actor guarantee. Use a thread-safe adapter with an immutable
+snapshot of any session metadata needed by a synchronous tracer. A `Sendable`
+conformance alone gives no access to main actor state. If the tracer requires
+the main actor, keep the trace inside an actor-isolated operation. Scheduling
+separate tasks for start and stop can shift timestamps or reorder the calls.
+
 Step conditions run before `.step` and `.operation` intervals begin. Slow
 conditions can explain gaps between steps in a root trace. Skipped steps
-have no timing intervals.
+emit [progress](progress.md) only. A zero-duration interval would count
+a skip as executed work in timing summaries.
+
+## Count started steps
+
+For a `task_count` metric, decide whether the count covers declarations,
+steps started by readiness, or all steps that eventually start. Only the
+declared count is known upfront. To count starts, increment a thread-safe
+counter once for each `.step` interval. Group by `runID` so a retiring run
+cannot add to the next attempt's count.
+
+```swift
+let instrumentation = BootInstrumentation.intervals { interval in
+  if case .step = interval.scope {
+    telemetry.incrementTaskCount(for: interval.runID)
+  }
+  return nil
+}
+```
+
+Count both occurrences of a repeated name. Ignore `.operation` to avoid
+counting each step twice. If you sample the counter at the end of the
+`.bootstrap` interval, a released group may still start more steps later.
+For a final total, accumulate the increments per run in the telemetry
+service. A failed or cancelled run may never reach some declarations.
 
 ## Interpret a measurement
 
@@ -156,6 +186,21 @@ Inspect `boot.state` for a failed attempt and `boot.nonFatalFailures` for
 errors after [background release](bootstrap.md#follow-the-outcome). Those
 errors produce warnings even in release builds with `.disabled` timing and
 `.off` logging. Optional lifecycle logs compile out of release builds.
+
+## Investigate a stalled teardown
+
+Hajime logs a warning after five seconds of pending bootstrap teardown. It appears once per retiring attempt, including in release builds
+with `.disabled` timing and `.off` logging.
+
+```text
+[boot] ⚠︎ teardown pending | boot="app-launch" attempt=2 elapsed=5.003s active=["sync"]
+```
+
+Look for an operation or step condition that ignores cancellation or a
+callback bridge that never resumes. The active list identifies outstanding
+step occurrences, including duplicate names. It can be empty during work
+outside a step, such as a plan condition. The warning leaves the join in
+place. The next attempt must wait until the old work releases its resources.
 
 ## Keep diagnostic data safe
 

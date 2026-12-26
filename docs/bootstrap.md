@@ -90,7 +90,8 @@ Cancellation is cooperative. A step that ignores it can delay teardown and
 replacement indefinitely. Call `cancel()` from outside the coordinator to await
 teardown. A call inside its own step requests cancellation and returns to let
 the step finish. A superseded step cannot cancel its replacement. Releasing
-the coordinator also requests cancellation.
+the coordinator also requests cancellation. A [slow teardown warning](diagnostics.md#investigate-a-stalled-teardown)
+helps identify work delaying sign-out or a restart.
 
 A failed attempt makes `waitUntilReady()` throw the original error. A cancelled
 attempt throws `CancellationError`. Call `start()` explicitly to retry.
@@ -188,6 +189,24 @@ let boot = Bootstrap {
 Both branches must finish or release before routing. Inside each group,
 use ordinary steps, plans and parallel groups. Nested `Background` declarations
 and `Background` inside `Plan` are compile-time errors.
+
+### Isolate independent failures
+
+One `Background { Parallel { … } }` shares a failure boundary. A failed
+branch requests cancellation of its unfinished siblings even after release.
+Give each independent operation its own immediately released group when it
+should keep running if another operation fails.
+
+```swift
+let boot = Bootstrap {
+  Background { refreshConfiguration }
+  Background { registerPushNotifications }
+  Background { preloadImages }
+}
+```
+
+Each group above can run concurrently. All three still participate in teardown.
+With a positive budget, an error before release can still fail the entire boot.
 
 ### Follow the outcome
 

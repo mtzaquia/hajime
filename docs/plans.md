@@ -80,6 +80,9 @@ Step("refresh-cache", priority: .utility) {
 ```
 
 Handle recoverable failures locally. This example still waits for the fallback.
+If it succeeds, the step reports `.succeeded`. Record the recovery in the app
+if you need to distinguish it from a successful refresh. Catch only errors
+the app can recover from so cancellation and unexpected failures propagate.
 Any unhandled failure stops the sequence. A [released background group](bootstrap.md#give-work-a-readiness-budget)
 records failures separately. Keep cancellation cooperative, especially when
 bridging a callback or doing long synchronous work.

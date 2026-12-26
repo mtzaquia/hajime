@@ -38,6 +38,27 @@ private actor TraceIdentifierProbe {
 
 @Suite("Hajime diagnostics", .serialized)
 struct DiagnosticsTests {
+    @Test("Teardown warnings use the retiring attempt and only outstanding occurrences")
+    func teardownWarning() throws {
+        let tasks = BootTasks(name: "app", attempt: 7)
+        var first = Step("sync") {}
+        first.progressID = BootProgress.ID()
+        var second = first
+        second.progressID = BootProgress.ID()
+        tasks.enter(first)
+        tasks.enter(second)
+        #expect(tasks.pendingWarning(after: .seconds(5)) == nil)
+        tasks.cancel()
+        tasks.cancel()
+        let warning = try #require(tasks.pendingWarning(after: .seconds(5)))
+        #expect(warning.message == #"[boot] ⚠︎ teardown pending | boot="app" attempt=7 elapsed=5.000s active=["sync", "sync"]"#)
+        tasks.leave(first)
+        #expect(tasks.pendingWarning(after: .seconds(6))?.message.hasSuffix(#"active=["sync"]"#) == true)
+        tasks.leave(second)
+        tasks.finish()
+        #expect(tasks.pendingWarning(after: .seconds(7)) == nil)
+    }
+
     @Test("Timing events separate readiness, scheduling, and background work")
     func rendersTimingBreakdown() throws {
         let runID = try #require(UUID(uuidString: "12345678-0000-0000-0000-000000000000"))

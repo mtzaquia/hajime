@@ -46,7 +46,7 @@ public enum Hajime {
 
     /// The amount of orchestration detail emitted in debug builds.
     public enum DebugLogLevel: Equatable, Sendable {
-        /// Disables optional lifecycle logs while retaining non-fatal failure warnings.
+        /// Disables optional lifecycle logs while retaining failure and teardown warnings.
         case off
 
         /// Logs boot, step and readiness-release outcomes
@@ -65,7 +65,7 @@ public enum Hajime {
     /// Logging is ``DebugLogLevel/off`` by default, and reads and writes are safe
     /// from concurrent tasks. Each boot execution receives a trace identifier
     /// inherited by its steps. Diagnostic calls are compiled out when the
-    /// Hajime module is built without `DEBUG`. Non-fatal failure warnings
+    /// Hajime module is built without `DEBUG`. Non-fatal failure and prolonged teardown warnings
     /// remain enabled at every level and in release builds.
     ///
     /// ```swift
@@ -177,9 +177,13 @@ enum HajimeLogEvent {
 
 enum HajimeWarning {
     case nonFatalFailure(step: String, attempt: UInt64, errorType: String)
+    case slowTeardown(boot: String, attempt: UInt64, elapsed: Duration, steps: [String])
 
     var message: String {
         switch self {
+        case let .slowTeardown(boot, attempt, elapsed, steps):
+            "[boot] ⚠︎ teardown pending | boot=\(boot.debugDescription) attempt=\(attempt) "
+                + "elapsed=\(elapsed.hajimeDescription) active=\(steps)"
         case let .nonFatalFailure(step, attempt, errorType):
             "[step] ⚠︎ non-fatal failure | step=\(step.debugDescription) attempt=\(attempt) error=\(errorType)"
         }

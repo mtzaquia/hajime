@@ -75,6 +75,10 @@ rename on a function returning `Plan` fails to compile. Let `Plan { … }` or
   reflect a cancellation request immediately.
 - Non-fatal failures emit release warnings. Check that step names contain
   only safe diagnostic text.
+- Keep the `.failed(let failure)` pattern. Use
+  [`step.isNonFatalFailure`](progress.md#report-non-fatal-failures) to distinguish
+  contained failures, including on replay. If cancellation stalls, check the
+  [teardown warning](diagnostics.md#investigate-a-stalled-teardown).
 
 See [Readiness](bootstrap.md) for the full lifecycle.
 

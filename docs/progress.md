@@ -120,7 +120,10 @@ current attempt, read `boot.nonFatalFailures`. It resets on start.
 nested steps, background work and steps with `.when` conditions. A builder
 `if` that excludes a step at construction leaves it out of the count.
 The total stays fixed across attempts, even if a failure prevents an attempt
-from reaching every step.
+from reaching every step. For a live count of started steps, keep the
+distinct IDs of non-skipped events per attempt. A later subscriber may
+see only the final phase of a step. For telemetry, you can also
+[count step intervals](diagnostics.md#count-started-steps).
 
 To record final outcomes, filter the existing stream.
 

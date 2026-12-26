@@ -82,7 +82,7 @@ public final class Bootstrap: Observable, Sendable {
 
     private struct Run: Sendable {
         let id: BootRunID
-        let background: BackgroundTasks
+        let tasks: BootTasks
         let task: Task<Void, Never>
     }
 
@@ -190,7 +190,7 @@ public final class Bootstrap: Observable, Sendable {
     /// with ``BootProgress/isNonFatalFailure``.
     public var nonFatalFailures: [StepFailure] { feed.failures }
 
-    var hasBackgroundWork: Bool { lock.withLock { $0.run?.background.isEmpty == false } }
+    var hasBackgroundWork: Bool { lock.withLock { $0.run?.tasks.hasBackgroundWork == true } }
     var pendingReadinessCount: Int { lock.withLock { $0.waiters.count } }
     var stateUpdateSubscriberCount: Int { lock.withLock { $0.subscribers.count } }
     var progressSubscriberCount: Int { feed.subscriberCount }
@@ -215,14 +215,15 @@ public final class Bootstrap: Observable, Sendable {
             let id = BootRunID(ownerID: ownerID, attempt: attempt)
             let previous = (storage.state, feed.reset(attempt: attempt))
             _ = storage.transition(to: .booting(attempt: attempt))
-            let background = BackgroundTasks()
+            let tasks = BootTasks(name: name, attempt: attempt)
             let task = ExecutionOwner(boot: id).task { [weak self, name, instrumentation, plan, stepNames, feed] in
+                defer { tasks.finish() }
                 let timing = BootRunInstrumentation(
                     bootstrap: name, attempt: attempt, configuration: instrumentation,
                     requestedAt: requestedAt, stepNames: stepNames
                 )
                 let context = BootExecutionContext(
-                    instrumentation: timing, attempt: attempt, progress: feed, background: background
+                    instrumentation: timing, attempt: attempt, progress: feed, tasks: tasks
                 )
                 await prior?.task.value
                 await withTaskCancellationHandler {
@@ -234,17 +235,17 @@ public final class Bootstrap: Observable, Sendable {
                         try Task.checkCancellation()
                         result = .success(())
                     } catch {
-                        background.cancel()
+                        tasks.cancel()
                         result = .failure(error)
                     }
                     timing.finish(result)
                     self?.finish(id, result: result)
-                    await background.drain()
+                    await tasks.drain()
                 } onCancel: {
-                    background.cancel()
+                    tasks.cancel()
                 }
             }
-            storage.run = Run(id: id, background: background, task: task)
+            storage.run = Run(id: id, tasks: tasks, task: task)
             return (prior, previous)
         }
         // An app error's deinit may synchronously read or change the coordinator.
@@ -293,6 +294,8 @@ public final class Bootstrap: Observable, Sendable {
     /// because the step cannot wait for itself to return. A superseded
     /// step cannot cancel its replacement. An app task created by a step
     /// shares its self-wait guard until the step's operation returns.
+    /// After five seconds of pending teardown, Hajime logs one warning
+    /// and keeps waiting for the attempt to finish.
     public func cancel() async {
         let current = ExecutionOwner.current?.bootID
         let caller = current?.ownerID == ownerID ? current : nil

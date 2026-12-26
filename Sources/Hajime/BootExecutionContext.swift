@@ -93,22 +93,24 @@ struct BootExecutionContext: Sendable {
     let instrumentation: BootRunInstrumentation
     let attempt: UInt64
     let progress: BootProgressFeed?
-    let background: BackgroundTasks?
+    let tasks: BootTasks?
     var group: BackgroundGroup?
 
     init(
         instrumentation: BootRunInstrumentation, attempt: UInt64 = 1,
-        progress: BootProgressFeed? = nil, background: BackgroundTasks? = nil
+        progress: BootProgressFeed? = nil, tasks: BootTasks? = nil
     ) {
         self.instrumentation = instrumentation
         self.attempt = attempt
         self.progress = progress
-        self.background = background
+        self.tasks = tasks
     }
 
     func skip(_ step: Step) { report(step, .skipped) }
 
     func execute(_ step: Step) async throws {
+        tasks?.enter(step)
+        defer { tasks?.leave(step) }
         guard try await step.shouldRun() else { return skip(step) }
         try Task.checkCancellation()
         report(step, .running)
@@ -126,7 +128,7 @@ struct BootExecutionContext: Sendable {
     }
 
     func executeBackground(_ node: PlanNode, budget: Duration) async throws {
-        guard let background, let progress, let id = ExecutionOwner.current?.bootID else {
+        guard let tasks, let progress, let id = ExecutionOwner.current?.bootID else {
             preconditionFailure("Only a bootstrap can declare background work")
         }
         // Waiting on a task handle can elevate it to the waiter's priority.
@@ -144,7 +146,7 @@ struct BootExecutionContext: Sendable {
         let wait = budget > .zero ? instrumentation.start(.readinessBudget(steps: names)) : nil
         let deadline = ContinuousClock.now.advanced(by: budget)
         let channel = budget > .zero ? AsyncStream.makeStream(of: StepResult.self) : nil
-        let driver = background.launch(priority: priority) { [child, sender = channel?.continuation] in
+        let driver = tasks.launch(priority: priority) { [child, sender = channel?.continuation] in
             let result: StepResult
             do {
                 try await ExecutionOwner(boot: id, group: group).run {
@@ -316,24 +318,41 @@ final class BackgroundGroup: Sendable {
     }
 }
 
-/// A single owner cancels every group and waits without boosting the
-/// priority of background operations by awaiting their task handles.
-final class BackgroundTasks: Sendable {
+/// Tracks an attempt through teardown, independently of progress replay.
+/// Only background drivers need explicit handles. The plan joins required work.
+final class BootTasks: Sendable {
     private struct Storage {
         var tasks: [UUID: Task<Void, Never>] = [:]
+        var active: [BootProgress.ID: String] = [:]
+        var watchdog: Task<Void, Never>?
         var cancelled = false
         var drained: CheckedContinuation<Void, Never>?
     }
 
-    private let background = OSAllocatedUnfairLock(initialState: Storage())
+    private let lock = OSAllocatedUnfairLock(initialState: Storage())
+    private let name: String
+    private let attempt: UInt64
 
-    var isEmpty: Bool { background.withLock { $0.tasks.isEmpty } }
+    init(name: String, attempt: UInt64) {
+        self.name = name
+        self.attempt = attempt
+    }
+
+    func enter(_ step: Step) {
+        lock.withLock { $0.active[step.progressID] = step.name }
+    }
+
+    func leave(_ step: Step) {
+        lock.withLock { $0.active[step.progressID] = nil }
+    }
+
+    var hasBackgroundWork: Bool { lock.withLock { !$0.tasks.isEmpty } }
 
     func launch(
         priority: TaskPriority?, _ work: @escaping @Sendable () async -> Void
     ) -> Task<Void, Never>? {
         let id = UUID()
-        return background.withLock { storage in
+        return lock.withLock { storage in
             guard !storage.cancelled else { return nil }
             let task = Task(priority: priority) { [self] in
                 await work()
@@ -345,18 +364,43 @@ final class BackgroundTasks: Sendable {
     }
 
     func cancel() {
-        let tasks = background.withLock {
-            $0.cancelled = true
-            return $0.tasks.values
+        let tasks = lock.withLock { storage -> [Task<Void, Never>] in
+            guard !storage.cancelled else { return [] }
+            storage.cancelled = true
+            let start = ContinuousClock.now
+            // The warning must run independently of the cancelled task and
+            // must never extend the lifetime of the attempt or app task locals.
+            storage.watchdog = Task.detached(priority: .utility) { [weak self] in
+                do { try await Task.sleep(until: start.advanced(by: .seconds(5)), clock: .continuous) }
+                catch { return }
+                if let warning = self?.pendingWarning(after: start.duration(to: .now)) {
+                    hajimeLog.hajimeWarning(warning)
+                }
+            }
+            return Array(storage.tasks.values)
         }
         for task in tasks { task.cancel() }
+    }
+
+    func pendingWarning(after elapsed: Duration) -> HajimeWarning? {
+        let active = lock.withLock { $0.watchdog == nil ? nil : $0.active }
+        guard let active else { return nil }
+        return .slowTeardown(boot: name, attempt: attempt, elapsed: elapsed, steps: active.values.sorted())
+    }
+
+    func finish() {
+        let watchdog = lock.withLock { storage in
+            defer { storage.watchdog = nil }
+            return storage.watchdog
+        }
+        watchdog?.cancel()
     }
 
     // Only the run waits here, after the last possible registration. Waiting
     // directly on each task would escalate utility work to the run's priority.
     func drain() async {
         await withCheckedContinuation { continuation in
-            let empty = background.withLock { storage in
+            let empty = lock.withLock { storage in
                 if storage.tasks.isEmpty { return true }
                 storage.drained = continuation
                 return false
@@ -366,7 +410,7 @@ final class BackgroundTasks: Sendable {
     }
 
     private func finished(_ id: UUID) {
-        let drained = background.withLock { storage -> CheckedContinuation<Void, Never>? in
+        let drained = lock.withLock { storage -> CheckedContinuation<Void, Never>? in
             storage.tasks.removeValue(forKey: id)
             guard storage.tasks.isEmpty else { return nil }
             defer { storage.drained = nil }
