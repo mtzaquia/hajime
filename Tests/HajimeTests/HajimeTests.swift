@@ -84,19 +84,19 @@ struct BootPlanDSLTests {
     @Test("Root steps execute in declaration order")
     func executesRootStepsSequentially() async throws {
         let trace = ExecutionTrace()
-        let bootstrap = Bootstrap {
-            BootStep("first") {
+        let plan = Plan {
+            Step("first") {
                 await trace.append("first")
             }
-            BootStep("second") {
+            Step("second") {
                 await trace.append("second")
             }
-            BootStep("third") {
+            Step("third") {
                 await trace.append("third")
             }
         }
 
-        try await bootstrap.run()
+        try await plan.run()
 
         #expect(await trace.events == ["first", "second", "third"])
     }
@@ -104,30 +104,30 @@ struct BootPlanDSLTests {
     @Test("Parallel children overlap and the surrounding sequence waits")
     func executesParallelChildrenConcurrently() async throws {
         let trace = ExecutionTrace()
-        let bootstrap = Bootstrap {
-            BootStep("before") {
+        let plan = Plan {
+            Step("before") {
                 await trace.append("before")
             }
 
             Parallel {
-                BootStep("session") {
+                Step("session") {
                     await trace.begin("session")
                     try await Task.sleep(for: .milliseconds(40))
                     await trace.end("session")
                 }
-                BootStep("configuration") {
+                Step("configuration") {
                     await trace.begin("configuration")
                     try await Task.sleep(for: .milliseconds(40))
                     await trace.end("configuration")
                 }
             }
 
-            BootStep("after") {
+            Step("after") {
                 await trace.append("after")
             }
         }
 
-        try await bootstrap.run()
+        try await plan.run()
 
         let events = await trace.events
         #expect(events.first == "before")
@@ -138,17 +138,17 @@ struct BootPlanDSLTests {
     @Test("A thrown error skips later sequential steps")
     func stopsSequentialExecutionAfterFailure() async {
         let trace = ExecutionTrace()
-        let bootstrap = Bootstrap {
-            BootStep("failing") {
+        let plan = Plan {
+            Step("failing") {
                 throw TestFailure.expected
             }
-            BootStep("skipped") {
+            Step("skipped") {
                 await trace.append("skipped")
             }
         }
 
         await #expect(throws: TestFailure.self) {
-            try await bootstrap.run()
+            try await plan.run()
         }
         #expect(await trace.events.isEmpty)
     }
@@ -156,25 +156,25 @@ struct BootPlanDSLTests {
     @Test("Extracted plans compose into the surrounding sequence")
     func composesNestedPlans() async throws {
         let trace = ExecutionTrace()
-        let nested = BootPlan {
-            BootStep("nested-first") {
+        let nested = Plan {
+            Step("nested-first") {
                 await trace.append("nested-first")
             }
-            BootStep("nested-second") {
+            Step("nested-second") {
                 await trace.append("nested-second")
             }
         }
-        let bootstrap = Bootstrap {
-            BootStep("before") {
+        let plan = Plan {
+            Step("before") {
                 await trace.append("before")
             }
             nested
-            BootStep("after") {
+            Step("after") {
                 await trace.append("after")
             }
         }
 
-        try await bootstrap.run()
+        try await plan.run()
 
         #expect(await trace.events == [
             "before",
@@ -187,24 +187,24 @@ struct BootPlanDSLTests {
     @Test("An extracted plan remains sequential inside a parallel group")
     func preservesExtractedPlanGroupingInsideParallel() async throws {
         let trace = ExecutionTrace()
-        let nested = BootPlan {
-            BootStep("nested-first") {
+        let nested = Plan {
+            Step("nested-first") {
                 await trace.append("nested-first")
             }
-            BootStep("nested-second") {
+            Step("nested-second") {
                 await trace.append("nested-second")
             }
         }
-        let bootstrap = Bootstrap {
+        let plan = Plan {
             Parallel {
                 nested
-                BootStep("sibling") {
+                Step("sibling") {
                     await trace.append("sibling")
                 }
             }
         }
 
-        try await bootstrap.run()
+        try await plan.run()
 
         let events = await trace.events
         let firstIndex = try #require(events.firstIndex(of: "nested-first"))
@@ -215,13 +215,13 @@ struct BootPlanDSLTests {
     @Test("A parallel failure cancels an unfinished sibling")
     func cancelsParallelSiblingAfterFailure() async {
         let trace = ExecutionTrace()
-        let bootstrap = Bootstrap {
+        let plan = Plan {
             Parallel {
-                BootStep("failing") {
+                Step("failing") {
                     try await Task.sleep(for: .milliseconds(20))
                     throw TestFailure.expected
                 }
-                BootStep("unfinished") {
+                Step("unfinished") {
                     do {
                         try await Task.sleep(for: .seconds(10))
                     } catch is CancellationError {
@@ -233,7 +233,7 @@ struct BootPlanDSLTests {
         }
 
         await #expect(throws: TestFailure.self) {
-            try await bootstrap.run()
+            try await plan.run()
         }
         #expect(await trace.events == ["cancelled"])
     }
@@ -243,21 +243,21 @@ struct BootPlanDSLTests {
         let trace = ExecutionTrace()
         let includesConditionalStep = true
         let names = ["loop-one", "loop-two"]
-        let bootstrap = Bootstrap {
+        let plan = Plan {
             if includesConditionalStep {
-                BootStep("conditional") {
+                Step("conditional") {
                     await trace.append("conditional")
                 }
             }
 
             for name in names {
-                BootStep(name) {
+                Step(name) {
                     await trace.append(name)
                 }
             }
         }
 
-        try await bootstrap.run()
+        try await plan.run()
 
         #expect(await trace.events == ["conditional", "loop-one", "loop-two"])
     }
@@ -266,22 +266,22 @@ struct BootPlanDSLTests {
         for priority: TaskPriority?
     ) async throws -> TaskPriority {
         let probe = PriorityProbe()
-        let step: BootStep
+        let step: Step
         if let priority {
-            step = BootStep("priority", priority: priority) {
+            step = Step("priority", priority: priority) {
                 await probe.record(Task.currentPriority)
             }
         } else {
-            step = BootStep("priority") {
+            step = Step("priority") {
                 await probe.record(Task.currentPriority)
             }
         }
 
-        let bootstrap = Bootstrap {
+        let plan = Plan {
             step
         }
         let runTask = Task.detached(priority: .background) {
-            try await bootstrap.run()
+            try await plan.run()
         }
 
         let recordedPriority = try await probe.next()

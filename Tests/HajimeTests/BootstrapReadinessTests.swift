@@ -101,7 +101,7 @@ struct BootstrapReadinessTests {
     func waitsFromIdleUntilReady() async throws {
         let probe = BootSuspensionProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -115,7 +115,7 @@ struct BootstrapReadinessTests {
         bootstrap.start()
         try await probe.waitForStarts(1)
 
-        #expect(bootstrap.state == .booting)
+        #expect(bootstrap.state == .booting(attempt: 1))
         #expect(!bootstrap.isReady)
 
         await probe.release()
@@ -129,7 +129,7 @@ struct BootstrapReadinessTests {
     func resumesConcurrentWaiters() async throws {
         let probe = BootSuspensionProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -155,7 +155,7 @@ struct BootstrapReadinessTests {
     func supersedesCurrentExecution() async throws {
         let probe = BootSuspensionProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -169,7 +169,7 @@ struct BootstrapReadinessTests {
         try await probe.waitForStarts(2)
         try await probe.waitForCancellations(1)
 
-        #expect(bootstrap.state == .booting)
+        #expect(bootstrap.state == .booting(attempt: 2))
 
         await probe.release()
         try await waiter.value
@@ -183,7 +183,7 @@ struct BootstrapReadinessTests {
     func serializesConcurrentStarts() async throws {
         let probe = BootSuspensionProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -207,7 +207,7 @@ struct BootstrapReadinessTests {
     func isolatesWaiterCancellation() async throws {
         let probe = BootSuspensionProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -223,7 +223,7 @@ struct BootstrapReadinessTests {
         await #expect(throws: CancellationError.self) {
             try await waiter.value
         }
-        #expect(bootstrap.state == .booting)
+        #expect(bootstrap.state == .booting(attempt: 1))
 
         await probe.release()
         try await bootstrap.waitUntilReady()
@@ -234,7 +234,7 @@ struct BootstrapReadinessTests {
     @Test("A failure is observable through state and every waiter")
     func propagatesBootFailure() async throws {
         let bootstrap = Bootstrap {
-            BootStep("failing") {
+            Step("failing") {
                 throw ReadinessFailure.expected
             }
         }
@@ -254,26 +254,26 @@ struct BootstrapReadinessTests {
         #expect(!bootstrap.isReady)
     }
 
-    @Test("Cancelling after readiness does not rewrite the result")
-    func preservesCompletedReadiness() async throws {
+    @Test("Cancelling after readiness closes readiness")
+    func revokesCompletedReadiness() async throws {
         let bootstrap = Bootstrap {
-            BootStep("complete") {}
+            Step("complete") {}
         }
 
         bootstrap.start()
         try await bootstrap.waitUntilReady()
-        bootstrap.cancel()
+        await bootstrap.cancel()
 
-        #expect(bootstrap.state == .ready)
-        #expect(bootstrap.isReady)
-        try await bootstrap.waitUntilReady()
+        #expect(bootstrap.state == .cancelled)
+        #expect(!bootstrap.isReady)
+        await #expect(throws: CancellationError.self) { try await bootstrap.waitUntilReady() }
     }
 
     @Test("Explicit cancellation ends the pipe and its waiters")
     func cancelsExecutionAndWaiters() async throws {
         let probe = BootSuspensionProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -284,7 +284,7 @@ struct BootstrapReadinessTests {
             try await bootstrap.waitUntilReady()
         }
 
-        bootstrap.cancel()
+        await bootstrap.cancel()
 
         await #expect(throws: CancellationError.self) {
             try await waiter.value
@@ -294,46 +294,49 @@ struct BootstrapReadinessTests {
         #expect(!bootstrap.isReady)
     }
 
-    @Test("Cancelling run cancels the shared execution")
-    func runOwnsExecutionCancellation() async throws {
+    @Test("Cancelling a caller-owned plan joins its work")
+    func planCancellation() async throws {
         let probe = BootSuspensionProbe()
-        let bootstrap = Bootstrap {
-            BootStep("suspended") {
-                try await probe.hold()
-            }
-        }
-        let run = Task {
-            try await bootstrap.run()
-        }
-
+        let plan = Plan { Step("suspended") { try await probe.hold() } }
+        let run = Task { try await plan.run() }
         try await probe.waitForStarts(1)
         run.cancel()
-
-        await #expect(throws: CancellationError.self) {
-            try await run.value
-        }
+        await #expect(throws: CancellationError.self) { try await run.value }
         try await probe.waitForCancellations(1)
-        #expect(bootstrap.state == .cancelled)
     }
+
+    @Test("An already cancelled plan never starts")
+    func rejectsCancelledOwner() async throws {
+        let plan = Plan { Step("never") { Issue.record("Unexpected execution") } }
+        let owner = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await plan.run()
+        }
+        await #expect(throws: CancellationError.self) { try await owner.value }
+    }
+
     @Test("Cancellation followed by restart still awaits required teardown")
     func serializesRestartAfterCancellation() async throws {
         let probe = RequiredTeardownProbe()
         let bootstrap = Bootstrap(instrumentation: .disabled) {
-            BootStep("required") { try await probe.execute() }
+            Step("required") { try await probe.execute() }
         }
-        defer { bootstrap.cancel() }
         bootstrap.start()
         let deadline = TestDeadline("required operation has not started")
         while await probe.starts == 0 {
             try deadline.check()
             await Task.yield()
         }
-        bootstrap.cancel()
-        bootstrap.cancel() // Repeated cancellation must retain the dependency.
+        let joined = Task { await bootstrap.cancel() }
+        while bootstrap.state != .cancelled {
+            try deadline.check()
+            await Task.yield()
+        }
         bootstrap.start()
         // Give a wrongly detached replacement an opportunity to enter the gate.
         try await Task.sleep(for: .milliseconds(50))
         await probe.release()
+        await joined.value
         try await bootstrap.waitUntilReady()
         #expect(await probe.starts == 2)
         #expect(await probe.maximumActiveCount == 1)
@@ -343,11 +346,11 @@ struct BootstrapReadinessTests {
           arguments: [false, true])
     func cancelsWaiterBeforeReplayingResult(fails: Bool) async {
         let bootstrap = Bootstrap(instrumentation: .disabled) {
-            BootStep("outcome") {
+            Step("outcome") {
                 if fails { throw ReadinessFailure.expected }
             }
         }
-        _ = try? await bootstrap.run()
+        _ = try? await bootstrap.startAndWait()
         let waiter = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             try await bootstrap.waitUntilReady()
@@ -356,5 +359,4 @@ struct BootstrapReadinessTests {
             try await waiter.value
         }
     }
-
 }

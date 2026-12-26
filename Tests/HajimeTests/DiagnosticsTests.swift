@@ -42,27 +42,26 @@ struct DiagnosticsTests {
     func rendersTimingBreakdown() throws {
         let runID = try #require(UUID(uuidString: "12345678-0000-0000-0000-000000000000"))
         let measurement = BootInstrumentation.Measurement(
-            bootstrap: "app-launch", runID: runID, attempt: 2,
-            scope: .readinessBudget(step: "sync-icloud"),
+            bootstrap: "app-launch", runID: runID, attempt: 2, stepNames: ["sync-icloud"],
+            scope: .readinessBudget(steps: ["sync-icloud"]),
             startOffset: .milliseconds(125), duration: .seconds(2),
             outcome: .releasedReadiness
         )
         #expect(HajimeLogEvent.timing(measurement).message ==
-            "[timing][12345678] • measured | boot=\"app-launch\" attempt=2 scope=readiness_budget step=\"sync-icloud\" start=0.125s elapsed=2.000s outcome=released_readiness")
+            "[timing][12345678] • measured | boot=\"app-launch\" attempt=2 scope=readiness_budget steps=[\"sync-icloud\"] start=0.125s elapsed=2.000s outcome=released_readiness")
         let normal: [BootInstrumentation.Measurement.Scope] = [
             .bootstrap, .scheduling, .step(name: "store", priority: .userInitiated),
-            .signalWait(signal: "callback", step: "store"),
-            .nonBlocking(step: "sync"), .readinessBudget(step: "sync")
+            .background(steps: ["sync"]), .readinessBudget(steps: ["sync"])
         ]
         let trace: [BootInstrumentation.Measurement.Scope] = [
-            .operation(step: "store"), .signalHandler(signals: ["callback"], step: "store"), .parallel
+            .operation(step: "store"), .parallel
         ]
         for scope in normal { #expect(scope.timingLogLevel == .normal) }
         for scope in trace { #expect(scope.timingLogLevel == .trace) }
         #expect(BootInstrumentation.Measurement.Scope.operation(step: "a\nb").timingDescription ==
             "scope=operation step=\"a\\nb\"")
         let failure = BootInstrumentation.Measurement(
-            bootstrap: "app-launch", runID: runID, attempt: 2,
+            bootstrap: "app-launch", runID: runID, attempt: 2, stepNames: ["sync-icloud"],
             scope: .bootstrap, startOffset: .zero, duration: .zero,
             outcome: .init(SensitiveFailure())
         )
@@ -75,10 +74,14 @@ struct DiagnosticsTests {
         let previous = Hajime.debug
         defer { Hajime.debug = previous }
         Hajime.debug = .normal
-        let automatic = BootRunInstrumentation(bootstrap: "launch", attempt: 1, configuration: .automatic)
+        let automatic = BootRunInstrumentation(bootstrap: "launch", attempt: 1, configuration: .automatic, stepNames: [])
+        #if DEBUG
         #expect(automatic.traceID != nil)
         #expect(automatic.start(.step(name: "store", priority: .userInitiated)) != nil)
-        let disabled = BootRunInstrumentation(bootstrap: "launch", attempt: 1, configuration: .disabled)
+        #else
+        #expect(automatic.traceID == nil)
+        #endif
+        let disabled = BootRunInstrumentation(bootstrap: "launch", attempt: 1, configuration: .disabled, stepNames: [])
         #expect(disabled.traceID == nil)
         #expect(disabled.start(.bootstrap) == nil)
     }
@@ -86,11 +89,7 @@ struct DiagnosticsTests {
     @Test("Every event has a deliberate minimum level")
     func assignsEventLevels() {
         let normalEvents: [HajimeLogEvent] = [
-            .bootStarted(
-                stepCount: 4,
-                parallelGroupCount: 1,
-                nonBlockingStepCount: 1
-            ),
+            .bootStarted(stepCount: 4),
             .bootSucceeded,
             .bootCancelled,
             .bootFailed(error: SensitiveFailure()),
@@ -98,17 +97,10 @@ struct DiagnosticsTests {
             .stepSucceeded(name: "session"),
             .stepCancelled(name: "session"),
             .stepFailed(name: "session", error: SensitiveFailure()),
-            .stepBecameNonBlocking(name: "session", after: nil),
-            .stepBecameNonBlocking(
+            .stepReleasedReadiness(name: "session", after: nil),
+            .stepReleasedReadiness(
                 name: "configuration",
                 after: .milliseconds(250)
-            ),
-            .signalWaitRequested(name: "push-registration"),
-            .signalWaitCancelled(name: "push-registration"),
-            .signalSucceeded(name: "push-registration"),
-            .signalFailed(
-                name: "push-registration",
-                error: SensitiveFailure()
             ),
         ]
         let traceEvents: [HajimeLogEvent] = [
@@ -116,10 +108,6 @@ struct DiagnosticsTests {
             .parallelSucceeded(childCount: 2),
             .parallelCancelled(childCount: 2),
             .parallelFailed(childCount: 2, error: SensitiveFailure()),
-            .signalArmed(name: "push-registration", replacedRun: false),
-            .signalArmed(name: "push-registration", replacedRun: true),
-            .signalResultReplayed(name: "push-registration"),
-            .signalDuplicateResolutionIgnored(name: "push-registration"),
         ]
 
         for event in normalEvents {
@@ -158,11 +146,7 @@ struct DiagnosticsTests {
     func rendersStableMessages() {
         let messages = HajimeLogTrace.$id.withValue("12345678") {
             [
-                HajimeLogEvent.bootStarted(
-                    stepCount: 4,
-                    parallelGroupCount: 1,
-                    nonBlockingStepCount: 1
-                ).message,
+                HajimeLogEvent.bootStarted(stepCount: 4).message,
                 HajimeLogEvent.stepStarted(
                     name: "restore-session",
                     priority: .userInitiated
@@ -171,73 +155,28 @@ struct DiagnosticsTests {
                     name: "restore-session"
                 ).message,
                 HajimeLogEvent.parallelStarted(childCount: 2).message,
-                HajimeLogEvent.signalWaitRequested(
-                    name: "push-registration"
-                ).message,
-                HajimeLogEvent.signalArmed(
-                    name: "push-registration",
-                    replacedRun: false
-                ).message,
-                HajimeLogEvent.signalArmed(
-                    name: "push-registration",
-                    replacedRun: true
-                ).message,
-                HajimeLogEvent.signalSucceeded(
-                    name: "push-registration"
-                ).message,
-                HajimeLogEvent.signalResultReplayed(
-                    name: "push-registration"
-                ).message,
-                HajimeLogEvent.signalDuplicateResolutionIgnored(
-                    name: "push-registration"
-                ).message,
                 HajimeLogEvent.bootSucceeded.message,
             ]
         }
 
         #expect(messages == [
-            "[boot][12345678] → started | steps=4 parallel_groups=1 non_blocking_steps=1",
+            "[boot][12345678] → started | steps=4",
             "[step][12345678] → started | step=\"restore-session\" priority=user_initiated",
             "[step][12345678] ✓ completed | step=\"restore-session\"",
             "[parallel][12345678] → started | children=2",
-            "[signal][12345678] ⏳ waiting | signal=\"push-registration\"",
-            "[signal][12345678] → armed | signal=\"push-registration\"",
-            "[signal][12345678] ↻ rearmed | signal=\"push-registration\"",
-            "[signal][12345678] ✓ succeeded | signal=\"push-registration\"",
-            "[signal][12345678] ← replayed stored result | signal=\"push-registration\"",
-            "[signal][12345678] ⊘ duplicate resolution ignored | signal=\"push-registration\"",
             "[boot][12345678] ✓ completed",
         ])
-    }
-
-    @Test("Configuration warnings are actionable and privacy safe")
-    func rendersSignalConfigurationWarnings() {
-        let missing = HajimeWarning.signalConfigurationFailure(
-            .notRegistered(signal: "push-registration")
-        ).message
-        let shared = HajimeWarning.signalConfigurationFailure(
-            .registeredToAnotherBootstrap(signal: "push-registration")
-        ).message
-
-        #expect(
-            missing
-                == "[signal] ⚠︎ not registered with the current bootstrap; declare it with BootStep.waiting(for:) | signal=\"push-registration\""
-        )
-        #expect(
-            shared
-                == "[signal] ⚠︎ already registered with another bootstrap | signal=\"push-registration\""
-        )
     }
 
     @Test("Readiness release events identify the step and duration")
     func rendersReadinessRelease() {
         let messages = HajimeLogTrace.$id.withValue("12345678") {
             [
-                HajimeLogEvent.stepBecameNonBlocking(
+                HajimeLogEvent.stepReleasedReadiness(
                     name: "warm-cache",
                     after: nil
                 ).message,
-                HajimeLogEvent.stepBecameNonBlocking(
+                HajimeLogEvent.stepReleasedReadiness(
                     name: "restore-content",
                     after: .milliseconds(250)
                 ).message,
@@ -272,17 +211,10 @@ struct DiagnosticsTests {
             name: "session",
             error: SensitiveFailure()
         ).message
-        let signalMessage = HajimeLogEvent.signalFailed(
-            name: "push-registration",
-            error: SensitiveFailure()
-        ).message
-
         #expect(bootMessage.contains("error=SensitiveFailure"))
         #expect(stepMessage.contains("error=SensitiveFailure"))
-        #expect(signalMessage.contains("error=SensitiveFailure"))
         #expect(!bootMessage.contains("customer-secret"))
         #expect(!stepMessage.contains("customer-secret"))
-        #expect(!signalMessage.contains("customer-secret"))
     }
 
     @Test("Disabled diagnostics do not construct events")
@@ -312,11 +244,16 @@ struct DiagnosticsTests {
         }
 
         #expect(values.0 == "outer")
+        #expect(values.2 == "outer")
+        #if DEBUG
         #expect(try #require(values.1).count == 8)
         #expect(values.1 != "outer")
-        #expect(values.2 == "outer")
         #expect(try #require(anotherTrace).count == 8)
         #expect(anotherTrace != values.1)
+        #else
+        #expect(values.1 == "outer")
+        #expect(anotherTrace == nil)
+        #endif
         #expect(HajimeLogTrace.id == nil)
     }
 
@@ -324,14 +261,18 @@ struct DiagnosticsTests {
     func propagatesTraceIdentifierIntoStepTask() async throws {
         let probe = TraceIdentifierProbe()
         let bootstrap = Bootstrap {
-            BootStep("trace-probe") {
+            Step("trace-probe") {
                 await probe.record(HajimeLogTrace.id)
             }
         }
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
 
+        #if DEBUG
         #expect(try #require(await probe.value).count == 8)
+        #else
+        #expect(await probe.value == nil)
+        #endif
     }
 
     @Test("Configuration is available outside the main actor")

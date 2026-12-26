@@ -23,44 +23,40 @@
 import Foundation
 import os
 
-/// Configures low-overhead performance measurements for a ``Bootstrap``.
+/// Configures low-overhead performance measurements for a ``Bootstrap`` or ``Plan``.
 ///
 /// Hajime emits Instruments signposts by default in both debug and release
-/// builds. Use ``measurements(_:)`` to also forward completed intervals to an
-/// analytics or observability system. In debug builds, ``Hajime/debug`` also
+/// builds. Use ``measurements(_:)`` for completed intervals or ``intervals(_:)``
+/// to start traces and receive their matching completions. In debug builds, ``Hajime/debug`` also
 /// enables elapsed-time diagnostics. Use ``disabled`` to turn all timing paths off.
 public struct BootInstrumentation: Sendable {
-    /// One completed interval from a boot execution.
+    /// One completed interval from a bootstrap, plan or resumable phase.
     public struct Measurement: Equatable, Sendable {
-        /// The kind of boot work measured by an interval.
+        /// The kind of work measured by an interval.
         public enum Scope: Equatable, Sendable {
-            /// A start request until its execution becomes ready, fails, or is
-            /// cancelled.
+            /// A start request through plan completion, failure or cancellation.
             case bootstrap
+
+            /// A caller-owned plan through completion of all its work.
+            case plan
 
             /// The delay between a start request and execution of its plan.
             case scheduling
 
-            /// A complete boot step, including its operation and requirements.
+            /// A complete step, including its requested priority.
             case step(name: String, priority: TaskPriority)
 
-            /// The initial operation of a boot step.
+            /// The operation closure passed to a step.
             case operation(step: String)
-
-            /// A boot step waiting for one callback signal.
-            case signalWait(signal: String, step: String)
-
-            /// A boot step handling one or more resolved signal values.
-            case signalHandler(signals: [String], step: String)
 
             /// A parallel group until all children finish or release readiness.
             case parallel
 
-            /// Time a step remains active after it stops delaying readiness.
-            case nonBlocking(step: String)
+            /// The entire group, including time spent waiting for its budget.
+            case background(steps: [String])
 
-            /// Time a step is allowed to delay readiness before transitioning.
-            case readinessBudget(step: String)
+            /// The interval during which the group delays the next declaration.
+            case readinessBudget(steps: [String])
         }
 
         /// How the measured work ended.
@@ -83,14 +79,16 @@ public struct BootInstrumentation: Sendable {
             case releasedReadiness
         }
 
-        /// The stable developer-authored name of the bootstrap coordinator.
+        /// The coordinator name, resumable name or `"plan"` for a standalone plan.
         public let bootstrap: String
 
         /// An opaque identifier shared by measurements from one execution.
         public let runID: UUID
 
-        /// The one-based execution number for this bootstrap coordinator.
+        /// The one-based start number, or 1 for an independent plan run.
         public let attempt: UInt64
+        /// Declared steps in order, including duplicates and skipped steps.
+        public let stepNames: [String]
 
         /// The kind of work represented by this interval.
         public let scope: Scope
@@ -105,7 +103,35 @@ public struct BootInstrumentation: Sendable {
         public let outcome: Outcome
     }
 
-    /// Emits boot intervals as Instruments signposts.
+    /// Metadata available when a measured interval begins.
+    public struct Interval: Sendable {
+        /// The coordinator name, resumable name or `"plan"` for a standalone plan.
+        public let bootstrap: String
+        /// The identifier shared by all intervals in this attempt.
+        public let runID: UUID
+        /// The one-based start number, or 1 for an independent plan run.
+        public let attempt: UInt64
+        /// Declared steps in order, including duplicates and skipped steps.
+        public let stepNames: [String]
+        /// The work about to begin.
+        public let scope: Measurement.Scope
+        /// The start relative to the request, including scheduling delay.
+        public let startOffset: Duration
+    }
+
+    /// Starts a trace per interval and calls its returned handler once at completion.
+    ///
+    /// Capture the trace in the returned closure to pair overlapping intervals
+    /// even when their names match. Return `nil` for scopes you ignore. Both
+    /// callbacks run synchronously on the reporting task and may overlap
+    /// callbacks for other intervals. Keep them short and thread-safe.
+    public static func intervals(
+        _ begin: @escaping @Sendable (Interval) -> (@Sendable (Measurement) -> Void)?
+    ) -> BootInstrumentation {
+        BootInstrumentation(emitsSignposts: true, handler: begin)
+    }
+
+    /// Emits execution intervals as Instruments signposts.
     public static let automatic = BootInstrumentation(
         emitsSignposts: true,
         handler: nil
@@ -118,11 +144,12 @@ public struct BootInstrumentation: Sendable {
     )
 
     let emitsSignposts: Bool
-    let handler: (@Sendable (Measurement) -> Void)?
+    typealias Handler = @Sendable (Interval) -> (@Sendable (Measurement) -> Void)?
+    let handler: Handler?
 
     private init(
         emitsSignposts: Bool,
-        handler: (@Sendable (Measurement) -> Void)?
+        handler: Handler?
     ) {
         self.emitsSignposts = emitsSignposts
         self.handler = handler
@@ -132,8 +159,8 @@ public struct BootInstrumentation: Sendable {
     ///
     /// Hajime invokes `handler` synchronously on the task that completes the
     /// interval. The handler should record or enqueue the measurement in
-    /// constant time; blocking it contributes to the remaining boot duration.
-    /// Names are emitted as public diagnostic text, while signal values and
+    /// constant time. Blocking it delays the reporting task.
+    /// Names are emitted as public diagnostic text, while callback values and
     /// error descriptions are never included.
     ///
     /// - Parameter handler: A thread-safe operation that accepts completed
@@ -142,7 +169,7 @@ public struct BootInstrumentation: Sendable {
     public static func measurements(
         _ handler: @escaping @Sendable (Measurement) -> Void
     ) -> BootInstrumentation {
-        BootInstrumentation(emitsSignposts: true, handler: handler)
+        intervals { _ in handler }
     }
 }
 
@@ -153,7 +180,10 @@ final class BootRunInstrumentation: Sendable {
     init(
         bootstrap: String,
         attempt: UInt64,
-        configuration: BootInstrumentation
+        configuration: BootInstrumentation,
+        requestedAt: ContinuousClock.Instant = .now,
+        root: BootInstrumentation.Measurement.Scope = .bootstrap,
+        stepNames: @autoclosure () -> [String]
     ) {
         let signposter = configuration.emitsSignposts
             ? OSSignposter(
@@ -179,14 +209,15 @@ final class BootRunInstrumentation: Sendable {
             bootstrap: bootstrap,
             runID: UUID(),
             attempt: attempt,
-            requestInstant: ContinuousClock.now,
+            stepNames: stepNames(),
+            requestInstant: requestedAt,
             signposter: signposter,
             handler: configuration.handler,
             diagnosticLevel: diagnosticLevel
         )
 
-        rootSpan = BootSpan(scope: .bootstrap, descriptor: descriptor)
-        schedulingSpan = BootSpan(scope: .scheduling, descriptor: descriptor)
+        rootSpan = BootSpan(scope: root, descriptor: descriptor)
+        schedulingSpan = root == .bootstrap ? BootSpan(scope: .scheduling, descriptor: descriptor) : nil
     }
 
     var traceID: String? {
@@ -240,9 +271,10 @@ struct BootMeasurementDescriptor: Sendable {
     let bootstrap: String
     let runID: UUID
     let attempt: UInt64
+    let stepNames: [String]
     let requestInstant: ContinuousClock.Instant
     let signposter: OSSignposter
-    let handler: (@Sendable (BootInstrumentation.Measurement) -> Void)?
+    let handler: BootInstrumentation.Handler?
     let diagnosticLevel: Hajime.DebugLogLevel
 }
 
@@ -255,6 +287,7 @@ final class BootSpan: Sendable {
 
     private let scope: BootInstrumentation.Measurement.Scope
     private let start: ContinuousClock.Instant
+    private let completion: (@Sendable (BootInstrumentation.Measurement) -> Void)?
     private let intervalState: OSSignpostIntervalState?
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
 
@@ -264,7 +297,18 @@ final class BootSpan: Sendable {
     ) {
         self.scope = scope
         self.descriptor = descriptor
-        start = ContinuousClock.now
+        switch scope {
+        case .bootstrap, .plan, .scheduling: start = descriptor.requestInstant
+        default: start = .now
+        }
+        completion = descriptor.handler?(.init(
+            bootstrap: descriptor.bootstrap,
+            runID: descriptor.runID,
+            attempt: descriptor.attempt,
+            stepNames: descriptor.stepNames,
+            scope: scope,
+            startOffset: descriptor.requestInstant.duration(to: start)
+        ))
 
         if descriptor.signposter.isEnabled {
             intervalState = descriptor.signposter.beginInterval(
@@ -298,12 +342,13 @@ final class BootSpan: Sendable {
             bootstrap: descriptor.bootstrap,
             runID: descriptor.runID,
             attempt: descriptor.attempt,
+            stepNames: descriptor.stepNames,
             scope: scope,
             startOffset: descriptor.requestInstant.duration(to: start),
             duration: start.duration(to: end),
             outcome: outcome
         )
-        descriptor.handler?(measurement)
+        completion?(measurement)
         #if DEBUG
         if descriptor.diagnosticLevel.includes(scope.timingLogLevel) {
             hajimeLog.hajimeDebug(.timing(measurement))
@@ -316,13 +361,12 @@ private extension BootInstrumentation.Measurement.Scope {
     var signpostName: StaticString {
         switch self {
         case .bootstrap: "Boot"
+        case .plan: "Plan"
         case .scheduling: "Scheduling"
         case .step: "Step"
         case .operation: "Operation"
-        case .signalWait: "Signal Wait"
-        case .signalHandler: "Signal Handler"
         case .parallel: "Parallel"
-        case .nonBlocking: "Non-Blocking"
+        case .background: "Background"
         case .readinessBudget: "Readiness Budget"
         }
     }
@@ -331,22 +375,20 @@ private extension BootInstrumentation.Measurement.Scope {
         switch self {
         case .bootstrap:
             "bootstrap"
+        case .plan:
+            "plan"
         case .scheduling:
             "scheduling"
         case let .step(name, priority):
             "step:\(name):\(priority.hajimeDescription)"
         case .operation(let step):
             "operation:\(step)"
-        case let .signalWait(signal, step):
-            "signal_wait:\(step):\(signal)"
-        case let .signalHandler(signals, step):
-            "signal_handler:\(step):\(signals.joined(separator: ","))"
         case .parallel:
             "parallel"
-        case .nonBlocking(let step):
-            "non_blocking:\(step)"
-        case .readinessBudget(let step):
-            "readiness_budget:\(step)"
+        case .background(let steps):
+            "background:\(steps.joined(separator: ","))"
+        case .readinessBudget(let steps):
+            "readiness_budget:\(steps.joined(separator: ","))"
         }
     }
 }

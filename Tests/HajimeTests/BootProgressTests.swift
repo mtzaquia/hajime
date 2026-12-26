@@ -72,12 +72,12 @@ struct BootProgressTests {
     @Test("Sequential steps emit running and succeeded phases")
     func emitsEverySequentialPhase() async throws {
         let bootstrap = Bootstrap {
-            BootStep("first") {}
-            BootStep("second") {}
+            Step("first") {}
+            Step("second") {}
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
 
         let firstRunning = try #require(await progress.next())
         let firstSucceeded = try #require(await progress.next())
@@ -100,14 +100,14 @@ struct BootProgressTests {
     @Test("A failed step emits its retained failure")
     func emitsFailure() async throws {
         let bootstrap = Bootstrap {
-            BootStep("failing") {
+            Step("failing") {
                 throw ProgressFailure.expected(code: 17)
             }
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
         await #expect(throws: ProgressFailure.self) {
-            try await bootstrap.run()
+            try await bootstrap.startAndWait()
         }
 
         let running = try #require(await progress.next())
@@ -123,18 +123,19 @@ struct BootProgressTests {
         )
     }
 
-    @Test("Non-blocking work emits continuing before its terminal phase")
+    @Test("Background work emits continuing before its terminal phase")
     func emitsContinuingWork() async throws {
         let probe = ProgressProbe()
         let bootstrap = Bootstrap {
-            BootStep("background") {
-                try await probe.hold()
+            Background {
+                Step("background") {
+                    try await probe.hold()
+                }
             }
-            .nonBlocking()
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
 
         let running = try #require(await progress.next())
         let continuing = try #require(await progress.next())
@@ -143,8 +144,8 @@ struct BootProgressTests {
         assertContinuing(continuing.phase)
 
         await probe.finish()
-        let deadline = TestDeadline("bootstrap.hasOutstandingNonBlockingSteps")
-        while bootstrap.hasOutstandingNonBlockingSteps {
+        let deadline = TestDeadline("bootstrap.hasBackgroundWork")
+        while bootstrap.hasBackgroundWork {
             try deadline.check()
             await Task.yield()
         }
@@ -159,17 +160,18 @@ struct BootProgressTests {
         let stepCount = 500
         var bootstrap: Bootstrap? = Bootstrap {
             for index in 0..<stepCount {
-                BootStep("background-\(index)") {
-                    await Task.yield()
+                Background {
+                    Step("background-\(index)") {
+                        await Task.yield()
+                    }
                 }
-                .nonBlocking()
             }
         }
         let progress = bootstrap!.progress
 
-        try await bootstrap!.run()
-        let deadline = TestDeadline("bootstrap!.hasOutstandingNonBlockingSteps")
-        while bootstrap!.hasOutstandingNonBlockingSteps {
+        try await bootstrap!.startAndWait()
+        let deadline = TestDeadline("bootstrap!.hasBackgroundWork")
+        while bootstrap!.hasBackgroundWork {
             try deadline.check()
             await Task.yield()
         }
@@ -184,7 +186,7 @@ struct BootProgressTests {
                         "Received an active phase after \(update.name) terminated"
                     )
                 }
-            case .succeeded, .failed, .cancelled:
+            case .succeeded, .failed, .cancelled, .skipped:
                 terminalSteps.insert(update.id)
             }
         }
@@ -192,25 +194,26 @@ struct BootProgressTests {
         #expect(terminalSteps.count == stepCount)
     }
 
-    @Test("A non-blocking failure emits after readiness remains ready")
+    @Test("A background failure emits after readiness remains ready")
     func emitsContainedFailureAfterReadiness() async throws {
-        let signal = BootSignal<Void>("release-failure")
+        let event = Resumable<Void>("release-failure")
         let bootstrap = Bootstrap {
-            BootStep("background") {}
-                .waiting(for: signal) {
+            Background {
+                Step("background") {
+                    try await event.value
                     throw ProgressFailure.expected(code: 42)
                 }
-                .nonBlocking()
+            }
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
         let running = try #require(await progress.next())
         let continuing = try #require(await progress.next())
         assertRunning(running.phase)
         assertContinuing(continuing.phase)
 
-        signal.succeed()
+        event.resume()
         let failed = try #require(await progress.next())
         guard case .failed(let failure) = failed.phase else {
             Issue.record("Expected a failed phase")
@@ -226,7 +229,7 @@ struct BootProgressTests {
     func emitsCancellation() async throws {
         let probe = ProgressProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -234,7 +237,7 @@ struct BootProgressTests {
 
         bootstrap.start()
         try await probe.waitForStarts(1)
-        bootstrap.cancel()
+        await bootstrap.cancel()
 
         let running = try #require(await progress.next())
         let cancelled = try #require(await progress.next())
@@ -246,11 +249,11 @@ struct BootProgressTests {
     @Test("Late subscribers receive the latest reached phases")
     func replaysLatestReachedPhases() async throws {
         let bootstrap = Bootstrap {
-            BootStep("first") {}
-            BootStep("second") {}
+            Step("first") {}
+            Step("second") {}
         }
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
         var progress = bootstrap.progress.makeAsyncIterator()
 
         let first = try #require(await progress.next())
@@ -263,11 +266,11 @@ struct BootProgressTests {
     @Test("Step identity distinguishes duplicate diagnostic names")
     func identifiesStepOccurrences() async throws {
         let bootstrap = Bootstrap {
-            BootStep("configuration") {}
-            BootStep("configuration") {}
+            Step("configuration") {}
+            Step("configuration") {}
         }
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
         var progress = bootstrap.progress.makeAsyncIterator()
         let first = try #require(await progress.next())
         let second = try #require(await progress.next())
@@ -279,15 +282,15 @@ struct BootProgressTests {
     @Test("Retries keep step identity and increment the attempt")
     func identifiesReplacementAttempts() async throws {
         let bootstrap = Bootstrap {
-            BootStep("configuration") {}
+            Step("configuration") {}
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
         let firstRunning = try #require(await progress.next())
         let firstSucceeded = try #require(await progress.next())
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
         let secondRunning = try #require(await progress.next())
         let secondSucceeded = try #require(await progress.next())
 
@@ -302,7 +305,7 @@ struct BootProgressTests {
     func emitsReplacementCancellation() async throws {
         let probe = ProgressProbe()
         let bootstrap = Bootstrap {
-            BootStep("configuration") {
+            Step("configuration") {
                 try await probe.hold()
             }
         }
@@ -335,12 +338,12 @@ struct BootProgressTests {
     @Test("Multiple progress subscribers receive the same phases")
     func broadcastsToMultipleSubscribers() async throws {
         let bootstrap = Bootstrap {
-            BootStep("configuration") {}
+            Step("configuration") {}
         }
         var first = bootstrap.progress.makeAsyncIterator()
         var second = bootstrap.progress.makeAsyncIterator()
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
 
         for phase in [
             try #require(await first.next()).phase,
@@ -360,7 +363,7 @@ struct BootProgressTests {
     func finishesOnBootstrapRelease() async throws {
         let probe = ProgressProbe()
         var bootstrap: Bootstrap? = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -383,7 +386,7 @@ struct BootProgressTests {
     @Test("Discarding a progress stream removes its subscription")
     func discardsUnusedSubscription() {
         let bootstrap = Bootstrap {
-            BootStep("complete") {}
+            Step("complete") {}
         }
 
         #expect(makeAndDiscardProgress(from: bootstrap) == 1)

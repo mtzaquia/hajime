@@ -1,0 +1,304 @@
+//
+//  Copyright (c) 2026 @mtzaquia
+//
+//  Permission is hereby granted, free of charge, to any person obtaining a copy
+//  of this software and associated documentation files (the "Software"), to deal
+//  in the Software without restriction, including without limitation the rights
+//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//  copies of the Software, and to permit persons to whom the Software is
+//  furnished to do so, subject to the following conditions:
+//
+//  The above copyright notice and this permission notice shall be included in all
+//  copies or substantial portions of the Software.
+//
+//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//  SOFTWARE.
+//
+
+import Foundation
+import Observation
+import os
+
+private enum ResumableExecution {
+    @TaskLocal static var current: UUID?
+}
+
+/// A single-use operation that receives one external success or failure.
+///
+/// Reading ``value`` starts the optional initial plan once. A successful input
+/// becomes available to all readers after both plans succeed. A callback can
+/// arrive early, including synchronously inside the initial step.
+///
+/// The first callback wins. If the initial plan fails, its error takes
+/// precedence over any buffered callback. All terminal outcomes are cached.
+///
+/// A resumable with no initial plan accepts input immediately. Its continuation
+/// runs even when nobody is waiting. Use a fresh instance for each new request.
+public final class Resumable<Input: Sendable>: Observable, Sendable {
+    /// The observable phase of this operation. Equality ignores error payloads.
+    public enum State: Equatable, Sendable {
+        /// The initial plan has no reader yet.
+        case idle
+        /// The initial plan is executing. Early input is buffered.
+        case running
+        /// The operation is waiting for its first callback.
+        case awaitingResume
+        /// The callback succeeded and the continuation is executing.
+        case resuming
+        /// The operation succeeded and its input is available.
+        case completed
+        /// A plan or the external callback failed.
+        case failed(Hajime.Failure)
+        /// Cancellation was requested. Owned work can still be returning.
+        case cancelled
+
+        /// Compares the phases, treating all failures as equal.
+        public static func == (lhs: State, rhs: State) -> Bool {
+            switch (lhs, rhs) {
+            case (.idle, .idle), (.running, .running), (.awaitingResume, .awaitingResume),
+                 (.resuming, .resuming), (.completed, .completed), (.failed, .failed),
+                 (.cancelled, .cancelled): true
+            default: false
+            }
+        }
+    }
+
+    /// A plan attempted to await the same resumable that is executing it.
+    public struct DependencyCycle: Error, Sendable {}
+
+    private typealias Outcome = Result<Input, any Error>
+    private typealias Waiter = CheckedContinuation<Input, any Error>
+    private typealias Continuation = @Sendable (Input) async -> Plan
+
+    private struct Storage {
+        var state: State
+        var initial: Plan?
+        var continuation: Continuation?
+        var response: Outcome?
+        var task: Task<Void, Never>?
+        var waiters: [UUID: Waiter] = [:]
+
+        var outcome: Outcome? {
+            switch state {
+            case .idle, .running, .awaitingResume, .resuming: nil
+            case .completed: response
+            case .failed(let failure): .failure(failure.error)
+            case .cancelled: .failure(CancellationError())
+            }
+        }
+
+        mutating func fail(_ error: any Error) {
+            state = error is CancellationError ? .cancelled : .failed(Hajime.Failure(error))
+        }
+    }
+
+    let name: String
+    private let id = UUID()
+    private let lock: OSAllocatedUnfairLock<Storage>
+    private let registrar = ObservationRegistrar()
+
+    private init(_ name: String, initial: Plan?, continuation: Continuation?) {
+        self.name = name
+        lock = OSAllocatedUnfairLock(initialState: Storage(
+            state: initial == nil ? .awaitingResume : .idle,
+            initial: initial, continuation: continuation
+        ))
+    }
+
+    /// Creates a shared callback value without an initial or continuation plan.
+    ///
+    /// Use a stable diagnostic name without user data. A `Resumable<Void>`
+    /// can appear directly in a ``Plan`` or ``Bootstrap`` as a named step.
+    public convenience init(_ name: String) {
+        self.init(name, initial: nil, continuation: nil)
+    }
+
+    /// Builds the initial declarations once. The first reader runs the plan.
+    public convenience init(
+        _ name: String,
+        @PlanBuilder<Plan> _ initial: () -> PlanBuilder<Plan>
+    ) {
+        self.init(name, initial: Plan(initial), continuation: nil)
+    }
+
+    /// Creates an operation already awaiting input, for example when restoring
+    /// a pending request after relaunch. A success schedules the continuation.
+    public convenience init(
+        _ name: String,
+        @PlanBuilder<Plan> resume: @isolated(any) @escaping @Sendable (Input) -> PlanBuilder<Plan>
+    ) {
+        self.init(name, initial: nil) { input in
+            await Plan(built: resume(input))
+        }
+    }
+
+    /// Runs an initial plan on first access, then builds and runs the
+    /// continuation once both initial work and the callback succeed.
+    public convenience init(
+        _ name: String,
+        @PlanBuilder<Plan> _ initial: () -> PlanBuilder<Plan>,
+        @PlanBuilder<Plan> resume: @isolated(any) @escaping @Sendable (Input) -> PlanBuilder<Plan>
+    ) {
+        self.init(name, initial: Plan(initial)) { input in
+            await Plan(built: resume(input))
+        }
+    }
+
+    /// The current phase. Observing this property never starts a plan.
+    public var state: State {
+        registrar.access(self, keyPath: \.state)
+        return lock.withLock { $0.state }
+    }
+
+    /// Starts initial work if needed and waits for the entire operation.
+    ///
+    /// All readers share the final input or error. Cancelling a reader removes
+    /// just its wait, even if it was the last reader. A cancelled reader cannot
+    /// start work or consume a cached result.
+    ///
+    /// - Throws: The callback or plan error, `CancellationError` if the
+    ///   reader or operation is cancelled, or ``DependencyCycle`` if an
+    ///   executing plan waits directly on its own operation.
+    public var value: Input {
+        get async throws {
+            try Task.checkCancellation()
+            let key = UUID()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (waiter: Waiter) in
+                    let immediate: Outcome? = update { storage in
+                        if Task.isCancelled { return .failure(CancellationError()) }
+                        if let outcome = storage.outcome { return outcome }
+                        if ResumableExecution.current == id { return .failure(DependencyCycle()) }
+                        storage.waiters[key] = waiter
+                        if let plan = storage.initial {
+                            storage.initial = nil
+                            storage.state = .running
+                            storage.task = execute { plan }
+                        }
+                        return nil
+                    }
+                    if let immediate { waiter.resume(with: immediate) }
+                }
+            } onCancel: {
+                let waiter = lock.withLock { $0.waiters.removeValue(forKey: key) }
+                waiter?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    /// Supplies the callback input synchronously.
+    ///
+    /// A successful input schedules the continuation once any initial
+    /// plan succeeds. Await ``value`` for its completion.
+    public func resume(returning input: Input) {
+        receive(.success(input))
+    }
+
+    /// Supplies a callback failure. The first callback wins, including early
+    /// delivery. An initial plan failure takes precedence over buffered input.
+    public func resume(throwing error: any Error) {
+        receive(.failure(error))
+    }
+
+    /// Ends pending waits and joins any running plan. Later callbacks are ignored.
+    /// Calling this from the operation's own step requests cancellation without
+    /// waiting for that step to return. Completed outcomes are preserved.
+    public func cancel() async {
+        let task = update { storage in
+            if storage.outcome == nil { storage.state = .cancelled }
+            return storage.task
+        }
+        task?.cancel()
+        if ResumableExecution.current != id { await task?.value }
+    }
+
+    var pendingWaiterCount: Int { lock.withLock { $0.waiters.count } }
+
+    private func receive(_ response: Outcome) {
+        update { storage in
+            guard storage.response == nil, storage.outcome == nil else { return }
+            storage.response = response
+        }
+    }
+
+    // Only the operation owns these tasks. No reader awaits a task handle,
+    // so a cancelled reader can leave without affecting the other readers.
+    private func execute(_ build: @escaping @Sendable () async -> Plan) -> Task<Void, Never> {
+        Task { [self] in
+            await ResumableExecution.$current.withValue(id) {
+                do {
+                    try Task.checkCancellation()
+                    let plan = await build()
+                    try await plan.run(named: name, instrumentation: .automatic)
+                    finished(error: nil)
+                } catch {
+                    finished(error: error)
+                }
+            }
+        }
+    }
+
+    private func finished(error: (any Error)?) {
+        update { storage in
+            storage.task = nil
+            guard storage.state != .cancelled else { return }
+            if let error {
+                storage.fail(error)
+            } else {
+                storage.state = storage.state == .running ? .awaitingResume : .completed
+            }
+        }
+    }
+
+    // Both initial completion and callback delivery can satisfy the last
+    // dependency. Decide which plan to launch under the same lock as registration.
+    private func update<T: Sendable>(_ change: @Sendable (inout Storage) -> T) -> T {
+        let (result, changed, outcome, waiters, retained) = lock.withLock { storage in
+            let previous = storage.state
+            let result = change(&storage)
+            if storage.state == .awaitingResume, let response = storage.response {
+                switch response {
+                case .failure(let error):
+                    storage.fail(error)
+                case .success(let input):
+                    if let continuation = storage.continuation {
+                        storage.continuation = nil
+                        storage.state = .resuming
+                        storage.task = execute { await continuation(input) }
+                    } else {
+                        storage.state = .completed
+                    }
+                }
+            }
+
+            let changed = storage.state != previous
+            let outcome = changed ? storage.outcome : nil
+            // Release user captures and discarded input outside the lock.
+            let retained = (storage.initial, storage.continuation, storage.response)
+            var waiters: [UUID: Waiter] = [:]
+            if outcome != nil {
+                swap(&waiters, &storage.waiters)
+                storage.initial = nil
+                storage.continuation = nil
+                if storage.state != .completed { storage.response = nil }
+            }
+            return (result, changed, outcome, waiters, retained)
+        }
+        defer { withExtendedLifetime(retained) {} }
+        if changed { registrar.withMutation(of: self, keyPath: \.state) {} }
+        if let outcome {
+            for waiter in waiters.values { waiter.resume(with: outcome) }
+        }
+        return result
+    }
+}
+
+extension Resumable where Input == Void {
+    /// Completes a callback that carries no payload.
+    public func resume() { resume(returning: ()) }
+}

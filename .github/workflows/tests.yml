@@ -40,5 +40,5 @@ jobs:
       - name: Run tests
         run: swift test
 
-      - name: Build release configuration
-        run: swift build --configuration release
+      - name: Run release tests
+        run: swift test --configuration release

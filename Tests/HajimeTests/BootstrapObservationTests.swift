@@ -102,7 +102,7 @@ struct BootstrapObservationTests {
     func invalidatesTrackedState() async throws {
         let probe = ObservedBootProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -125,7 +125,7 @@ struct BootstrapObservationTests {
 
         #expect(started.withLock { $0 })
         #expect(alsoStarted.withLock { $0 })
-        #expect(bootstrap.state == .booting)
+        #expect(bootstrap.state == .booting(attempt: 1))
 
         let completed = OSAllocatedUnfairLock(initialState: false)
         _ = withObservationTracking {
@@ -149,7 +149,7 @@ struct BootstrapObservationTests {
     func emitsInitialStartAndReadyStates() async throws {
         let probe = ObservedBootProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -158,7 +158,7 @@ struct BootstrapObservationTests {
         #expect(await states.next() == .idle)
 
         bootstrap.start()
-        #expect(await states.next() == .booting)
+        #expect(await states.next() == .booting(attempt: 1))
 
         await probe.release()
         try await bootstrap.waitUntilReady()
@@ -170,20 +170,20 @@ struct BootstrapObservationTests {
 
     @Test("A failure reaches observation, the stream, and every waiter")
     func propagatesFailureEverywhere() async throws {
-        let signal = BootSignal<Void>("release-failure")
+        let event = Resumable<Void>("release-failure")
         let bootstrap = Bootstrap {
-            BootStep("failing") {}
-                .waiting(for: signal) {
-                    throw ObservedBootFailure.expected(code: 17)
-                }
+            Step("failing") {
+                try await event.value
+                throw ObservedBootFailure.expected(code: 17)
+            }
         }
         var states = bootstrap.stateUpdates.makeAsyncIterator()
         #expect(await states.next() == .idle)
 
         bootstrap.start()
-        #expect(await states.next() == .booting)
-        let deadline = TestDeadline("signal.pendingWaiterCount == 0")
-        while signal.pendingWaiterCount == 0 {
+        #expect(await states.next() == .booting(attempt: 1))
+        let deadline = TestDeadline("event.pendingWaiterCount == 0")
+        while event.pendingWaiterCount == 0 {
             try deadline.check()
             await Task.yield()
         }
@@ -201,7 +201,7 @@ struct BootstrapObservationTests {
             try await bootstrap.waitUntilReady()
         }
 
-        signal.succeed()
+        event.resume()
 
         await #expect(throws: ObservedBootFailure.self) {
             try await firstWaiter.value
@@ -241,7 +241,7 @@ struct BootstrapObservationTests {
     func replacesFailureOnRestart() async throws {
         let probe = FailOnceProbe()
         let bootstrap = Bootstrap {
-            BootStep("fail-once") {
+            Step("fail-once") {
                 try await probe.run()
             }
         }
@@ -252,14 +252,14 @@ struct BootstrapObservationTests {
         await #expect(throws: ObservedBootFailure.self) {
             try await bootstrap.waitUntilReady()
         }
-        #expect(await states.next() == .booting)
+        #expect(await states.next() == .booting(attempt: 1))
         guard let failed = await states.next(), case .failed = failed else {
             Issue.record("Expected the first execution to fail")
             return
         }
 
         bootstrap.start()
-        #expect(await states.next() == .booting)
+        #expect(await states.next() == .booting(attempt: 2))
         try await bootstrap.waitUntilReady()
         #expect(await states.next() == .ready)
         #expect(bootstrap.state == .ready)
@@ -282,7 +282,7 @@ struct BootstrapObservationTests {
     func emitsCancellation() async throws {
         let probe = ObservedBootProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -290,12 +290,12 @@ struct BootstrapObservationTests {
         #expect(await states.next() == .idle)
 
         bootstrap.start()
-        #expect(await states.next() == .booting)
+        #expect(await states.next() == .booting(attempt: 1))
         try await probe.waitForStarts(1)
         let waiter = Task {
             try await bootstrap.waitUntilReady()
         }
-        bootstrap.cancel()
+        await bootstrap.cancel()
 
         #expect(await states.next() == .cancelled)
         await #expect(throws: CancellationError.self) {
@@ -311,7 +311,7 @@ struct BootstrapObservationTests {
     func retainsSemanticTransitionsUntilConsumed() async throws {
         let probe = ObservedBootProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -327,8 +327,8 @@ struct BootstrapObservationTests {
 
         var states = updates.makeAsyncIterator()
         #expect(await states.next() == .idle)
-        #expect(await states.next() == .booting)
-        #expect(await states.next() == .booting)
+        #expect(await states.next() == .booting(attempt: 1))
+        #expect(await states.next() == .booting(attempt: 2))
         #expect(await states.next() == .ready)
     }
 
@@ -336,7 +336,7 @@ struct BootstrapObservationTests {
     func broadcastsToMultipleSubscribers() async throws {
         let probe = ObservedBootProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -347,8 +347,8 @@ struct BootstrapObservationTests {
         #expect(await second.next() == .idle)
 
         bootstrap.start()
-        #expect(await first.next() == .booting)
-        #expect(await second.next() == .booting)
+        #expect(await first.next() == .booting(attempt: 1))
+        #expect(await second.next() == .booting(attempt: 1))
 
         await probe.release()
         try await bootstrap.waitUntilReady()
@@ -360,7 +360,7 @@ struct BootstrapObservationTests {
     func removesCancelledSubscriber() async throws {
         let probe = ObservedBootProbe()
         let bootstrap = Bootstrap {
-            BootStep("suspended") {
+            Step("suspended") {
                 try await probe.hold()
             }
         }
@@ -375,7 +375,7 @@ struct BootstrapObservationTests {
         await subscriber.value
         try await waitForSubscribers(0, on: bootstrap)
 
-        #expect(bootstrap.state == .booting)
+        #expect(bootstrap.state == .booting(attempt: 1))
         await probe.release()
         try await bootstrap.waitUntilReady()
     }
@@ -383,7 +383,7 @@ struct BootstrapObservationTests {
     @Test("A lifecycle stream does not retain its bootstrap")
     func finishesWithCancellationOnBootstrapRelease() async throws {
         var bootstrap: Bootstrap? = Bootstrap {
-            BootStep("complete") {}
+            Step("complete") {}
         }
         weak let weakBootstrap = bootstrap
         var states = bootstrap!.stateUpdates.makeAsyncIterator()
@@ -402,7 +402,7 @@ struct BootstrapObservationTests {
         weak let weakFailure = failure
         let probe = ReferenceFailureProbe(failure: failure!)
         let bootstrap = Bootstrap {
-            BootStep("fail-once") {
+            Step("fail-once") {
                 try await probe.run()
             }
         }
@@ -428,7 +428,7 @@ struct BootstrapObservationTests {
     @Test("Discarding a lifecycle stream removes its subscription")
     func discardsUnusedSubscription() {
         let bootstrap = Bootstrap {
-            BootStep("complete") {}
+            Step("complete") {}
         }
 
         #expect(makeAndDiscardStateUpdates(from: bootstrap) == 1)

@@ -23,19 +23,37 @@
 import Foundation
 import os
 
-/// A namespace for process-wide Hajime configuration.
+/// Shared execution diagnostics and process-wide configuration.
 public enum Hajime {
-    /// The amount of boot-orchestration detail emitted in debug builds.
+    /// A failure from a bootstrap or resumable operation.
+    ///
+    /// The original ``error`` is retained so an application can map its own
+    /// errors to presentation. ``errorType`` is the privacy-safe concrete type
+    /// name Hajime uses for diagnostics. Hajime does not convert the error to a
+    /// description or expose its associated values as metadata.
+    public struct Failure: Sendable {
+        /// The original error thrown during execution.
+        public let error: any Error
+
+        /// The concrete error type name without a description or payload.
+        public let errorType: String
+
+        init(_ error: any Error) {
+            self.error = error
+            errorType = error.hajimeTypeDescription
+        }
+    }
+
+    /// The amount of orchestration detail emitted in debug builds.
     public enum DebugLogLevel: Equatable, Sendable {
-        /// Disables optional lifecycle logs while retaining configuration warnings.
+        /// Disables optional lifecycle logs while retaining non-fatal failure warnings.
         case off
 
-        /// Logs boot, step, readiness-release, and signal lifecycle outcomes
+        /// Logs boot, step and readiness-release outcomes
         /// with elapsed timings for readiness, scheduling, and background work.
         case normal
 
-        /// Adds operation and signal-handler timings, parallel boundaries,
-        /// and detailed signal lifecycle events.
+        /// Adds operation timings and parallel boundaries.
         case trace
     }
 
@@ -47,7 +65,7 @@ public enum Hajime {
     /// Logging is ``DebugLogLevel/off`` by default, and reads and writes are safe
     /// from concurrent tasks. Each boot execution receives a trace identifier
     /// inherited by its steps. Diagnostic calls are compiled out when the
-    /// Hajime module is built without `DEBUG`. Signal-configuration warnings
+    /// Hajime module is built without `DEBUG`. Non-fatal failure warnings
     /// remain enabled at every level and in release builds.
     ///
     /// ```swift
@@ -82,11 +100,7 @@ enum HajimeLogTrace {
 
 enum HajimeLogEvent {
     case timing(BootInstrumentation.Measurement)
-    case bootStarted(
-        stepCount: Int,
-        parallelGroupCount: Int,
-        nonBlockingStepCount: Int
-    )
+    case bootStarted(stepCount: Int)
     case bootSucceeded
     case bootCancelled
     case bootFailed(error: any Error)
@@ -94,19 +108,11 @@ enum HajimeLogEvent {
     case stepSucceeded(name: String)
     case stepCancelled(name: String)
     case stepFailed(name: String, error: any Error)
-    case stepBecameNonBlocking(name: String, after: Duration?)
+    case stepReleasedReadiness(name: String, after: Duration?)
     case parallelStarted(childCount: Int)
     case parallelSucceeded(childCount: Int)
     case parallelCancelled(childCount: Int)
     case parallelFailed(childCount: Int, error: any Error)
-    case signalWaitRequested(name: String)
-    case signalWaitCancelled(name: String)
-    case signalSucceeded(name: String)
-    case signalFailed(name: String, error: any Error)
-    case signalArmed(name: String, replacedRun: Bool)
-    case signalResultReplayed(name: String)
-    case signalDuplicateResolutionIgnored(name: String)
-
     var logLevel: Hajime.DebugLogLevel {
         switch self {
         case .timing(let measurement):
@@ -119,20 +125,13 @@ enum HajimeLogEvent {
              .stepSucceeded,
              .stepCancelled,
              .stepFailed,
-             .stepBecameNonBlocking,
-             .signalWaitRequested,
-             .signalWaitCancelled,
-             .signalSucceeded,
-             .signalFailed:
+             .stepReleasedReadiness:
             .normal
 
         case .parallelStarted,
              .parallelSucceeded,
              .parallelCancelled,
-             .parallelFailed,
-             .signalArmed,
-             .signalResultReplayed,
-             .signalDuplicateResolutionIgnored:
+             .parallelFailed:
             .trace
         }
     }
@@ -146,12 +145,8 @@ enum HajimeLogEvent {
                 + "boot=\(measurement.bootstrap.debugDescription) attempt=\(measurement.attempt) "
                 + "\(measurement.scope.timingDescription) start=\(measurement.startOffset.hajimeDescription) "
                 + "elapsed=\(measurement.duration.hajimeDescription) outcome=\(measurement.outcome.signpostDescription)"
-        case let .bootStarted(
-            stepCount,
-            parallelGroupCount,
-            nonBlockingStepCount
-        ):
-            "[boot]\(trace) → started | steps=\(stepCount) parallel_groups=\(parallelGroupCount) non_blocking_steps=\(nonBlockingStepCount)"
+        case let .bootStarted(stepCount):
+            "[boot]\(trace) → started | steps=\(stepCount)"
         case .bootSucceeded:
             "[boot]\(trace) ✓ completed"
         case .bootCancelled:
@@ -166,7 +161,7 @@ enum HajimeLogEvent {
             "[step]\(trace) • cancelled | step=\(name.debugDescription)"
         case let .stepFailed(name, error):
             "[step]\(trace) ✗ failed | step=\(name.debugDescription) error=\(error.hajimeTypeDescription)"
-        case let .stepBecameNonBlocking(name, duration):
+        case let .stepReleasedReadiness(name, duration):
             "[step]\(trace) ↗ released readiness | step=\(name.debugDescription) after=\(duration?.hajimeDescription ?? "immediate")"
         case let .parallelStarted(childCount):
             "[parallel]\(trace) → started | children=\(childCount)"
@@ -176,39 +171,17 @@ enum HajimeLogEvent {
             "[parallel]\(trace) • cancelled | children=\(childCount)"
         case let .parallelFailed(childCount, error):
             "[parallel]\(trace) ✗ failed | children=\(childCount) error=\(error.hajimeTypeDescription)"
-        case let .signalWaitRequested(name):
-            "[signal]\(trace) ⏳ waiting | signal=\(name.debugDescription)"
-        case let .signalWaitCancelled(name):
-            "[signal]\(trace) • wait cancelled | signal=\(name.debugDescription)"
-        case let .signalSucceeded(name):
-            "[signal]\(trace) ✓ succeeded | signal=\(name.debugDescription)"
-        case let .signalFailed(name, error):
-            "[signal]\(trace) ✗ failed | signal=\(name.debugDescription) error=\(error.hajimeTypeDescription)"
-        case let .signalArmed(name, replacedRun):
-            if replacedRun {
-                "[signal]\(trace) ↻ rearmed | signal=\(name.debugDescription)"
-            } else {
-                "[signal]\(trace) → armed | signal=\(name.debugDescription)"
-            }
-        case let .signalResultReplayed(name):
-            "[signal]\(trace) ← replayed stored result | signal=\(name.debugDescription)"
-        case let .signalDuplicateResolutionIgnored(name):
-            "[signal]\(trace) ⊘ duplicate resolution ignored | signal=\(name.debugDescription)"
         }
     }
 }
 
 enum HajimeWarning {
-    case signalConfigurationFailure(BootSignalError)
+    case nonFatalFailure(step: String, attempt: UInt64, errorType: String)
 
     var message: String {
         switch self {
-        case .signalConfigurationFailure(.notRegistered(let signal)):
-            "[signal] ⚠︎ not registered with the current bootstrap; declare it with BootStep.waiting(for:) | signal=\(signal.debugDescription)"
-        case .signalConfigurationFailure(
-            .registeredToAnotherBootstrap(let signal)
-        ):
-            "[signal] ⚠︎ already registered with another bootstrap | signal=\(signal.debugDescription)"
+        case let .nonFatalFailure(step, attempt, errorType):
+            "[step] ⚠︎ non-fatal failure | step=\(step.debugDescription) attempt=\(attempt) error=\(errorType)"
         }
     }
 }
@@ -271,9 +244,9 @@ private extension Duration {
 extension BootInstrumentation.Measurement.Scope {
     var timingLogLevel: Hajime.DebugLogLevel {
         switch self {
-        case .bootstrap, .scheduling, .step, .signalWait, .nonBlocking, .readinessBudget:
+        case .bootstrap, .plan, .scheduling, .step, .background, .readinessBudget:
             .normal
-        case .operation, .signalHandler, .parallel:
+        case .operation, .parallel:
             .trace
         }
     }
@@ -282,22 +255,20 @@ extension BootInstrumentation.Measurement.Scope {
         switch self {
         case .bootstrap:
             "scope=bootstrap"
+        case .plan:
+            "scope=plan"
         case .scheduling:
             "scope=scheduling"
         case let .step(name, priority):
             "scope=step step=\(name.debugDescription) priority=\(priority.hajimeDescription)"
         case .operation(let step):
             "scope=operation step=\(step.debugDescription)"
-        case let .signalWait(signal, step):
-            "scope=signal_wait step=\(step.debugDescription) signal=\(signal.debugDescription)"
-        case let .signalHandler(signals, step):
-            "scope=signal_handler step=\(step.debugDescription) signals=\(signals.map(\.debugDescription).joined(separator: ","))"
         case .parallel:
             "scope=parallel"
-        case .nonBlocking(let step):
-            "scope=non_blocking step=\(step.debugDescription)"
-        case .readinessBudget(let step):
-            "scope=readiness_budget step=\(step.debugDescription)"
+        case .background(let steps):
+            "scope=background steps=\(steps.debugDescription)"
+        case .readinessBudget(let steps):
+            "scope=readiness_budget steps=\(steps.debugDescription)"
         }
     }
 }

@@ -110,37 +110,43 @@ struct BootInstrumentationTests {
         let recorder = MeasurementRecorder()
         let trace = OSAllocatedUnfairLock(initialState: String?.none)
         let bootstrap = Bootstrap(instrumentation: .measurements(recorder.record)) {
-            BootStep("store") { trace.withLock { $0 = HajimeLogTrace.id } }
+            Step("store") { trace.withLock { $0 = HajimeLogTrace.id } }
         }
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
         let boot = try #require(recorder.measurements.first { $0.scope == .bootstrap })
+        #if DEBUG
         #expect(trace.withLock { $0 } == String(boot.runID.uuidString.prefix(8)))
+        #else
+        #expect(boot.outcome == .succeeded)
+        #expect(trace.withLock { $0 } == nil)
+        #endif
     }
 
     @Test("A successful run emits every orchestration boundary")
     func emitsCanonicalSuccessfulIntervals() async throws {
         let recorder = MeasurementRecorder()
-        let pushSignal = BootSignal<String>("push-registration")
+        let pushToken = Resumable<String>("push-registration")
         let bootstrap = Bootstrap(
             "app-launch",
             instrumentation: .measurements(recorder.record)
         ) {
             Parallel {
-                BootStep("configuration") {}
-                BootStep("register-push") {
-                    pushSignal.succeed("private-token")
+                Step("configuration") {}
+                Step("register-push") {
+                    pushToken.resume(returning: "private-token")
+                    _ = try await pushToken.value
                 }
-                .waiting(for: pushSignal) { _ in }
             }
 
-            BootStep("warm-cache", priority: .utility) {}
-                .nonBlocking()
+            Background {
+                Step("warm-cache", priority: .utility) {}
+            }
         }
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
         let receivedStep = await recorder.waitFor { measurements in
             measurements.contains {
-                $0.scope == .nonBlocking(step: "warm-cache")
+                $0.scope == .background(steps: ["warm-cache"])
             }
         }
         #expect(receivedStep)
@@ -158,7 +164,7 @@ struct BootInstrumentationTests {
         #expect(measurements.count(where: { $0.scope == .scheduling }) == 1)
         #expect(measurements.count(where: { $0.scope == .parallel }) == 1)
         #expect(measurements.count(where: {
-            $0.scope == .nonBlocking(step: "warm-cache")
+            $0.scope == .background(steps: ["warm-cache"])
         }) == 1)
         #expect(measurements.count(where: { measurement in
             if case .step = measurement.scope { return true }
@@ -168,35 +174,23 @@ struct BootInstrumentationTests {
             if case .operation = measurement.scope { return true }
             return false
         }) == 3)
-        #expect(measurements.contains { measurement in
-            measurement.scope == .signalWait(
-                signal: "push-registration",
-                step: "register-push"
-            )
-        })
-        #expect(measurements.contains { measurement in
-            measurement.scope == .signalHandler(
-                signals: ["push-registration"],
-                step: "register-push"
-            )
-        })
     }
 
     @Test("A readiness budget separates release from eventual completion")
     func measuresReadinessDemotion() async throws {
         let recorder = MeasurementRecorder()
-        let signal = BootSignal<Void>("cache-restored")
+        let event = Resumable<Void>("cache-restored")
         let bootstrap = Bootstrap(
             instrumentation: .measurements(recorder.record)
         ) {
-            BootStep("restore-cache") {}
-                .waiting(for: signal)
-                .nonBlocking(after: .milliseconds(5))
+            Background(waitingUpTo: .milliseconds(5)) {
+                Step("restore-cache") { try await event.value }
+            }
         }
 
         bootstrap.start()
-        let deadline = TestDeadline("signal.pendingWaiterCount == 0")
-        while signal.pendingWaiterCount == 0 {
+        let deadline = TestDeadline("event.pendingWaiterCount == 0")
+        while event.pendingWaiterCount == 0 {
             try deadline.check()
             await Task.yield()
         }
@@ -204,7 +198,7 @@ struct BootInstrumentationTests {
 
         let budget = try #require(
             recorder.measurements.first {
-                $0.scope == .readinessBudget(step: "restore-cache")
+                $0.scope == .readinessBudget(steps: ["restore-cache"])
             }
         )
         #expect(budget.outcome == .releasedReadiness)
@@ -215,10 +209,10 @@ struct BootInstrumentationTests {
             )
         })
 
-        signal.succeed()
+        event.resume()
         let completed = await recorder.waitFor { measurements in
             measurements.contains {
-                $0.scope == .nonBlocking(step: "restore-cache")
+                $0.scope == .background(steps: ["restore-cache"])
                     && $0.outcome == .succeeded
             }
         }
@@ -238,11 +232,11 @@ struct BootInstrumentationTests {
             "app-launch",
             instrumentation: .measurements(recorder.record)
         ) {
-            BootStep("configuration") {}
+            Step("configuration") {}
         }
 
-        try await bootstrap.run()
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
+        try await bootstrap.startAndWait()
 
         let boots = recorder.measurements.filter { $0.scope == .bootstrap }
         #expect(boots.map(\.attempt) == [1, 2])
@@ -256,7 +250,7 @@ struct BootInstrumentationTests {
         let bootstrap = Bootstrap(
             instrumentation: .measurements(recorder.record)
         ) {
-            BootStep("configuration") {
+            Step("configuration") {
                 try await probe.execute()
             }
         }
@@ -284,43 +278,22 @@ struct BootInstrumentationTests {
         #expect(firstBoot.outcome == .cancelled)
     }
 
-    @Test("Grouped requirements emit one wait per signal and one handler")
-    func separatesGroupedSignalIntervals() async throws {
+    @Test("A Void resumable contributes one named step including its continuation")
+    func measuresEventAsOneStep() async throws {
         let recorder = MeasurementRecorder()
-        let token = BootSignal<String>("push-registration")
-        let permission = BootSignal<Bool>("notification-permission")
-        let bootstrap = Bootstrap(
-            instrumentation: .measurements(recorder.record)
-        ) {
-            BootStep("register-push") {
-                token.succeed("private-token")
-                permission.succeed(true)
-            }
-            .waiting(for: token, permission) { _, _ in }
+        let event = Resumable<Void>("unlock") { _ in
+            Step("restore") {}
         }
-
-        try await bootstrap.run()
-
-        let waits = recorder.measurements.compactMap { measurement in
-            if case .signalWait(let signal, _) = measurement.scope {
-                return signal
-            }
-            return nil
+        let boot = Bootstrap(instrumentation: .measurements(recorder.record)) { event }
+        boot.start()
+        event.resume()
+        try await boot.waitUntilReady()
+        let steps = recorder.measurements.filter {
+            $0.scope == .step(name: "unlock", priority: .userInitiated)
         }
-        #expect(Set(waits) == [
-            "push-registration",
-            "notification-permission",
-        ])
-
-        let handlers = recorder.measurements.filter { measurement in
-            if case .signalHandler = measurement.scope { return true }
-            return false
-        }
-        #expect(handlers.count == 1)
-        #expect(handlers[0].scope == .signalHandler(
-            signals: ["push-registration", "notification-permission"],
-            step: "register-push"
-        ))
+        #expect(steps.count == 1)
+        #expect(steps.first?.stepNames == ["unlock"])
+        #expect(event.state == .completed)
     }
 
     @Test("An idle cancellation does not consume an attempt")
@@ -329,11 +302,11 @@ struct BootInstrumentationTests {
         let bootstrap = Bootstrap(
             instrumentation: .measurements(recorder.record)
         ) {
-            BootStep("configuration") {}
+            Step("configuration") {}
         }
 
-        bootstrap.cancel()
-        try await bootstrap.run()
+        await bootstrap.cancel()
+        try await bootstrap.startAndWait()
 
         let boot = try #require(
             recorder.measurements.first { $0.scope == .bootstrap }
@@ -347,13 +320,13 @@ struct BootInstrumentationTests {
         let bootstrap = Bootstrap(
             instrumentation: .measurements(recorder.record)
         ) {
-            BootStep("secrets") {
+            Step("secrets") {
                 throw InstrumentationFailure.sensitive("do-not-record")
             }
         }
 
         await #expect(throws: InstrumentationFailure.self) {
-            try await bootstrap.run()
+            try await bootstrap.startAndWait()
         }
 
         let failures = recorder.measurements.compactMap { measurement in
@@ -376,14 +349,14 @@ struct BootInstrumentationTests {
         let bootstrap = Bootstrap(
             instrumentation: .measurements(recorder.record)
         ) {
-            BootStep("configuration") {
+            Step("configuration") {
                 try await probe.hold()
             }
         }
 
         bootstrap.start()
         try await probe.waitUntilStarted()
-        bootstrap.cancel()
+        await bootstrap.cancel()
 
         await #expect(throws: CancellationError.self) {
             try await bootstrap.waitUntilReady()
@@ -412,10 +385,10 @@ struct BootInstrumentationTests {
         let bootstrap = Bootstrap(
             instrumentation: .measurements(recorder.record)
         ) {
-            BootStep("configuration") {}
+            Step("configuration") {}
         }
 
-        try await bootstrap.run()
+        try await bootstrap.startAndWait()
 
         #expect(recorder.measurements.contains { $0.scope == .bootstrap })
     }

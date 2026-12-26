@@ -1,0 +1,284 @@
+//
+//  Copyright (c) 2026 @mtzaquia
+//
+//  Permission is hereby granted, free of charge, to any person obtaining a copy
+//  of this software and associated documentation files (the "Software"), to deal
+//  in the Software without restriction, including without limitation the rights
+//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//  copies of the Software, and to permit persons to whom the Software is
+//  furnished to do so, subject to the following conditions:
+//
+//  The above copyright notice and this permission notice shall be included in all
+//  copies or substantial portions of the Software.
+//
+//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//  SOFTWARE.
+//
+
+import os
+
+/// A standalone plan only needs timing. A bootstrap also supplies a progress
+/// feed and a lifetime for work released from its required sequence.
+struct BootExecutionContext: Sendable {
+    private typealias StepResult = Result<Void, any Error>
+    let instrumentation: BootRunInstrumentation
+    let attempt: UInt64
+    let progress: BootProgressFeed?
+    let background: BackgroundTasks?
+    private var group: BackgroundGroup?
+
+    init(
+        instrumentation: BootRunInstrumentation, attempt: UInt64 = 1,
+        progress: BootProgressFeed? = nil, background: BackgroundTasks? = nil
+    ) {
+        self.instrumentation = instrumentation
+        self.attempt = attempt
+        self.progress = progress
+        self.background = background
+    }
+
+    func skip(_ step: Step) { report(step, .skipped) }
+
+    func execute(_ step: Step) async throws {
+        guard try await step.shouldRun() else { return skip(step) }
+        try Task.checkCancellation()
+        report(step, .running)
+        group?.started(step)
+        let task = Task(priority: step.priority) { await perform(step) }
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        let released = group?.ended(step, result) ?? false
+        complete(step, result, released: released)
+        try Task.checkCancellation()
+        try result.get()
+    }
+
+    func executeBackground(_ node: PlanNode, budget: Duration) async throws {
+        guard let background, let progress else {
+            preconditionFailure("Only a bootstrap can declare background work")
+        }
+        // Waiting on a task handle can elevate it to the waiter's priority.
+        // Keep the group driver at the lowest requested step priority.
+        var names: [String] = []
+        var priority: TaskPriority?
+        node.forEachStep { step in
+            names.append(step.name)
+            priority = min(priority ?? step.priority, step.priority)
+        }
+        let group = BackgroundGroup(attempt: attempt, progress: progress, budget: budget)
+        var child = self
+        child.group = group
+        let span = instrumentation.start(.background(steps: names))
+        let wait = budget > .zero ? instrumentation.start(.readinessBudget(steps: names)) : nil
+        let deadline = ContinuousClock.now.advanced(by: budget)
+        let (results, sender) = AsyncStream.makeStream(of: StepResult.self)
+        let launched = background.launch(priority: priority) { [child] in
+            let result: StepResult
+            do {
+                try await node.execute(context: child)
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            let released = group.finished()
+            span?.finish(.init(result))
+            if !released { sender.yield(result) }
+            sender.finish()
+        }
+        guard launched else {
+            span?.finish(.cancelled)
+            wait?.finish(.cancelled)
+            throw CancellationError()
+        }
+        guard budget > .zero else { return }
+
+        // Only the timer is disposable. The bootstrap retains the original
+        // task across expiry and joins it during teardown.
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            if group.release() { sender.finish() }
+        }
+        defer { timer.cancel() }
+        var iterator = results.makeAsyncIterator()
+        let result = await iterator.next()
+        if Task.isCancelled {
+            wait?.finish(.cancelled)
+            throw CancellationError()
+        }
+        if let result {
+            wait?.finish(.init(result))
+            try result.get()
+        } else {
+            wait?.finish(.releasedReadiness)
+        }
+    }
+
+    private func perform(_ step: Step) async -> StepResult {
+        let span = instrumentation.start(.step(name: step.name, priority: step.priority))
+        hajimeLog.hajimeDebug(.stepStarted(name: step.name, priority: step.priority))
+        do {
+            try await step.executeWork(context: self)
+            try Task.checkCancellation()
+            hajimeLog.hajimeDebug(.stepSucceeded(name: step.name))
+            span?.finish(.succeeded)
+            return .success(())
+        } catch {
+            let outcome = Task.isCancelled ? CancellationError() : error
+            if outcome is CancellationError {
+                hajimeLog.hajimeDebug(.stepCancelled(name: step.name))
+            } else {
+                hajimeLog.hajimeDebug(.stepFailed(name: step.name, error: outcome))
+            }
+            span?.finish(.init(outcome))
+            return .failure(outcome)
+        }
+    }
+
+    private func complete(_ step: Step, _ result: StepResult, released: Bool) {
+        switch result {
+        case .success:
+            report(step, .succeeded)
+        case .failure(is CancellationError):
+            report(step, .cancelled)
+        case .failure(let error):
+            let failure = Bootstrap.Failure(error)
+            report(step, .failed(failure), nonFatal: released)
+            if released {
+                hajimeLog.hajimeWarning(.nonFatalFailure(
+                    step: step.name, attempt: attempt, errorType: failure.errorType
+                ))
+            }
+        }
+    }
+
+    private func report(_ step: Step, _ phase: BootProgress.Phase, nonFatal: Bool = false) {
+        progress?.publish(
+            .init(id: step.progressID, attempt: attempt, name: step.name, phase: phase),
+            nonFatal: nonFatal
+        )
+    }
+}
+
+/// Serializes the deadline with step transitions. In particular, a failure
+/// before the deadline stays fatal while its parallel siblings wind down.
+private final class BackgroundGroup: Sendable {
+    private struct Storage {
+        var active: [BootProgress.ID: String] = [:]
+        var released: Bool
+        var canRelease = true
+    }
+
+    private let lock: OSAllocatedUnfairLock<Storage>
+    private let attempt: UInt64
+    private let progress: BootProgressFeed
+    private let budget: Duration
+
+    init(attempt: UInt64, progress: BootProgressFeed, budget: Duration) {
+        self.attempt = attempt
+        self.progress = progress
+        self.budget = budget
+        lock = OSAllocatedUnfairLock(initialState: Storage(released: budget == .zero))
+    }
+
+    func started(_ step: Step) {
+        lock.withLock {
+            if $0.released { continuing(step.progressID, step.name) }
+            else { $0.active[step.progressID] = step.name }
+        }
+    }
+
+    func ended(_ step: Step, _ result: Result<Void, any Error>) -> Bool {
+        lock.withLock {
+            $0.active[step.progressID] = nil
+            if case .failure = result { $0.canRelease = false }
+            return $0.released
+        }
+    }
+
+    func release() -> Bool {
+        lock.withLock {
+            guard $0.canRelease else { return false }
+            $0.released = true
+            for (id, name) in $0.active { continuing(id, name) }
+            $0.active.removeAll()
+            return true
+        }
+    }
+
+    func finished() -> Bool {
+        lock.withLock {
+            $0.canRelease = false
+            return $0.released
+        }
+    }
+
+    private func continuing(_ id: BootProgress.ID, _ name: String) {
+        progress.publish(.init(id: id, attempt: attempt, name: name, phase: .continuing))
+        hajimeLog.hajimeDebug(.stepReleasedReadiness(name: name, after: budget > .zero ? budget : nil))
+    }
+}
+
+/// A single owner cancels every group and waits without boosting the
+/// priority of background operations by awaiting their task handles.
+final class BackgroundTasks: Sendable {
+    private struct Storage {
+        var tasks: [BootProgress.ID: Task<Void, Never>] = [:]
+        var cancelled = false
+        var drained: CheckedContinuation<Void, Never>?
+    }
+
+    private let background = OSAllocatedUnfairLock(initialState: Storage())
+
+    var isEmpty: Bool { background.withLock { $0.tasks.isEmpty } }
+
+    func launch(priority: TaskPriority?, _ work: @escaping @Sendable () async -> Void) -> Bool {
+        let id = BootProgress.ID()
+        return background.withLock { storage in
+            guard !storage.cancelled else { return false }
+            storage.tasks[id] = Task(priority: priority) { [self] in
+                await work()
+                finished(id)
+            }
+            return true
+        }
+    }
+
+    func cancel() {
+        let tasks = background.withLock {
+            $0.cancelled = true
+            return $0.tasks.values
+        }
+        for task in tasks { task.cancel() }
+    }
+
+    // Only the run waits here, after the last possible registration. Waiting
+    // directly on each task would escalate utility work to the run's priority.
+    func drain() async {
+        await withCheckedContinuation { continuation in
+            let empty = background.withLock { storage in
+                if storage.tasks.isEmpty { return true }
+                storage.drained = continuation
+                return false
+            }
+            if empty { continuation.resume() }
+        }
+    }
+
+    private func finished(_ id: BootProgress.ID) {
+        let drained = background.withLock { storage -> CheckedContinuation<Void, Never>? in
+            storage.tasks.removeValue(forKey: id)
+            guard storage.tasks.isEmpty else { return nil }
+            defer { storage.drained = nil }
+            return storage.drained
+        }
+        drained?.resume()
+    }
+}
