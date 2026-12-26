@@ -1,11 +1,126 @@
-# Diagnostics
+# Diagnose slow work and failures
 
-Hajime provides opt-in lifecycle logging for inspecting a boot plan without
-changing its execution. Optional lifecycle logs are off by default and are
-compiled out of non-debug Hajime builds. Signal-configuration warnings remain
-enabled at every log level, including in release builds.
+Use Instruments to see which steps delay readiness. To send timings to your
+own telemetry service, forward completed measurements or start and stop a
+trace as each operation runs.
 
-Enable logging once at the application composition root:
+## Profile a release boot
+
+Give each coordinator a stable name and profile the app with Instruments.
+
+```swift
+let boot = Bootstrap("app-launch") {
+  Step("restore-session") {
+    try await session.restore()
+  }
+
+  Step("associate-device") {
+    let token = try await pushToken.value
+    try await server.send(token)
+  }
+}
+```
+
+No instrumentation declarations belong inside the plan. Hajime emits
+`OSSignposter` intervals under subsystem `eu.lelfe.hajime` and category
+`Performance` in both debug and release builds. Start an Instruments recording
+before launch to capture the complete request-to-readiness interval.
+
+The association step includes time waiting for the [resumable](resumable.md)
+and sending the token. If the callback is shared across boot attempts, each
+step measures only its own wait and work. An initial or continuation plan runs
+with automatic instrumentation under the resumable’s name and its own run ID.
+The bootstrap’s custom handler sees the enclosing step and its operation,
+but receives no intervals from the resumable’s own plans.
+
+## Forward completed intervals
+
+Use `BootInstrumentation.measurements(_:)` when another observability system
+needs a duration and outcome.
+
+```swift
+let boot = Bootstrap(
+  "app-launch",
+  instrumentation: .measurements { measurement in
+    bootTelemetry.enqueue(measurement)
+  }
+) {
+  appBootPlan
+}
+```
+
+Hajime invokes the callback synchronously on whichever task completes an
+interval. `bootTelemetry` must therefore be safe to call concurrently and
+should enqueue or record in constant time. Do not perform network, disk, actor,
+or other suspending work directly in the callback. Hajime does not create a
+`Task` for each measurement.
+
+The callback adds to the automatic Instruments signposts. Use
+`instrumentation: .disabled` to disable signposts, callbacks, and debug timing
+diagnostics for a coordinator.
+
+## Start and stop a trace
+
+Use `.intervals` when a tracer needs a live start hook. Return a completion
+closure for each interval you track. This keeps simultaneous steps with
+identical names paired correctly.
+
+```swift
+let instrumentation = BootInstrumentation.intervals { interval in
+  guard case .step(let name, _) = interval.scope else { return nil }
+  let trace = telemetry.startTrace(name: name)
+  return { measurement in
+    trace.stop(outcome: measurement.outcome)
+  }
+}
+```
+
+The example assumes a thread-safe, sendable trace handle. Each returned
+closure receives its matching measurement exactly once when the work ends.
+Both callbacks are synchronous and may run on different tasks. Root and
+scheduling callbacks begin on the scheduled task. Their measurements include
+time since the start request. Skipped steps have no timing intervals.
+
+## Interpret a measurement
+
+Use `BootInstrumentation.Measurement` to relate work to a single execution.
+
+| Field | Meaning |
+| --- | --- |
+| `bootstrap` | The coordinator or resumable name, or `"plan"` for a standalone plan. |
+| `runID` | An opaque identifier shared by every interval from one execution. |
+| `attempt` | The one-based start number for a coordinator. Independent plan runs each use 1. |
+| `stepNames` | The declaration order for the full execution, including duplicates and skipped steps. |
+| `scope` | The orchestration boundary that completed. |
+| `startOffset` | Its start relative to the execution request. |
+| `duration` | Time elapsed within that boundary. |
+| `outcome` | Success, cancellation, readiness release, or failure with only a concrete error type. |
+
+Start with the root interval and inspect its children. Overlapping durations do not add up to the root duration.
+
+| Scope | Interval |
+| --- | --- |
+| `.bootstrap` | From the synchronous `start()` request through plan success, failure, or cancellation. |
+| `.plan` | A standalone plan or one phase of a resumable, through completion of its work. |
+| `.scheduling` | From `start()` until plan execution can begin, including the previous attempt’s teardown. |
+| `.step` | A complete step, including any callback waits. |
+| `.operation` | Only the closure passed to `Step`. |
+| `.parallel` | A group from child launch until every child finishes or releases readiness. |
+| `.readinessBudget(steps:)` | How long the group delayed the next declaration, ending with `.releasedReadiness` if the budget expired. |
+| `.background(steps:)` | The complete group, including time spent inside the budget. |
+
+A background interval can finish after the bootstrap interval. Both have the
+same `runID`. The scopes carry the names in that group. For the total declared
+step count, use `interval.stepNames.count` on the root interval. This also
+works at trace start. Count completed steps separately with [progress](progress.md).
+
+To instrument a standalone plan, use `try await plan.run(instrumentation: instrumentation)`.
+Each invocation has its own `runID`. Standalone plans have no scheduling or
+background intervals.
+
+## Inspect failures and waits
+
+Enable logging once at the application composition root.
 
 ```swift
 #if DEBUG
@@ -16,146 +131,33 @@ Hajime.debug = .normal
 `Hajime.debug` is process-wide and safe to read or update from concurrent
 tasks.
 
-## Levels
-
 | Level | Events |
 | --- | --- |
-| `.off` | No optional lifecycle logs. Configuration warnings remain enabled. This is the default. |
-| `.normal` | Boot, step, readiness-release, and signal lifecycle events, plus elapsed boot, scheduling, step, signal-wait, readiness-budget, and background-work intervals. |
-| `.trace` | Everything in `.normal`, plus parallel boundaries, operation and signal-handler timings, signal arming and rearming, buffered-result replay, and duplicate resolution. |
+| `.off` | No optional lifecycle logs. Warnings remain enabled. This is the default. |
+| `.normal` | Boot, step and readiness-release events, with timing for plans, scheduling, steps, budgets and background groups. |
+| `.trace` | Adds parallel boundaries and operation timings. |
 
 Use `.normal` for routine boot investigation. Use `.trace` when the shape or
 overlap of the plan matters.
 
-## Reading the output
+Group log entries by trace ID. If a step starts but never finishes, check the
+dependency it awaits. For a [resumable](resumable.md#lifetime-and-cancellation),
+`.idle` means no reader has started the initial plan. In `.awaitingResume`,
+check that the callback reaches the same instance. If a restart stalls in
+scheduling, look for a previous operation that ignores cancellation.
 
-One successful run can look like this:
+Inspect `boot.state` for a failed attempt and `boot.nonFatalFailures` for
+errors after [background release](bootstrap.md#follow-the-outcome). Those
+errors produce warnings even in release builds with `.disabled` timing and
+`.off` logging. Optional lifecycle logs compile out of release builds.
 
-```text
-[boot][A1B2C3D4] → started | steps=4 parallel_groups=1 non_blocking_steps=1
-[signal][A1B2C3D4] → armed | signal="push-registration"
-[step][A1B2C3D4] → started | step="restore-session" priority=user_initiated
-[step][A1B2C3D4] ✓ completed | step="restore-session"
-[parallel][A1B2C3D4] → started | children=2
-[signal][A1B2C3D4] ⏳ waiting | signal="push-registration"
-[signal] ✓ succeeded | signal="push-registration"
-[parallel][A1B2C3D4] ✓ completed | children=2
-[step][A1B2C3D4] → started | step="warm-cache" priority=utility
-[step][A1B2C3D4] ↗ released readiness | step="warm-cache" after=0.300s
-[boot][A1B2C3D4] ✓ completed
-[step][A1B2C3D4] ✓ completed | step="warm-cache"
-```
+## Keep diagnostic data safe
 
-The eight-character identifier correlates events from one boot execution. It is
-inherited by sequential and parallel step tasks and is unique to that
-execution. A replacement started through `Bootstrap.start()` receives a new
-identifier.
+Bootstrap, step and resumable names are public metadata. Use stable labels
+such as `"restore-session"`. Keep tokens, account IDs, URLs and request
+parameters out of names. Hajime's measurements and signposts omit callback
+values and use only the concrete error type. Apply your own redaction when
+reporting the original error from state or progress.
 
-A readiness-release event names the affected step and reports either
-`after=immediate` or its configured budget. The step's later completion,
-cancellation, or failure keeps the same run identifier, so post-readiness work
-remains attributable to the execution that launched it.
-
-## Find slow startup work
-
-Normal diagnostics include timing lines built from Hajime's existing performance
-measurements, even without an Instruments recording:
-
-```text
-[timing][A1B2C3D4] • measured | boot="app-launch" attempt=1 scope=scheduling start=0.000s elapsed=0.001s outcome=succeeded
-[timing][A1B2C3D4] • measured | boot="app-launch" attempt=1 scope=step step="load-logbook" priority=user_initiated start=0.001s elapsed=0.045s outcome=succeeded
-[timing][A1B2C3D4] • measured | boot="app-launch" attempt=1 scope=readiness_budget step="sync-icloud" start=0.046s elapsed=2.001s outcome=released_readiness
-[timing][A1B2C3D4] • measured | boot="app-launch" attempt=1 scope=bootstrap start=0.000s elapsed=2.047s outcome=succeeded
-```
-
-The identifier matches lifecycle events and the prefix of the measurement's
-`runID`. `start` is an offset from this run's start request; `elapsed` is the
-measured duration, rather than a configured budget. Scheduling includes task
-dispatch and cooperative teardown of a replaced run. It is not a pure measure
-of Hajime's CPU overhead. A released readiness budget identifies a deliberate
-wait; later step and non-blocking timings describe work continuing after ready.
-Use `.trace` to separate a step's operation from its signal handlers and waits.
-
-Intervals nest and overlap, so do not add them together as a total. A bootstrap
-ends at readiness, failure, or cancellation. It does not measure work before
-`start()` or rendering after ready. Instrument synchronous app setup separately
-or move eligible setup into named boot steps. Timing lines appear when an
-interval ends; lifecycle starts identify a step still waiting to finish.
-
-The debug level at the start request enables timing collection for that run.
-`instrumentation: .disabled` disables timing collection, including console
-timings, while lifecycle events still follow `Hajime.debug`. Turn logging off
-and use release Instruments recordings for representative performance data.
-
-## Diagnose delegate bridges
-
-The same signal instance connects the boot step and delegate:
-
-```swift
-let appBoot = AppBootSignals()
-appDelegate.pushRegistration = appBoot.pushRegistration
-
-BootStep("register-push-notifications") {
-  UIApplication.shared.registerForRemoteNotifications()
-}
-.waiting(for: appBoot.pushRegistration) { token in
-  try await server.send(token)
-}
-
-func application(
-  _ application: UIApplication,
-  didRegisterForRemoteNotificationsWithDeviceToken token: Data
-) {
-  pushRegistration.succeed(token)
-}
-```
-
-The wait event normally inherits the boot trace identifier. A delegate callback
-may run outside that task-local context, so its resolution event can appear
-without the identifier; the stable signal name connects the two events.
-
-Normal diagnostics report waits, first resolution, waiter cancellation, and
-failure. Trace diagnostics additionally report per-run arming, stored-result
-replay, and ignored duplicate resolution. Late fulfillment after cancellation
-is safe; a replacement run emits a rearming event before executing its plan.
-
-Waiting on a signal that was not declared through `.waiting(for:)`, or attaching
-one signal to two bootstraps, emits an actionable warning even when
-`Hajime.debug` is `.off` and even in release builds. These warnings contain only
-the stable developer-authored signal name. The corresponding
-`BootSignalError` fails the affected boot execution instead of leaving it
-suspended.
-
-Hajime uses the unified logging subsystem `eu.lelfe.hajime` and category
-`Hajime`.
-
-Lifecycle logging is separate from performance instrumentation. Bootstrap
-signposts use category `Performance` and are available in release builds;
-see [Performance instrumentation](instrumentation.md). Leave debug logging off
-when collecting representative timings because console output can perturb the
-measurement.
-
-## Privacy contract
-
-Diagnostics report only orchestration metadata:
-
-- the developer-authored step name;
-- the developer-authored signal name;
-- step and parallel-group counts;
-- the count of steps configured with a non-blocking readiness policy;
-- the requested task priority;
-- the concrete error type when an operation fails.
-
-They never inspect or log values captured by a step, values carried by a
-`BootSignal`, tokens, URLs, payloads, user data, an error's description, or an
-error's localized description.
-
-Step and signal names are public log text. Use stable identifiers such as
-`"restore-session"` and `"push-registration"`; do not construct them from
-runtime or sensitive values.
-
-## Release builds
-
-When Hajime is compiled without `DEBUG`, optional diagnostic calls and message
-construction are omitted. Assigning `Hajime.debug` produces no lifecycle logs.
-Actionable signal-configuration warnings stay enabled.
+Leave debug logs off when profiling. Console output and synchronous trace
+handlers can change the timings you are measuring.

@@ -7,140 +7,104 @@
 
 <a href="https://www.buymeacoffee.com/mtzaquia" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" style="height: 30px !important;" ></a>
 
-`Hajime` is an app-boot orchestration library built around an explicit
-readiness graph.
+Hajime coordinates asynchronous work in Swift. Choose the owner of the work.
 
-Declare the work an app needs before it can serve users, express dependencies in
-source order, and let one application-owned `Bootstrap` coordinate readiness.
+| When you need to… | Use |
+| --- | --- |
+| Run a sequence and wait for every operation to finish | [`Plan`](docs/plans.md) |
+| Initialize shared services and let other tasks wait for readiness | [`Bootstrap`](docs/bootstrap.md) |
+| Share one callback result across callers, with optional work before and after | [`Resumable`](docs/resumable.md) |
 
-- Express startup dependencies as named sequential steps.
-- Start independent work together inside explicit `Parallel` groups.
-- Release readiness immediately or after a budget while selected work continues.
-- Suspend deep links and other consumers until the active run is ready.
-- Stream every reached step phase into app-owned progress presentation.
-- Bridge delegate callbacks and profile the complete boot without ad hoc tasks.
+For example, the same deep link can wait for a cold launch or open immediately
+in a running app. Start the bootstrap once from the app and run this plan
+from the [URL handler](docs/bootstrap.md#connect-a-deep-link).
 
 ```swift
-import Hajime
-
-let boot = Bootstrap {
-  Parallel {
-    BootStep("restore-session") {
-      try await session.restore()
-    }
-    BootStep("load-configuration") {
-      try await configuration.load()
-    }
-  }
-
-  BootStep("prepare-routing") {
-    try await router.prepare()
-  }
+let openAccount = Plan {
+  bootstrap.readiness
+  Step("navigate") { @MainActor in try await router.openAccount() }
 }
 
-boot.start()
-try await boot.waitUntilReady()
+try await openAccount.run()
 ```
 
 ## Install
 
-Hajime requires Swift 6.3 and supports iOS 17+ and macOS 14+. Add it with Swift
-Package Manager:
+Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
+It has no package dependencies. These guides describe **2.0.0-beta.1**.
+For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
+or [migrate from 1.1](docs/migration.md).
+
+Pin the beta in your Swift Package Manager manifest.
 
 ```swift
 dependencies: [
-  .package(
-    url: "https://github.com/mtzaquia/hajime.git",
-    from: "1.1.0"
-  ),
+  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.1"),
 ]
 ```
 
-Then add the `Hajime` product to your target dependencies:
+Add the product to your target.
 
 ```swift
 .target(
   name: "YourApp",
-  dependencies: [
-    .product(name: "Hajime", package: "Hajime"),
-  ]
+  dependencies: [.product(name: "Hajime", package: "hajime")]
 )
 ```
 
 ## Five-minute start
 
-Create and retain a `Bootstrap` at the application composition root:
+Keep an application-owned coordinator. This example starts two independent
+operations, then prepares routing. The consumer waits for both stages.
 
 ```swift
 import Hajime
 
+actor AppServices {
+  private var sessionRestored = false
+  private var settingsLoaded = false
+  private(set) var canRoute = false
+
+  func restoreSession() { sessionRestored = true }
+  func loadSettings() { settingsLoaded = true }
+  func prepareRouting() { canRoute = sessionRestored && settingsLoaded }
+}
+
+let services = AppServices()
 let boot = Bootstrap("app-launch") {
-  BootStep("configure-foundation") {
-    configureFoundation()
-  }
-
   Parallel {
-    BootStep("restore-session") {
-      try await session.restore()
-    }
-    BootStep("load-configuration") {
-      try await configuration.load()
-    }
+    Step("restore-session") { await services.restoreSession() }
+    Step("load-settings") { await services.loadSettings() }
   }
-
-  BootStep("warm-cache", priority: .utility) {
-    try await cache.warm()
-  }
-  .nonBlocking(after: .milliseconds(300))
-
-  BootStep("prepare-routing") {
-    try await router.prepare()
-  }
+  Step("prepare-routing") { await services.prepareRouting() }
 }
 
 boot.start()
-
-func handleDeepLink(_ url: URL) async throws {
-  try await boot.waitUntilReady()
-  await router.open(url)
-}
+try await boot.waitUntilReady()
+print(await services.canRoute) // true
 ```
 
-Declarations at the same level run sequentially. `Parallel` starts its direct
-children together. The cache step gets 300 milliseconds to finish before it
-stops delaying readiness; the same work continues afterward.
-
-`waitUntilReady()` supports callers that arrive before `start()` and multiple
-concurrent consumers. A readiness-blocking failure skips later sequential work
-and resumes every waiter with that error. Calling `start()` again replaces the
-active run while existing readiness waiters follow the replacement.
-
-That is the core idea: the plan defines what readiness means, and consumers
-suspend on that shared contract instead of reconstructing boot state.
+Call `start()` again to replace the run. Pending waiters follow the new attempt.
+Its first step waits for the previous run's work to return, including any
+background work. Use `await boot.cancel()` to stop and join the current attempt.
 
 ## Documentation
 
-- [Boot plans](docs/boot-plans.md) — compose sequential and parallel work, reuse
-  subplans, select priorities, and understand failure propagation.
-- [Readiness](docs/readiness.md) — start, replace, await, observe, and cancel the
-  application boot pipe, including direct SwiftUI rendering.
-- [Boot progress](docs/progress.md) — stream running, continuing, and terminal
-  step phases into app-owned presentation.
-- [Non-blocking work](docs/non-blocking-work.md) — let individual steps outlive
-  readiness immediately or after a budget.
-- [Signals](docs/signals.md) — bridge delegate and service callbacks into boot
-  steps, combine requirements, and rearm them safely for retries.
-- [Performance instrumentation](docs/instrumentation.md) — profile release
-  boots and forward one privacy-conscious stream of completed intervals.
-- [Diagnostics](docs/diagnostics.md) — inspect correlated lifecycle events and
-  their privacy contract.
+- [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and local error handling.
+- [Coordinate initialization](docs/bootstrap.md), route deep links and give background work a readiness budget.
+- [Resume from a callback](docs/resumable.md) for push registration, bank linking or repeated unlocks.
+- [Observe progress](docs/progress.md) across attempts and present step failures.
+- [Diagnose slow work](docs/diagnostics.md) with Instruments, live traces and debug logs.
+- [LLM guidance](llms.txt) for integrating Hajime into an app.
+- [Changelog](CHANGELOG.md) and [migration from 1.1](docs/migration.md).
 
 ## Sample app
 
 Open [`SampleApp/SampleApp.xcworkspace`](SampleApp/SampleApp.xcworkspace) and run
-the **SampleApp** scheme. The deterministic boot lab makes sequential work,
-parallel overlap, streamed step progress, readiness release, observed lifecycle
-state, and performance measurements visible in one timeline.
+the **SampleApp** scheme. Toggle session restoration or simulate a flag load
+failure, then compare the step timeline and measurements across attempts.
+Open `hajime-sample://account` before or after boot, then try the
+[lock and unlock exercise](SampleApp/README.md#route-an-account-link).
 
 ## License
 

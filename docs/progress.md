@@ -6,8 +6,8 @@ overall lifecycle exposed by `state` and `stateUpdates`.
 
 ## Follow the latest step
 
-Each value identifies one occurrence of a `BootStep`, the bootstrap attempt
-that reached it, and its latest phase:
+Each value identifies one occurrence of a `Step`, the bootstrap attempt
+that reached it, and its latest phase.
 
 ```swift
 for await step in boot.progress {
@@ -18,20 +18,26 @@ for await step in boot.progress {
 }
 ```
 
-Hajime emits `.running` when it commits to executing a step. A step that stops
-delaying application readiness while its work remains active then emits
-`.continuing`. Every reached step finally emits `.succeeded`, `.failed`, or
-`.cancelled`. Cancellation remains cooperative; `.cancelled` means Hajime no
-longer treats the step as active for that attempt, even if its operation takes
-additional time to return.
+| Phase | Meaning |
+| --- | --- |
+| `.skipped` | A condition returned false. This is the only event for that occurrence. |
+| `.running` | The step has started. |
+| `.continuing` | The step is active in a group that released readiness. |
+| `.succeeded` | The operation returned successfully. |
+| `.failed` | Work failed, possibly after the step released readiness. |
+| `.cancelled` | The step returned after cancellation or threw `CancellationError`. |
 
-`name` is the stable developer-authored diagnostic name supplied to `BootStep`.
-Map it to localized presentation rather than displaying it as user-facing copy.
+Cancellation can leave a step running or continuing during cooperative
+cleanup. The lifecycle changes immediately. Use `await boot.cancel()`
+to wait for all work to return.
+
+`name` is the stable developer-authored diagnostic name supplied to `Step`.
+Map it to localized copy before showing it to the user.
 
 ## Build a local list
 
 The same step ID is emitted as that step changes phase. Keep the latest value
-for each ID when a screen needs to render several sequential or parallel steps:
+for each ID when a screen needs to render several sequential or parallel steps.
 
 ```swift
 @State private var attempt: UInt64?
@@ -39,7 +45,7 @@ for each ID when a screen needs to render several sequential or parallel steps:
 
 var body: some View {
   List(steps) { step in
-    BootStepRow(
+    StepRow(
       title: localizedTitle(for: step.name),
       phase: step.phase
     )
@@ -70,30 +76,36 @@ reconstructing the bootstrap or its plan.
 
 Each access to `progress` creates an independent subscription. A subscriber
 joining after execution has begun first receives the latest phase of every step
-already reached in the current attempt, ordered by when each step first began.
+already reached in the current attempt, in order of first publication, including skipped steps.
 It then receives every later phase transition. Steps not yet reached do not
 emit placeholder values.
 
 Progress transitions are semantic events, so active subscriptions retain
 unconsumed values in order. Cancel a subscription when its consumer disappears.
 Cancelling iteration removes only that subscriber and does not cancel boot.
-Releasing the `Bootstrap` emits cancellation for active steps and finishes all
-progress streams.
+On replacement, existing subscribers see final events for the retiring run
+before new step events. A fresh subscription replays only the latest attempt.
+Releasing the `Bootstrap` requests cancellation. Progress ends after the last
+step returns.
 
 The stream is nonthrowing. A step failure appears as
-`BootProgress.Phase.failed`, carrying the same retained `Bootstrap.Failure`
-available from the overall failed state. Use `waitUntilReady()` when subsequent
+`BootProgress.Phase.failed`, carrying a `Bootstrap.Failure`. A contained
+failure leaves the overall state alone. Use `waitUntilReady()` when subsequent
 work must suspend for readiness and receive the original error through `throw`.
 
-## Choose the right observation API
+## Show a progress bar
 
-- `state` is the observable current lifecycle snapshot for presentation.
-- `stateUpdates` streams overall lifecycle transitions to asynchronous
-  observers.
-- `progress` streams the phases of individual reached steps.
-- `waitUntilReady()` coordinates work that cannot proceed before readiness.
-- `BootInstrumentation` records completed timing intervals for profiling and
-  telemetry.
+The stream has no total. Dividing by the number of rows seen so far can
+show 100% as soon as the first step finishes. Use an indeterminate indicator
+until [readiness](bootstrap.md#observe-initialization) if the goal is to show
+when the app can open.
 
-Next: [Readiness](readiness.md) · [Non-blocking work](non-blocking-work.md) ·
-[Performance instrumentation](instrumentation.md)
+For a determinate indicator, choose a fixed set of milestones in the app.
+For example, count a unique restore step and a routing step once each when
+they succeed or are skipped. Reset on each `.booting(attempt:)` and ignore
+older events during teardown. Handle failure and cancellation separately.
+A released group can still be active when the app is ready.
+
+For telemetry, [root intervals](diagnostics.md#interpret-a-measurement) expose
+`stepNames.count`. This counts every declaration, including duplicates, skipped
+steps and background work. An early failure can leave some of them unreached.

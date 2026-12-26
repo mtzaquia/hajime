@@ -1,0 +1,91 @@
+# Migrating from 1.1.0
+
+Pin [2.0.0-beta.1](../README.md#install) and migrate each coordinator according
+to who owns its work. Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
+handy when maintaining a target that still uses the stable package.
+
+## Choose a run owner
+
+In 1.1, cancelling the task that called `boot.run()` also cancelled the
+bootstrap. In 2.0, cancelling a readiness waiter only stops that wait.
+If the work should disappear with the caller, run a `Plan` directly.
+
+```swift
+let refresh = Plan {
+  Step("refresh") { try await accounts.refresh() }
+}
+try await refresh.run()
+```
+
+For shared initialization, put `start()` at the application boundary.
+Multiple consumers can wait without triggering another attempt.
+
+```swift
+let boot = Bootstrap { refresh }
+boot.start()
+
+// In a consumer
+try await boot.waitUntilReady()
+```
+
+## Update declarations and observers
+
+- Rename `BootStep` to `Step` and `BootPlan` to `Plan`. Change `Bootstrap(plan: plan)`
+  to `Bootstrap { plan }`. Builder extensions now use `PlanBuilder<Plan>` or
+  `PlanBuilder<Bootstrap>` in place of `BootPlanBuilder`. Store a standalone
+  parallel group as `Plan { Parallel { … } }` so Swift can infer its context.
+- Use [`.when`](plans.md#check-a-condition-each-time) for per-run checks.
+  Builder control flow still chooses declarations once.
+- Move `step.nonBlocking()` to `Background { step }` in the bootstrap.
+  Replace `step.nonBlocking(after: duration)` with
+  `Background(waitingUpTo: duration) { step }`. Keep independent budgets
+  in separate groups, including inside `Parallel`.
+- Replace equality checks against `.booting` with `if case .booting = boot.state`
+  or compare to `.booting(attempt: 1)` for the first request. Handle `.skipped`
+  in progress switches. In [timing](diagnostics.md#interpret-a-measurement)
+  switches, add `.plan`, replace `.nonBlocking(step:)` with `.background(steps:)`
+  and change `.readinessBudget(step:)` to `.readinessBudget(steps:)`.
+  Both group scopes carry an array of names. The background interval includes
+  the time inside the budget.
+- Use `await boot.cancel()` before disposing resources. This closes readiness
+  even after success. A synchronous caller can start a `Task` to await teardown.
+- `start()` still schedules immediately. Its plan now waits for all prior work,
+  including released steps. Remove any dependency on the next run to unblock
+  an old step. Ensure long-running operations respond to cancellation.
+- A step reports cancellation when it returns. Use the bootstrap's state to
+  reflect a cancellation request immediately.
+- Non-fatal failures emit release warnings. Check that step names contain
+  only safe diagnostic text.
+
+See [Readiness](bootstrap.md) for the full lifecycle.
+
+## Replace callback signals
+
+`BootSignal`, `BootSignalError`, `BootStep.waiting(for:)` and the grouped handler
+overloads have been removed. See [Resumable operations](resumable.md).
+
+| Previous use | Replacement |
+| --- | --- |
+| `BootSignal<T>("name")` | `Resumable<T>("name")` |
+| `signal.succeed(value)` or `signal.fail(error)` | `operation.resume(returning: value)` or `operation.resume(throwing: error)` |
+| `signal.succeed()` | `operation.resume()` for `Void` |
+| `signal.resolve(result)` | Switch on the result and call the matching `resume` method. |
+| `try await signal.wait()` | `try await operation.value` |
+| `step.waiting(for: event)` | Await the event in the step or declare a separate `Resumable<Void>` step. |
+| `.signalWait` and `.signalHandler` timing scopes | Measure the named waiting step or give distinct operations their own steps. |
+
+A resumable belongs to its creator. Every terminal outcome is cached for the
+instance’s lifetime, including errors. Replace per-run rearming with a new
+instance at the service boundary. To share an outcome across starts, keep
+the same instance. A restart never resets a resumable.
+
+When migrating a `.waiting(for:then:)` handler, decide how often it should run.
+Put work needed once per callback in the continuation. Keep per-attempt work
+in the reading step. For example, [push registration](resumable.md#start-a-request-on-first-use)
+can run once while each new session associates its own account with the token.
+
+Use `Parallel` for independent waits that should propagate the first failure
+and cancel other readers. For typed values used together, Swift’s `async let`
+can start both reads concurrently. Awaiting a tuple observes errors in
+argument order, so use a throwing task group if either failure must end the
+wait while another callback is still pending.
