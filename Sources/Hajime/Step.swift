@@ -68,14 +68,4 @@ public struct Step: Sendable {
     func shouldRun() async throws -> Bool {
         try await conditions.evaluate()
     }
-
-    func executeWork(context: BootExecutionContext) async throws {
-        try await context.instrumentation.measure(
-            .operation(step: name)
-        ) {
-            try Task.checkCancellation()
-            try await operation()
-            try Task.checkCancellation()
-        }
-    }
 }

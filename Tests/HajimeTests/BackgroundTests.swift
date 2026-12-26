@@ -166,6 +166,70 @@ private enum BackgroundFailure: Error {
 
 @Suite("Background groups")
 struct BackgroundTests {
+    @Test("A failing parallel sibling cancels a budgeted driver before cleanup finishes")
+    func cancelBudgetedBranch() async throws {
+        let active = Resumable<Void>("active")
+        let cleanup = ReplacementStepProbe()
+        let commit = Resumable<Void>("commit")
+        let cancelledBudget = Resumable<Void>("cancelled-budget")
+        let boot = Bootstrap(instrumentation: .measurements { measurement in
+            if case .readinessBudget = measurement.scope, measurement.outcome == .cancelled {
+                cancelledBudget.resume()
+            }
+        }) {
+            Parallel {
+                Background(waitingUpTo: .seconds(30)) {
+                    active
+                    Step("commit") { commit.resume() }
+                }
+                Step("cleanup") { try await cleanup.execute() }
+                Step("fail") {
+                    try await cleanup.waitForCurrentExecution()
+                    let deadline = TestDeadline("missing background wait")
+                    while active.pendingWaiterCount == 0 {
+                        try deadline.check()
+                        await Task.yield()
+                    }
+                    throw BackgroundFailure.expected
+                }
+            }
+        }
+        boot.start()
+        try await cancelledBudget.value
+        // Resume before the third branch can finish unwinding.
+        active.resume()
+        let deadline = TestDeadline("background driver kept running")
+        while boot.hasBackgroundWork {
+            try deadline.check()
+            await Task.yield()
+        }
+        await cleanup.releaseFirst()
+        await #expect(throws: BackgroundFailure.self) { try await boot.waitUntilReady() }
+        #expect(commit.state == .awaitingResume)
+    }
+
+    @Test("An observed failure wins over a deadline inside a measurement callback")
+    func failureBeforeTelemetry() async {
+        let feed = BootProgressFeed()
+        let group = BackgroundGroup(attempt: 1, progress: feed, budget: .seconds(1))
+        let timing = BootRunInstrumentation(
+            bootstrap: "launch", attempt: 1, configuration: .measurements { measurement in
+                switch measurement.scope {
+                case .operation, .step:
+                    // Simulate the timer firing synchronously, without sleeping or blocking.
+                    #expect(!group.release())
+                default: break
+                }
+            }, stepNames: ["failure"]
+        )
+        var context = BootExecutionContext(instrumentation: timing, progress: feed)
+        context.group = group
+        await #expect(throws: BackgroundFailure.self) {
+            try await context.execute(Step("failure") { throw BackgroundFailure.expected })
+        }
+        #expect(feed.failures.isEmpty)
+    }
+
     @Test("An immediate background step releases readiness and keeps running")
     func immediatelyReleasesReadiness() async throws {
         let trace = StepTrace()
