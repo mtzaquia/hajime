@@ -50,6 +50,97 @@ private final class AccessService {
 
 @Suite("Resumable operations")
 struct ResumablePlanTests {
+    @Test("Restored input can arrive in a boot step or from outside during initialization",
+          arguments: [false, true])
+    func deliveryDuringBoot(insideBoot: Bool) async throws {
+        let owner = OSAllocatedUnfairLock(initialState: Bootstrap?.none)
+        defer { owner.withLock { $0 = nil } }
+        let hold = Resumable<Void>("hold")
+        let restored = Resumable<Int>("restored") { _ in
+            Step("ready") { try await owner.withLock { $0 }?.waitUntilReady() }
+        }
+        let boot = Bootstrap {
+            Step("deliver") { if insideBoot { restored.resume(returning: 42) } }
+            hold
+        }
+        owner.withLock { $0 = boot }
+        boot.start()
+        try await eventually("boot did not reach hold") { hold.pendingWaiterCount == 1 }
+        if !insideBoot { restored.resume(returning: 42) }
+        try await eventually("callback did not attempt readiness") {
+            boot.pendingReadinessCount == 1 || restored.state != .resuming
+        }
+        hold.resume()
+        #expect(try await restored.value == 42)
+        try await boot.waitUntilReady()
+    }
+
+    @Test("A continuation that outlives its initiating boot can cancel the current attempt")
+    func independentCancellation() async throws {
+        let owner = OSAllocatedUnfairLock(initialState: Bootstrap?.none)
+        defer { owner.withLock { $0 = nil } }
+        let ready = Resumable<Void>("cancel-now")
+        let restored = Resumable<Void>("restored") { _ in
+            ready
+            Step("cancel") { await owner.withLock { $0 }?.cancel() }
+        }
+        let boot = Bootstrap { Step("deliver") { restored.resume() } }
+        owner.withLock { $0 = boot }
+        try await boot.startAndWait()
+        try await boot.startAndWait()
+        ready.resume()
+        try await restored.value
+        #expect(boot.state == .cancelled)
+    }
+
+    @Test("A bootstrap started by a resumable owns its own execution")
+    func bootstrapFromResumable() async throws {
+        let owner = OSAllocatedUnfairLock(initialState: Resumable<Void>?.none)
+        defer { owner.withLock { $0 = nil } }
+        let boot = Bootstrap {
+            Step("wait") { try await owner.withLock { $0 }?.value }
+        }
+        let request = Resumable<Void>("request") { Step("start") { boot.start() } }
+        owner.withLock { $0 = request }
+        let reader = Task { try await request.value }
+        try await eventually("missing second reader") {
+            if case .failed = boot.state { return true }
+            return request.pendingWaiterCount == 2
+        }
+        request.resume()
+        try await reader.value
+        try await boot.waitUntilReady()
+    }
+
+    @Test("Released work can await readiness without joining itself on cancellation")
+    func releasedWorkWaits() async throws {
+        let owner = OSAllocatedUnfairLock(initialState: Bootstrap?.none)
+        defer { owner.withLock { $0 = nil } }
+        let gate = Resumable<Void>("gate")
+        let done = Resumable<Void>("done")
+        let boot = Bootstrap {
+            Background {
+                Step("wait") {
+                    let current = try #require(owner.withLock { $0 })
+                    try await current.waitUntilReady()
+                    await current.cancel()
+                    done.resume()
+                }
+            }
+            gate
+        }
+        owner.withLock { $0 = boot }
+        boot.start()
+        try await eventually("background wait never registered") {
+            boot.pendingReadinessCount == 1 || !boot.nonFatalFailures.isEmpty
+        }
+        gate.resume()
+        try await eventually("released step did not finish") { !boot.hasBackgroundWork }
+        #expect(done.state == .completed)
+        #expect(boot.state == .cancelled)
+        #expect(boot.nonFatalFailures.isEmpty)
+    }
+
     @Test("A reusable service step reads the current gate on every execution")
     @MainActor
     func repeatedUnlock() async throws {

@@ -23,6 +23,33 @@
 import Foundation
 import os
 
+// A new owner replaces the caller's identity. Inline plans inherit it.
+// Released groups still belong to their boot attempt for cancellation.
+struct ExecutionOwner: Sendable {
+    @TaskLocal static var current: ExecutionOwner?
+
+    let bootID: BootRunID?
+    let resumableID: UUID?
+    // An app task spawned by a step can inherit this marker and outlive
+    // the run. It must not keep the group's progress subscriptions alive.
+    private(set) weak var group: BackgroundGroup?
+
+    init(boot: BootRunID, group: BackgroundGroup? = nil) {
+        bootID = boot
+        resumableID = nil
+        self.group = group
+    }
+
+    init(resumable: UUID) {
+        bootID = nil
+        resumableID = resumable
+    }
+
+    func task(_ work: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        Self.$current.withValue(self) { Task { await work() } }
+    }
+}
+
 /// A standalone plan only needs timing. A bootstrap also supplies a progress
 /// feed and a lifetime for work released from its required sequence.
 struct BootExecutionContext: Sendable {
@@ -63,7 +90,7 @@ struct BootExecutionContext: Sendable {
     }
 
     func executeBackground(_ node: PlanNode, budget: Duration) async throws {
-        guard let background, let progress else {
+        guard let background, let progress, let id = ExecutionOwner.current?.bootID else {
             preconditionFailure("Only a bootstrap can declare background work")
         }
         // Waiting on a task handle can elevate it to the waiter's priority.
@@ -84,7 +111,9 @@ struct BootExecutionContext: Sendable {
         let driver = background.launch(priority: priority) { [child, sender = channel?.continuation] in
             let result: StepResult
             do {
-                try await node.execute(context: child)
+                try await ExecutionOwner.$current.withValue(ExecutionOwner(boot: id, group: group)) {
+                    try await node.execute(context: child)
+                }
                 result = .success(())
             } catch {
                 result = .failure(error)
@@ -204,6 +233,8 @@ final class BackgroundGroup: Sendable {
         self.budget = budget
         lock = OSAllocatedUnfairLock(initialState: Storage(phase: budget == .zero ? .released : .waiting))
     }
+
+    var isReleased: Bool { lock.withLock { $0.phase == .released } }
 
     func started(_ step: Step) {
         lock.withLock {

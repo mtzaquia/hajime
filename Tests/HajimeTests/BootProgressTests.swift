@@ -393,6 +393,39 @@ struct BootProgressTests {
         }
     }
 
+    @Test("An app task started by a released group does not extend the progress stream")
+    func independentTaskLifetime() async throws {
+        let hold = Resumable<Void>("hold")
+        let spawned = Resumable<Task<Void, any Error>>("spawned")
+        var boot: Bootstrap? = Bootstrap {
+            Background {
+                Step("launch") {
+                    let child = Task { try await hold.value }
+                    spawned.resume(returning: child)
+                }
+            }
+        }
+        let stream = try #require(boot?.progress)
+        let ended = Task {
+            for await _ in stream {}
+        }
+        boot?.start()
+        let child = try await spawned.value
+        defer { hold.resume() }
+        try await boot?.waitUntilReady()
+        boot = nil
+        // Bound the wait even if a future regression keeps the feed alive.
+        let watchdog = Task {
+            try await Task.sleep(for: .seconds(5))
+            hold.resume()
+        }
+        defer { watchdog.cancel() }
+        await ended.value
+        #expect(hold.state == .awaitingResume)
+        hold.resume()
+        try await child.value
+    }
+
     @Test("A progress stream finishes when Bootstrap is released")
     func finishesOnBootstrapRelease() async throws {
         let probe = ProgressProbe()

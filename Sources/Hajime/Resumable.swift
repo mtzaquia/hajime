@@ -24,10 +24,6 @@ import Foundation
 import Observation
 import os
 
-private enum ResumableExecution {
-    @TaskLocal static var current: UUID?
-}
-
 /// A single-use operation that receives one external success or failure.
 ///
 /// Reading ``value`` starts the optional initial plan once. A successful input
@@ -173,7 +169,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
                     let immediate: Outcome? = update { storage in
                         if Task.isCancelled { return .failure(CancellationError()) }
                         if let outcome = storage.outcome { return outcome }
-                        if ResumableExecution.current == id { return .failure(DependencyCycle()) }
+                        if ExecutionOwner.current?.resumableID == id { return .failure(DependencyCycle()) }
                         storage.waiters[key] = waiter
                         if let plan = storage.initial {
                             storage.initial = nil
@@ -214,7 +210,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
             return storage.task
         }
         task?.cancel()
-        if ResumableExecution.current != id { await task?.value }
+        if ExecutionOwner.current?.resumableID != id { await task?.value }
     }
 
     var pendingWaiterCount: Int { lock.withLock { $0.waiters.count } }
@@ -223,22 +219,21 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         update { storage in
             guard storage.response == nil, storage.outcome == nil else { return }
             storage.response = response
+            advanceIfReady(&storage)
         }
     }
 
     // Only the operation owns these tasks. No reader awaits a task handle,
     // so a cancelled reader can leave without affecting the other readers.
     private func execute(_ build: @escaping @Sendable () async -> Plan) -> Task<Void, Never> {
-        Task { [self] in
-            await ResumableExecution.$current.withValue(id) {
-                do {
-                    try Task.checkCancellation()
-                    let plan = await build()
-                    try await plan.run(named: name, instrumentation: .automatic)
-                    finished(error: nil)
-                } catch {
-                    finished(error: error)
-                }
+        ExecutionOwner(resumable: id).task { [self] in
+            do {
+                try Task.checkCancellation()
+                let plan = await build()
+                try await plan.run(named: name, instrumentation: .automatic)
+                finished(error: nil)
+            } catch {
+                finished(error: error)
             }
         }
     }
@@ -249,37 +244,41 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
             guard storage.state != .cancelled else { return }
             if let error {
                 storage.fail(error)
+            } else if storage.state == .running {
+                storage.state = .awaitingResume
+                advanceIfReady(&storage)
             } else {
-                storage.state = storage.state == .running ? .awaitingResume : .completed
+                storage.state = .completed
             }
         }
     }
 
     // Both initial completion and callback delivery can satisfy the last
     // dependency. Decide which plan to launch under the same lock as registration.
+    private func advanceIfReady(_ storage: inout Storage) {
+        guard storage.state == .awaitingResume, let response = storage.response else { return }
+        switch response {
+        case .failure(let error):
+            storage.fail(error)
+        case .success(let input):
+            guard let continuation = storage.continuation else {
+                storage.state = .completed
+                return
+            }
+            storage.continuation = nil
+            storage.state = .resuming
+            storage.task = execute { await continuation(input) }
+        }
+    }
+
     private func update<T: Sendable>(_ change: @Sendable (inout Storage) -> T) -> T {
         let (result, changed, outcome, waiters, retained) = lock.withLock { storage in
             let previous = storage.state
             let result = change(&storage)
-            if storage.state == .awaitingResume, let response = storage.response {
-                switch response {
-                case .failure(let error):
-                    storage.fail(error)
-                case .success(let input):
-                    if let continuation = storage.continuation {
-                        storage.continuation = nil
-                        storage.state = .resuming
-                        storage.task = execute { await continuation(input) }
-                    } else {
-                        storage.state = .completed
-                    }
-                }
-            }
-
             let changed = storage.state != previous
             let outcome = changed ? storage.outcome : nil
             // Release user captures and discarded input outside the lock.
-            let retained = (storage.initial, storage.continuation, storage.response)
+            let retained = outcome == nil ? nil : (storage.initial, storage.continuation, storage.response)
             var waiters: [UUID: Waiter] = [:]
             if outcome != nil {
                 swap(&waiters, &storage.waiters)

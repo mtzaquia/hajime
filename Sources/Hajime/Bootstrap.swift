@@ -25,8 +25,6 @@ import Observation
 import os
 
 struct BootRunID: Equatable, Sendable {
-    @TaskLocal static var current: BootRunID?
-
     let ownerID: UUID
     let attempt: UInt64
 }
@@ -192,6 +190,7 @@ public final class Bootstrap: Observable, Sendable {
     public var nonFatalFailures: [StepFailure] { feed.failures }
 
     var hasBackgroundWork: Bool { lock.withLock { $0.run?.background.isEmpty == false } }
+    var pendingReadinessCount: Int { lock.withLock { $0.waiters.count } }
     var stateUpdateSubscriberCount: Int { lock.withLock { $0.subscribers.count } }
     var progressSubscriberCount: Int { feed.subscriberCount }
 
@@ -216,7 +215,7 @@ public final class Bootstrap: Observable, Sendable {
             let previous = (storage.state, feed.reset(attempt: attempt))
             _ = storage.transition(to: .booting(attempt: attempt))
             let background = BackgroundTasks()
-            let task = Task { [weak self, name, instrumentation, plan, stepNames, feed] in
+            let task = ExecutionOwner(boot: id).task { [weak self, name, instrumentation, plan, stepNames, feed] in
                 let timing = BootRunInstrumentation(
                     bootstrap: name, attempt: attempt, configuration: instrumentation,
                     requestedAt: requestedAt, stepNames: stepNames
@@ -230,9 +229,7 @@ public final class Bootstrap: Observable, Sendable {
                     do {
                         try Task.checkCancellation()
                         timing.executionStarted()
-                        try await BootRunID.$current.withValue(id) {
-                            try await Self.execute(plan, context: context, stepCount: stepNames.count)
-                        }
+                        try await Self.execute(plan, context: context, stepCount: stepNames.count)
                         try Task.checkCancellation()
                         result = .success(())
                     } catch {
@@ -258,7 +255,8 @@ public final class Bootstrap: Observable, Sendable {
     /// Suspends until required initialization succeeds.
     ///
     /// Calls before the first start wait for that start. Cancelling an individual
-    /// waiter leaves the run and other waiters alone.
+    /// waiter leaves the run and other waiters alone. A background group
+    /// can wait for readiness once it has released its budget.
     ///
     /// - Throws: The original failure, `CancellationError` on cancellation,
     ///   or ``ReadinessCycle`` if initialization tries to wait for itself.
@@ -270,7 +268,8 @@ public final class Bootstrap: Observable, Sendable {
                 let result = lock.withLock { storage -> Result<Void, any Error>? in
                     if Task.isCancelled { return .failure(CancellationError()) }
                     if let result = storage.state.result { return result }
-                    if BootRunID.current?.ownerID == ownerID {
+                    if let owner = ExecutionOwner.current, owner.bootID?.ownerID == ownerID,
+                       owner.group?.isReleased != true {
                         return .failure(ReadinessCycle())
                     }
                     storage.waiters[id] = waiter
@@ -291,7 +290,7 @@ public final class Bootstrap: Observable, Sendable {
     /// because the step cannot wait for itself to return. A superseded
     /// step cannot cancel its replacement.
     public func cancel() async {
-        let current = BootRunID.current
+        let current = ExecutionOwner.current?.bootID
         let caller = current?.ownerID == ownerID ? current : nil
         let task = requestCancellation(caller: caller)
         if caller == nil { await task?.value }
