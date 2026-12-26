@@ -61,6 +61,30 @@ struct ConsumerTests {
         #expect(points == 100)
     }
 
+    @Test("A late observer can identify a contained failure with no phase history")
+    func containedFailure() async throws {
+        struct Offline: Error {}
+        let boot = Bootstrap {
+            Background { Step("refresh") { throw Offline() } }
+        }
+        let live = boot.progress
+        boot.start()
+        try await boot.waitUntilReady()
+        for await step in live where step.phase.isTerminal {
+            #expect(step.isNonFatalFailure)
+            break
+        }
+        var replay = boot.progress.makeAsyncIterator()
+        let step = try #require(await replay.next())
+        #expect(step.isNonFatalFailure)
+        if case .failed(let failure) = step.phase {
+            #expect(failure.error is Offline)
+        } else {
+            Issue.record("Missing failure")
+        }
+        await boot.cancel()
+    }
+
     @Test("A normal link waits for initialization and a separate unlock")
     func navigation() async throws {
         let boot = Bootstrap { prepare() }

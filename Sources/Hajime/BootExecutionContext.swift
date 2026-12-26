@@ -237,10 +237,10 @@ struct BootExecutionContext: Sendable {
     }
 
     private func report(_ step: Step, _ phase: BootProgress.Phase, nonFatal: Bool = false) {
-        progress?.publish(
-            .init(id: step.progressID, attempt: attempt, name: step.name, phase: phase),
-            nonFatal: nonFatal
-        )
+        progress?.publish(.init(
+            id: step.progressID, attempt: attempt, name: step.name, phase: phase,
+            isNonFatalFailure: nonFatal
+        ))
     }
 }
 

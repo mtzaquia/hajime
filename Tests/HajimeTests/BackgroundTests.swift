@@ -339,6 +339,10 @@ struct BackgroundTests {
         await #expect(throws: BackgroundFailure.self) {
             try await bootstrap.startAndWait()
         }
+        var replay = bootstrap.progress.makeAsyncIterator()
+        let failed = try #require(await replay.next())
+        #expect(!failed.isNonFatalFailure)
+        #expect(bootstrap.nonFatalFailures.isEmpty)
         guard case .failed = bootstrap.state else {
             Issue.record("Expected boot to fail")
             return
@@ -394,6 +398,10 @@ struct BackgroundTests {
         event.resume()
         try await waitForBackgroundWork(on: bootstrap)
         #expect(bootstrap.state == .ready)
+        var replay = bootstrap.progress.makeAsyncIterator()
+        let failed = try #require(await replay.next())
+        #expect(failed.isNonFatalFailure)
+        #expect(bootstrap.nonFatalFailures.map(\.stepID) == [failed.id])
     }
 
     @Test("A failure before release stays fatal while a sibling tears down")

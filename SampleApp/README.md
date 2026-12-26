@@ -44,4 +44,6 @@ restart before opening a fresh link.
 The lab observes `Bootstrap.state` and [step progress](../docs/progress.md).
 Compare those events with [timing intervals](../docs/diagnostics.md) to
 distinguish time spent waiting for readiness from the full cache duration.
+A contained failure is labelled `failed (non-fatal)` in the event list.
+The flag failure switch simulates a required step failure, which stops boot.
 Debug builds also print `.trace` diagnostics to the Xcode console.

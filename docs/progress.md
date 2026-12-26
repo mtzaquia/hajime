@@ -95,6 +95,25 @@ The stream is nonthrowing. A step failure appears as
 failure leaves the overall state alone. Use `waitUntilReady()` when subsequent
 work must suspend for readiness and receive the original error through `throw`.
 
+## Report non-fatal failures
+
+`step.isNonFatalFailure` is true only for a failed step whose group already
+released readiness. A replayed failure
+has the same classification, even if the subscriber never saw `.continuing`.
+
+```swift
+for await step in boot.progress where step.isNonFatalFailure {
+  if case .failed(let failure) = step.phase {
+    print("Attempt \(step.attempt) · \(step.name) · \(failure.errorType)")
+  }
+}
+```
+
+The flag is false for every other event, including cancellation. Check
+`.failed` first when reporting both kinds of failure. Use `(attempt, id)` to
+deduplicate reports if your observer resubscribes. For a snapshot of the
+current attempt, read `boot.nonFatalFailures`. It resets on start.
+
 ## Count steps and identify final phases
 
 `boot.stepCount` counts declared step occurrences, including duplicate names,

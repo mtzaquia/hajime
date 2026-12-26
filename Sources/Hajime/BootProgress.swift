@@ -84,16 +84,24 @@ public struct BootProgress: Identifiable, Sendable {
     /// The latest phase reached by the step.
     public let phase: Phase
 
+    /// Whether this event reports a failure after the group released readiness.
+    ///
+    /// Only a contained `.failed` event returns `true`. The classification
+    /// survives replay even if the subscriber missed `.continuing`.
+    public let isNonFatalFailure: Bool
+
     init(
         id: ID,
         attempt: UInt64,
         name: String,
-        phase: Phase
+        phase: Phase,
+        isNonFatalFailure: Bool = false
     ) {
         self.id = id
         self.attempt = attempt
         self.name = name
         self.phase = phase
+        self.isNonFatalFailure = isNonFatalFailure
     }
 }
 
@@ -156,13 +164,13 @@ final class BootProgressFeed: Sendable {
         return stream
     }
 
-    func publish(_ progress: BootProgress, nonFatal: Bool = false) {
+    func publish(_ progress: BootProgress) {
         lock.withLock { storage in
             if progress.attempt == storage.attempt {
                 if storage.latest.updateValue(progress, forKey: progress.id) == nil {
                     storage.order.append(progress.id)
                 }
-                if nonFatal, case .failed(let failure) = progress.phase {
+                if progress.isNonFatalFailure, case .failed(let failure) = progress.phase {
                     storage.failures.append(.init(
                         stepID: progress.id, attempt: progress.attempt,
                         name: progress.name, failure: failure

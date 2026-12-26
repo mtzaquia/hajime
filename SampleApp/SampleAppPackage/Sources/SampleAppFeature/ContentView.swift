@@ -477,7 +477,8 @@ private final class BootLab {
             kind = .completed
         case .failed(let failure):
             state = .failed
-            message = "\(step(id).title) failed: \(failure.errorType)"
+            let outcome = progress.isNonFatalFailure ? "failed (non-fatal)" : "failed"
+            message = "\(step(id).title) \(outcome) — \(failure.errorType)"
             kind = .failure
         case .cancelled:
             state = .cancelled

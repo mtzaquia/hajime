@@ -186,7 +186,8 @@ public final class Bootstrap: Observable, Sendable {
 
     /// Failures reported after steps released readiness, in publication order.
     ///
-    /// This snapshot resets on start. For live events observe ``progress``.
+    /// This snapshot resets on start. For live events, filter ``progress``
+    /// with ``BootProgress/isNonFatalFailure``.
     public var nonFatalFailures: [StepFailure] { feed.failures }
 
     var hasBackgroundWork: Bool { lock.withLock { $0.run?.background.isEmpty == false } }

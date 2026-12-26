@@ -147,6 +147,8 @@ struct BootProgressTests {
         let running = try #require(await progress.next())
         let failed = try #require(await progress.next())
         #expect(failed.id == running.id)
+        #expect(!running.isNonFatalFailure)
+        #expect(!failed.isNonFatalFailure)
         guard case .failed(let failure) = failed.phase else {
             Issue.record("Expected a failed phase")
             return
@@ -249,6 +251,13 @@ struct BootProgressTests {
 
         event.resume()
         let failed = try #require(await progress.next())
+        #expect(!running.isNonFatalFailure)
+        #expect(!continuing.isNonFatalFailure)
+        #expect(failed.isNonFatalFailure)
+        var replay = bootstrap.progress.makeAsyncIterator()
+        let latest = try #require(await replay.next())
+        #expect(latest.isNonFatalFailure)
+        #expect(bootstrap.nonFatalFailures.map(\.stepID) == [latest.id])
         guard case .failed(let failure) = failed.phase else {
             Issue.record("Expected a failed phase")
             return

@@ -196,8 +196,9 @@ and `Background` inside `Plan` are compile-time errors.
   parallel siblings. This leaves the rest of initialization unaffected. Inspect
   `boot.nonFatalFailures` for the original error, step ID, name and attempt.
   This is a snapshot. Subscribe to `boot.progress` for live step failures.
-  The list resets on the next start. Release builds log a warning with the
-  step name, attempt and error type.
+  The list resets on the next start. Use `step.isNonFatalFailure` to identify
+  [contained failures](progress.md#report-non-fatal-failures) on each event.
+  Release builds log the step name, attempt and error type.
 - **On cancellation or replacement**, every group receives cancellation.
   `await boot.cancel()` and the next attempt’s first step both wait for owned
   work to return. A step waiting for a shared resumable relinquishes its wait.
