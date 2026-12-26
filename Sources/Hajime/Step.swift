@@ -28,7 +28,8 @@ public struct Step: Sendable {
     let name: String
     let priority: TaskPriority
     let operation: @isolated(any) @Sendable () async throws -> Void
-    var progressID: BootProgress.ID
+    // Only a bootstrap assigns a distinct identity to each occurrence.
+    var progressID = BootProgress.ID.unassigned
     private var conditions = Conditions()
 
     /// Creates a named step from an asynchronous operation.
@@ -49,7 +50,6 @@ public struct Step: Sendable {
         self.name = name
         self.priority = priority
         self.operation = operation
-        progressID = BootProgress.ID()
     }
 
     /// Returns a step that checks the condition each time execution reaches it.

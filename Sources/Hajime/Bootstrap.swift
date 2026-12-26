@@ -132,8 +132,9 @@ public final class Bootstrap: Observable, Sendable {
         instrumentation: BootInstrumentation = .automatic,
         @PlanBuilder<Bootstrap> _ content: () -> PlanBuilder<Bootstrap>
     ) {
-        plan = PlanNode.sequence(content().nodes).assigningProgressIDs()
-        stepNames = plan.stepNames
+        var names: [String] = []
+        plan = PlanNode.sequence(content().nodes).preparedForBootstrap(names: &names)
+        stepNames = names
         self.name = name
         self.instrumentation = instrumentation
     }
@@ -152,6 +153,13 @@ public final class Bootstrap: Observable, Sendable {
 
     /// Whether required initialization succeeded for the current attempt.
     public var isReady: Bool { state == .ready }
+
+    /// The number of step occurrences declared in the bootstrap plan.
+    ///
+    /// The count stays fixed across attempts. It includes repeated declarations,
+    /// steps skipped by conditions and work inside ``Background``. An attempt
+    /// can end before every step appears in ``progress``.
+    public var stepCount: Int { stepNames.count }
 
     /// A current snapshot followed by every lifecycle transition in order.
     ///

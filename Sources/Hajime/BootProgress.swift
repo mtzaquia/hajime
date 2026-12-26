@@ -32,6 +32,7 @@ import os
 public struct BootProgress: Identifiable, Sendable {
     /// An opaque identity for one step occurrence in a bootstrap plan.
     public struct ID: Hashable, Sendable {
+        static let unassigned = ID()
         fileprivate let rawValue: UUID
 
         init() {
@@ -58,6 +59,17 @@ public struct BootProgress: Identifiable, Sendable {
 
         /// The step returned after cancellation or threw `CancellationError`.
         case cancelled
+
+        /// Whether this step has reached its final phase for the attempt.
+        ///
+        /// Skips, successes, failures and cancellations are terminal.
+        /// A step in ``continuing`` is still active after releasing readiness.
+        public var isTerminal: Bool {
+            switch self {
+            case .skipped, .succeeded, .failed, .cancelled: true
+            case .running, .continuing: false
+            }
+        }
     }
 
     /// The stable identity of the step occurrence.

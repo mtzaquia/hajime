@@ -69,6 +69,40 @@ private enum ProgressFailure: Error, Equatable {
 
 @Suite("Boot progress")
 struct BootProgressTests {
+    @Test("The declared count includes every occurrence across attempts")
+    func countsDeclaredSteps() async throws {
+        let repeated = Plan { Step("same") {} }
+        let bootstrap = Bootstrap {
+            Parallel {
+                repeated
+                repeated
+            }
+            Step("skipped") {}.when { false }
+            Background { Step("cache") {} }
+        }
+
+        #expect(Bootstrap.ready.stepCount == 0)
+        #expect(bootstrap.stepCount == 4)
+        try await bootstrap.startAndWait()
+        #expect(bootstrap.stepCount == 4)
+        try await bootstrap.startAndWait()
+        #expect(bootstrap.stepCount == 4)
+        await bootstrap.cancel()
+    }
+
+    @Test("Only final step phases are terminal")
+    func identifiesTerminalPhases() {
+        typealias Phase = BootProgress.Phase
+        let failure = Bootstrap.Failure(ProgressFailure.expected(code: 17))
+
+        #expect(!Phase.running.isTerminal)
+        #expect(!Phase.continuing.isTerminal)
+        #expect(Phase.skipped.isTerminal)
+        #expect(Phase.succeeded.isTerminal)
+        #expect(Phase.failed(failure).isTerminal)
+        #expect(Phase.cancelled.isTerminal)
+    }
+
     @Test("Sequential steps emit running and succeeded phases")
     func emitsEverySequentialPhase() async throws {
         let bootstrap = Bootstrap {

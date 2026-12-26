@@ -282,17 +282,19 @@ private func executeConcurrently<Element: Sendable>(
 }
 
 extension PlanNode {
-    func assigningProgressIDs() -> PlanNode {
+    func preparedForBootstrap(names: inout [String]) -> PlanNode {
         switch self {
         case .step(var step):
+            names.append(step.name)
             step.progressID = BootProgress.ID()
             return .step(step)
         case .sequence(let nodes, let conditions):
-            return .sequence(nodes.map { $0.assigningProgressIDs() }, conditions)
+            let children = nodes.map { $0.preparedForBootstrap(names: &names) }
+            return .sequence(children, conditions)
         case .background(let node, let budget):
-            return .background(node.assigningProgressIDs(), budget)
+            return .background(node.preparedForBootstrap(names: &names), budget)
         case .parallel(let nodes):
-            return .parallel(nodes.map { $0.assigningProgressIDs() })
+            return .parallel(nodes.map { $0.preparedForBootstrap(names: &names) })
         }
     }
 
