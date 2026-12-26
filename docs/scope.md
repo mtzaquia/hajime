@@ -5,8 +5,8 @@ or when starting a request should replace or reuse an earlier one. Keep the
 scope on the session or feature that owns the requests. A bootstrap restart
 leaves them alone.
 
-> `Scope`, `resume(with:)` and `Resumable.State.isTerminal` are unreleased.
-> For 2.0.0-beta.2, see the [migration notes](migration.md#replace-callback-signals).
+> `Scope`, `resume(with:)` and `Resumable.State.isTerminal` require
+> [2.0.0-beta.3](../README.md#install) or later.
 
 ## Replace a pending payment
 

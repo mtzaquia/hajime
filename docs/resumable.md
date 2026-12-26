@@ -13,7 +13,7 @@ omitted. Use `try await operation.value` to wait for the **whole operation**.
 
 By default, the first reader starts the initial plan. To start from a
 synchronous handler or cancel several operations at sign-out, use a
-[`Scope`](scope.md) (unreleased). Standalone operations keep their existing
+[`Scope`](scope.md). Standalone operations keep their existing
 lifetime.
 
 ## Start a request on first use
@@ -106,7 +106,7 @@ readers, use `Resumable<Data>` and deliver the result with `resume(returning:)`
 or `resume(throwing:)`. Early input is buffered until the initial plan
 succeeds. An initial plan failure takes precedence.
 
-The unreleased `operation.resume(with: result)` also accepts a Swift
+`operation.resume(with: result)` also accepts a Swift
 `Result` with either a specific error type or `any Error`. You can pass
 [`operation.resume(with:)` directly to a service](scope.md#replace-a-pending-payment).
 The first delivery wins across all `resume` methods. A failure settles the
@@ -281,7 +281,7 @@ change and enforce access when navigating. See the
 | `.cancelled` | Readers receive `CancellationError`. Teardown can still be in progress. |
 
 Reading `state` in SwiftUI observes the lifecycle without initiating work.
-The unreleased `operation.state.isTerminal` is true for `.completed`,
+`operation.state.isTerminal` is true for `.completed`,
 `.failed` and `.cancelled`. Await cancellation to know when cleanup has finished.
 
 Cancelling a reader removes only its own wait, even when it is the last one.

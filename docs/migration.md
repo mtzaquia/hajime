@@ -1,6 +1,6 @@
 # Migrating from 1.1.0
 
-Pin [2.0.0-beta.2](../README.md#install) and migrate each coordinator according
+Pin [2.0.0-beta.3](../README.md#install) and migrate each coordinator according
 to who owns its work. Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 handy when maintaining a target that still uses the stable package.
 
@@ -92,17 +92,16 @@ overloads have been removed. See [Resumable operations](resumable.md).
 | `BootSignal<T>("name")` | `Resumable<T>("name")` |
 | `signal.succeed(value)` or `signal.fail(error)` | `operation.resume(returning: value)` or `operation.resume(throwing: error)` |
 | `signal.succeed()` | `operation.resume()` for `Void` |
-| `signal.resolve(result)` | Switch on the result and call the matching `resume` method. |
+| `signal.resolve(result)` | `operation.resume(with: result)` |
 | `try await signal.wait()` | `try await operation.value` |
 | `step.waiting(for: event)` | Await the event in the step or declare a separate `Resumable<Void>` step. |
 | `.signalWait` and `.signalHandler` timing scopes | Measure the named waiting step or give distinct operations their own steps. |
 
-**After beta.2 (unreleased)**, forward `signal.resolve(result)` to
-`operation.resume(with: result)` and check `operation.state.isTerminal` for
-a permanent outcome. To replace a session registry, retain a [`Scope`](scope.md)
-and pass fresh operations to `session.begin(_:policy:)`. Use the returned
-instance, especially for `.reuse`. This starts initial work without a reader.
-Keep existing standalone operations for lazy startup.
+Check `operation.state.isTerminal` for a permanent outcome. A cancelled
+operation may still be cleaning up. To replace a session registry, retain
+a [`Scope`](scope.md) and pass fresh operations to `session.begin(_:policy:)`.
+This starts initial work without a reader. Use the returned instance,
+especially for `.reuse`. Keep standalone operations for lazy startup.
 
 A standalone resumable belongs to its creator. Every terminal outcome is cached for the
 instance’s lifetime, including errors. Replace per-run rearming with a new

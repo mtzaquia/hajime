@@ -4,8 +4,8 @@
 
 ## Match the app’s version
 
-- Check `Package.resolved` or the local package checkout before proposing code. The [installation example](README.md#install) pins 2.0.0-beta.2. A requirement starting at 1.1.0 will stay on 1.x.
-- [`Scope`](docs/scope.md), `Resumable.resume(with:)` and `Resumable.State.isTerminal` are unreleased. For beta.2, manage attempts in the app, switch on `Result` and inspect `.completed`, `.failed` or `.cancelled`.
+- Check `Package.resolved` or the local package checkout before proposing code. The [installation example](README.md#install) pins 2.0.0-beta.3. A requirement starting at 1.1.0 will stay on 1.x.
+- [`Scope`](docs/scope.md), `Resumable.resume(with:)` and `Resumable.State.isTerminal` require beta.3 or later. For [beta.2](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.2#readme), manage attempts in the app, switch on `Result` and inspect `.completed`, `.failed` or `.cancelled`.
 - Beta.2 includes `BootProgress.isNonFatalFailure`, the teardown warning and the fix for inherited self-wait guards. For [beta.1](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.1#readme), use `boot.nonFatalFailures`. The original beta.1 revision `4ce325c` also lacks `Bootstrap.stepCount` and `BootProgress.Phase.isTerminal`.
 - For [1.1.0](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme), use the matching tag's source and guides. [Migration](docs/migration.md) covers `BootPlan`, `BootStep`, `BootSignal`, `.waiting(for:)`, `.nonBlocking()` and `Bootstrap.run()`. They are absent in 2.0.
 - Compile app examples with plain `import Hajime`. The [package manifest](Package.swift) declares one library product. The [quick start](README.md#five-minute-start) is self-contained.
@@ -15,7 +15,7 @@
 - [Plan](docs/plans.md) — `try await plan.run()` for an action owned by the caller. Each invocation has an independent lifetime. A thrown error stops the sequence. Parallel siblings receive cancellation and all started work must return. Await work inside each step so cancellation and completion include it.
 - [Bootstrap](docs/bootstrap.md#start-wait-and-stop) — retain one coordinator at the application boundary. Call `boot.start()` once to schedule initialization. Each additional call replaces the run, revokes readiness and waits for prior work before executing new steps. Call `try await boot.waitUntilReady()` from any number of consumers. Waiting before first start suspends. Pending waits follow replacement. Use `Bootstrap.ready` in previews.
 - [Resumable<Input>](docs/resumable.md) — retain one instance per external operation. All readers share one terminal result, even after a bootstrap restart. Use a new instance after a terminal failure or for a new request. The app may retry a transient failure while the same operation remains pending.
-- [Scope](docs/scope.md) (unreleased) — retain one per session or feature. `let selected = session.begin(candidate, policy: .reuse)` schedules initial work without a reader. Pass a fresh instance. Always read and resume the selected attempt. Match external replies to their request in the app.
+- [Scope](docs/scope.md) — retain one per session or feature. `let selected = session.begin(candidate, policy: .reuse)` schedules initial work without a reader. Pass a fresh instance. Always read and resume the selected attempt. Match external replies to their request in the app.
   - `.independent` (default) bypasses matching. `.replace` cancels a match by name and input type in this scope and delays new work until previous cleanup finishes. `.reuse` returns that pending match or starts the candidate. A terminal outcome stays with its original instance.
   - `await session.cancel()` closes the scope permanently and joins its work from outside. A member can only request its own scope’s cancellation. Bootstrap restarts leave scopes alone.
 
@@ -45,7 +45,7 @@ The closure before `resume:` declares initial work. A closure taking the callbac
 - [Typed callback](docs/resumable.md#start-a-request-on-first-use) — for a standalone operation the first `try await operation.value` runs the optional initial plan. Deliver `operation.resume(returning: input)` or `operation.resume(throwing: error)` synchronously to that instance. First delivery wins. An initial failure overrides buffered input. The original input becomes available after the optional continuation succeeds.
 - [Void event](docs/resumable.md#wait-for-an-event) — put `Resumable<Void>` directly in the builder and call `event.resume()` from the producer. The builder captures that instance.
 - [Bank return URL](docs/resumable.md#restore-on-cold-launch) — route a validated callback to the existing operation immediately. Reconstruct only if it is absent. Use the same [completion plan](docs/resumable.md#run-a-continuation-after-confirmation) for both paths. Put any readiness wait in the continuation. Never make boot wait for a continuation that depends on boot. A continuation-only instance starts on successful delivery even without a reader. The app persists, validates and claims the pending request once, and invalidates it on cancellation or completion.
-- [Result callback](docs/scope.md#replace-a-pending-payment) (unreleased) — `selected.resume(with: result)` accepts typed or erased errors. `selected.state.isTerminal` means the outcome is fixed. Await cancellation for cleanup.
+- [Result callback](docs/scope.md#replace-a-pending-payment) — `selected.resume(with: result)` accepts typed or erased errors. `selected.state.isTerminal` means the outcome is fixed. Await cancellation for cleanup.
 
 ## Observe and verify
 

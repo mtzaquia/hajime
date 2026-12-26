@@ -14,7 +14,7 @@ Hajime coordinates asynchronous work in Swift. Choose the owner of the work.
 | Run a sequence and wait for every operation to finish | [`Plan`](docs/plans.md) |
 | Initialize shared services and let other tasks wait for readiness | [`Bootstrap`](docs/bootstrap.md) |
 | Share one callback result across callers, with optional work before and after | [`Resumable`](docs/resumable.md) |
-| Replace, reuse or cancel callback operations together | [`Scope`](docs/scope.md) (unreleased) |
+| Replace, reuse or cancel callback operations together | [`Scope`](docs/scope.md) |
 
 For example, the same deep link can wait for a cold launch or open immediately
 in a running app. Start the bootstrap once from the app and run this plan
@@ -32,9 +32,8 @@ try await openAccount.run()
 ## Install
 
 Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
-It has no package dependencies. The latest prerelease is **2.0.0-beta.2**.
-The [unreleased changes](CHANGELOG.md#unreleased) in this checkout include
-`Scope`, `resume(with:)` and `Resumable.State.isTerminal`.
+It has no package dependencies. The latest prerelease is **2.0.0-beta.3**.
+See the [release notes](CHANGELOG.md#200-beta3) for changes since 1.1.0.
 For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 or [migrate from 1.1](docs/migration.md).
 
@@ -42,7 +41,7 @@ Pin the beta in your Swift Package Manager manifest.
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.2"),
+  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.3"),
 ]
 ```
 
