@@ -17,6 +17,10 @@ let package = Package(
     targets: [
         .target(name: "Hajime"),
         .testTarget(
+            name: "HajimeConsumerTests",
+            dependencies: ["Hajime"]
+        ),
+        .testTarget(
             name: "HajimeTests",
             dependencies: ["Hajime"]
         ),
