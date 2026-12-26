@@ -96,6 +96,23 @@ A failed attempt makes `waitUntilReady()` throw the original error. A cancelled
 attempt throws `CancellationError`. Call `start()` explicitly to retry.
 An idle coordinator waits indefinitely for its first start.
 
+### Start independent work outside a step
+
+A task created with `Task { … }` inside a step can run before the step returns.
+While the originating closure is active, the task shares its self-wait guard.
+For example, calling `waitUntilReady()` from there can throw `ReadinessCycle`.
+Calling `cancel()` from that context requests cancellation without joining.
+This protects structured children and nested plans that must finish before
+initialization can complete.
+
+The guard expires when the originating operation or condition returns.
+A surviving app task can then wait for or cancel the current attempt,
+even after a restart.
+
+For predictable ordering, start independent navigation from the
+[URL handler](#connect-a-deep-link). Use `Background` for work that belongs to
+the attempt and needs to continue after readiness.
+
 ## Observe initialization
 
 Read `boot.state` in SwiftUI or iterate `boot.stateUpdates` for the current

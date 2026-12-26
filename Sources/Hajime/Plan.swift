@@ -95,7 +95,7 @@ struct Conditions: Sendable {
     func evaluate() async throws -> Bool {
         for check in checks {
             try Task.checkCancellation()
-            let matches = await check()
+            let matches = await ExecutionOwner.scoped(check)
             try Task.checkCancellation()
             if !matches { return false }
         }

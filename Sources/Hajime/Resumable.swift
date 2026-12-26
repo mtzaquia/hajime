@@ -155,7 +155,8 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     ///
     /// All readers share the final input or error. Cancelling a reader removes
     /// just its wait, even if it was the last reader. A cancelled reader cannot
-    /// start work or consume a cached result.
+    /// start work or consume a cached result. An app task launched inside
+    /// a step shares the self-wait guard until the operation returns.
     ///
     /// - Throws: The callback or plan error, `CancellationError` if the
     ///   reader or operation is cancelled, or ``DependencyCycle`` if an
@@ -203,7 +204,8 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
 
     /// Ends pending waits and joins any running plan. Later callbacks are ignored.
     /// Calling this from the operation's own step requests cancellation without
-    /// waiting for that step to return. Completed outcomes are preserved.
+    /// waiting for that step to return. The same applies to tasks it creates
+    /// while its operation is active. Completed outcomes are preserved.
     public func cancel() async {
         let task = update { storage in
             if storage.outcome == nil { storage.state = .cancelled }
@@ -229,7 +231,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         ExecutionOwner(resumable: id).task { [self] in
             do {
                 try Task.checkCancellation()
-                let plan = await build()
+                let plan = await ExecutionOwner.scoped(build)
                 try await plan.run(named: name, instrumentation: .automatic)
                 finished(error: nil)
             } catch {

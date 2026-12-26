@@ -256,7 +256,9 @@ public final class Bootstrap: Observable, Sendable {
     ///
     /// Calls before the first start wait for that start. Cancelling an individual
     /// waiter leaves the run and other waiters alone. A background group
-    /// can wait for readiness once it has released its budget.
+    /// can wait for readiness once it has released its budget. An app
+    /// task created inside a required step shares its self-wait guard
+    /// until the operation returns.
     ///
     /// - Throws: The original failure, `CancellationError` on cancellation,
     ///   or ``ReadinessCycle`` if initialization tries to wait for itself.
@@ -288,7 +290,8 @@ public final class Bootstrap: Observable, Sendable {
     /// Cancellation is cooperative. A failed bootstrap keeps its original error.
     /// When called by one of its own steps, this only requests cancellation
     /// because the step cannot wait for itself to return. A superseded
-    /// step cannot cancel its replacement.
+    /// step cannot cancel its replacement. An app task created by a step
+    /// shares its self-wait guard until the step's operation returns.
     public func cancel() async {
         let current = ExecutionOwner.current?.bootID
         let caller = current?.ownerID == ownerID ? current : nil

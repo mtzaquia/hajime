@@ -236,7 +236,10 @@ Cancelling a reader removes only its own wait, even when it is the last one.
 Use `await operation.cancel()` to end the shared operation, unblock readers
 and join any executing plan. Teardown is cooperative. Cancelling an operation
 from one of its own steps only requests cancellation to avoid waiting on itself.
-A direct self-wait throws `Resumable<Input>.DependencyCycle`.
+A direct self-wait throws `Resumable<Input>.DependencyCycle`. The
+[same guard](bootstrap.md#start-independent-work-outside-a-step) applies to
+tasks launched inside a step, condition or continuation builder. It expires
+when that closure returns.
 
 Keep indirect dependencies acyclic. For example, if boot waits for
 `linking.value` and the continuation waits for `bootstrap.readiness`, neither
