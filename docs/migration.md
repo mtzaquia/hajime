@@ -1,6 +1,6 @@
 # Migrating from 1.1.0
 
-Pin [2.0.0-beta.1](../README.md#install) and migrate each coordinator according
+Pin [2.0.0-beta.2](../README.md#install) and migrate each coordinator according
 to who owns its work. Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 handy when maintaining a target that still uses the stable package.
 

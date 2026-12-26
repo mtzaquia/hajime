@@ -31,7 +31,7 @@ try await openAccount.run()
 ## Install
 
 Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
-It has no package dependencies. The latest prerelease is **2.0.0-beta.1**.
+It has no package dependencies. The latest prerelease is **2.0.0-beta.2**.
 See the [release notes](CHANGELOG.md) for changes since 1.1.0.
 For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 or [migrate from 1.1](docs/migration.md).
@@ -40,7 +40,7 @@ Pin the beta in your Swift Package Manager manifest.
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.1"),
+  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.2"),
 ]
 ```
 
