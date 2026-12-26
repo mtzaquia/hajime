@@ -97,7 +97,14 @@ overloads have been removed. See [Resumable operations](resumable.md).
 | `step.waiting(for: event)` | Await the event in the step or declare a separate `Resumable<Void>` step. |
 | `.signalWait` and `.signalHandler` timing scopes | Measure the named waiting step or give distinct operations their own steps. |
 
-A resumable belongs to its creator. Every terminal outcome is cached for the
+**After beta.2 (unreleased)**, forward `signal.resolve(result)` to
+`operation.resume(with: result)` and check `operation.state.isTerminal` for
+a permanent outcome. To replace a session registry, retain a [`Scope`](scope.md)
+and pass fresh operations to `session.begin(_:policy:)`. Use the returned
+instance, especially for `.reuse`. This starts initial work without a reader.
+Keep existing standalone operations for lazy startup.
+
+A standalone resumable belongs to its creator. Every terminal outcome is cached for the
 instance’s lifetime, including errors. Replace per-run rearming with a new
 instance at the service boundary. To share an outcome across starts, keep
 the same instance. A restart never resets a resumable.

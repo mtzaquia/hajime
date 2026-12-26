@@ -182,7 +182,8 @@ overlap of the plan matters.
 
 Group log entries by trace ID. If a step starts but never finishes, check the
 dependency it awaits. For a [resumable](resumable.md#lifetime-and-cancellation),
-`.idle` means no reader has started the initial plan. In `.awaitingResume`,
+`.idle` means the initial plan has yet to start. A [scoped replacement](scope.md)
+can stay `.running` while the previous attempt finishes cleanup. In `.awaitingResume`,
 check that the callback reaches the same instance. If a restart stalls in
 scheduling, look for a previous operation that ignores cancellation.
 

@@ -11,6 +11,11 @@ omitted. Use `try await operation.value` to wait for the **whole operation**.
 | Another process or an earlier launch | One shared continuation | [Cold callback](#restore-on-cold-launch) |
 | Another component | Each reader | [Approval](#wait-for-an-event) |
 
+By default, the first reader starts the initial plan. To start from a
+synchronous handler or cancel several operations at sign-out, use a
+[`Scope`](scope.md) (unreleased). Standalone operations keep their existing
+lifetime.
+
 ## Start a request on first use
 
 For push notifications, wait until **a token is available**. A registration
@@ -100,6 +105,13 @@ For a single request whose first success **or failure** should settle all
 readers, use `Resumable<Data>` and deliver the result with `resume(returning:)`
 or `resume(throwing:)`. Early input is buffered until the initial plan
 succeeds. An initial plan failure takes precedence.
+
+The unreleased `operation.resume(with: result)` also accepts a Swift
+`Result` with either a specific error type or `any Error`. You can pass
+[`operation.resume(with:)` directly to a service](scope.md#replace-a-pending-payment).
+The first delivery wins across all `resume` methods. A failure settles the
+request once initial work succeeds. Keep recoverable APNs failures outside
+the availability event.
 
 ## Run a continuation after confirmation
 
@@ -260,8 +272,8 @@ change and enforce access when navigating. See the
 
 | State | Meaning |
 | --- | --- |
-| `.idle` | The optional initial plan is waiting for its first reader. |
-| `.running` | The initial plan is executing. |
+| `.idle` | The initial plan is waiting for its first reader or a scoped start. |
+| `.running` | The operation is waiting for previous teardown or executing its initial plan. |
 | `.awaitingResume` | The operation needs input. Instances without an initial plan start here. |
 | `.resuming` | The continuation is being built or executed. |
 | `.completed` | All work succeeded. Future readers receive the input. |
@@ -269,6 +281,9 @@ change and enforce access when navigating. See the
 | `.cancelled` | Readers receive `CancellationError`. Teardown can still be in progress. |
 
 Reading `state` in SwiftUI observes the lifecycle without initiating work.
+The unreleased `operation.state.isTerminal` is true for `.completed`,
+`.failed` and `.cancelled`. Await cancellation to know when cleanup has finished.
+
 Cancelling a reader removes only its own wait, even when it is the last one.
 Use `await operation.cancel()` to end the shared operation, unblock readers
 and join any executing plan. Teardown is cooperative. Cancelling an operation

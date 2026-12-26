@@ -14,6 +14,7 @@ Hajime coordinates asynchronous work in Swift. Choose the owner of the work.
 | Run a sequence and wait for every operation to finish | [`Plan`](docs/plans.md) |
 | Initialize shared services and let other tasks wait for readiness | [`Bootstrap`](docs/bootstrap.md) |
 | Share one callback result across callers, with optional work before and after | [`Resumable`](docs/resumable.md) |
+| Replace, reuse or cancel callback operations together | [`Scope`](docs/scope.md) (unreleased) |
 
 For example, the same deep link can wait for a cold launch or open immediately
 in a running app. Start the bootstrap once from the app and run this plan
@@ -32,7 +33,8 @@ try await openAccount.run()
 
 Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
 It has no package dependencies. The latest prerelease is **2.0.0-beta.2**.
-See the [release notes](CHANGELOG.md) for changes since 1.1.0.
+The [unreleased changes](CHANGELOG.md#unreleased) in this checkout include
+`Scope`, `resume(with:)` and `Resumable.State.isTerminal`.
 For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 or [migrate from 1.1](docs/migration.md).
 
@@ -95,6 +97,7 @@ background work. Use `await boot.cancel()` to stop and join the current attempt.
 - [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and local error handling.
 - [Coordinate initialization](docs/bootstrap.md), route deep links and give background work a readiness budget.
 - [Resume from a callback](docs/resumable.md) for [push token availability](docs/resumable.md#start-a-request-on-first-use), bank linking or repeated unlocks.
+- [Own callbacks for a session](docs/scope.md) to replace a payment or share a pending authorization prompt.
 - [Observe progress](docs/progress.md) across attempts and [show a weighted progress bar](docs/progress.md#show-a-progress-bar).
 - [Diagnose slow work](docs/diagnostics.md) with Instruments, live traces and debug logs.
 - [LLM guidance](llms.txt) for integrating Hajime into an app.

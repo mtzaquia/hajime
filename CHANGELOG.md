@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Start [resumables in a scope](docs/scope.md) with `begin(_:policy:)`. Run requests independently, replace a pending attempt or reuse it. Await `scope.cancel()` at sign-out to close the scope and join cleanup.
+- Forward a Swift `Result` with `resume(with:)`. Check [`operation.state.isTerminal`](docs/resumable.md#lifetime-and-cancellation) for a permanent outcome, even while cancellation cleanup is in progress.
+
 ## 2.0.0-beta.2
 
 Hajime 2.0 lets you run a plan to completion, share application readiness and resume an operation from an external callback.

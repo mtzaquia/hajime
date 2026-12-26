@@ -31,7 +31,9 @@ can now pass readiness immediately. **Open account** enters the same handler.
 
 Enable **Lock account** and tap **Open account**. Unlock to let navigation
 finish. Go back and repeat to check that [each lock uses a new event](../docs/resumable.md#reuse-a-plan-across-locks).
-Reset while locked to cancel the pending link.
+The session [scope](../docs/scope.md) reuses the pending unlock event if the
+account is locked again. **Restart boot** keeps the lock. **Reset** cancels
+the pending link and the old scope, then leaves a fresh session unlocked.
 
 To test a restart during unlock, let the first boot finish while **Lock account**
 is enabled and a link is pending. Enable **Simulate a flag load failure**, tap

@@ -214,6 +214,7 @@ public struct ContentView: View {
 @Observable
 @MainActor
 private final class AccountAccess {
+    private var session = Scope()
     private var gate: Resumable<Void>?
     var isLocked: Bool { gate != nil }
 
@@ -224,10 +225,20 @@ private final class AccountAccess {
     }
 
     func setLocked(_ locked: Bool) {
-        guard locked != isLocked else { return }
-        let previous = gate
-        gate = locked ? Resumable<Void>("unlock") : nil
-        previous?.resume()
+        if locked {
+            gate = session.begin(Resumable<Void>("unlock"), policy: .reuse)
+        } else {
+            let previous = gate
+            gate = nil
+            previous?.resume()
+        }
+    }
+
+    func reset() -> Scope {
+        let previous = session
+        session = Scope()
+        gate = nil
+        return previous
     }
 }
 
@@ -388,9 +399,10 @@ private final class BootLab {
 
     func reset() {
         cancelNavigation()
-        access.setLocked(false)
+        let previousSession = access.reset()
         clearTrace()
         resetTask = Task { [weak self, bootstrap] in
+            await previousSession.cancel()
             await bootstrap?.cancel()
             self?.resetTask = nil
         }
