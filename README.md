@@ -94,7 +94,7 @@ background work. Use `await boot.cancel()` to stop and join the current attempt.
 
 - [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and local error handling.
 - [Coordinate initialization](docs/bootstrap.md), route deep links and give background work a readiness budget.
-- [Resume from a callback](docs/resumable.md) for push registration, bank linking or repeated unlocks.
+- [Resume from a callback](docs/resumable.md) for [push token availability](docs/resumable.md#start-a-request-on-first-use), bank linking or repeated unlocks.
 - [Observe progress](docs/progress.md) across attempts and [show a weighted progress bar](docs/progress.md#show-a-progress-bar).
 - [Diagnose slow work](docs/diagnostics.md) with Instruments, live traces and debug logs.
 - [LLM guidance](llms.txt) for integrating Hajime into an app.

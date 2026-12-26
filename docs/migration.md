@@ -104,8 +104,10 @@ the same instance. A restart never resets a resumable.
 
 When migrating a `.waiting(for:then:)` handler, decide how often it should run.
 Put work needed once per callback in the continuation. Keep per-attempt work
-in the reading step. For example, [push registration](resumable.md#start-a-request-on-first-use)
-can run once while each new session associates its own account with the token.
+in the reading step. For [push registration](resumable.md#start-a-request-on-first-use),
+share a `Resumable<Void>` for token availability. Leave it pending across
+recoverable failures and store the latest token in the app before resuming.
+Each session reads that token when its association step runs.
 
 Use `Parallel` for independent waits that should propagate the first failure
 and cancel other readers. For typed values used together, Swift’s `async let`

@@ -13,56 +13,93 @@ omitted. Use `try await operation.value` to wait for the **whole operation**.
 
 ## Start a request on first use
 
-Keep one instance for as long as readers should share its outcome. Here the
-app delegate and the bootstrap share the first registration for this process.
+For push notifications, wait until **a token is available**. A registration
+attempt can fail while that wait is still useful. Keep one `PushRegistration`
+in memory for the process and share it between the app delegate and bootstrap.
 
 ```swift
-let token = Resumable<Data>("first-push-token") {
-  Step("register") { @MainActor in
-    UIApplication.shared.registerForRemoteNotifications()
-  }
-}
+@MainActor
+final class PushRegistration {
+  private(set) var token: Data?
+  private var retryPending = false
 
-let boot = Bootstrap {
-  Background(waitingUpTo: .seconds(2)) {
-    Step("associate-device") {
-      let value = try await token.value
-      try await server.register(value)
+  let availability = Resumable<Void>("push-available") {
+    Step("register") { @MainActor in
+      UIApplication.shared.registerForRemoteNotifications()
     }
+  }
+
+  func registered(_ token: Data) {
+    self.token = token
+    retryPending = false
+    availability.resume()
+  }
+
+  func registrationFailed() {
+    retryPending = true
+  }
+
+  func retryIfNeeded() {
+    guard retryPending else { return }
+    retryPending = false
+    UIApplication.shared.registerForRemoteNotifications()
   }
 }
 ```
 
-This example lets the token delay readiness for two seconds. An unhandled
-registration or server failure during that wait fails boot. If registration
-should never block initialization, use `Background { … }` with no budget.
-After release, failures appear in `boot.nonFatalFailures`.
-
-Deliver the delegate result synchronously.
+Pass the same `push` instance to both delegate callbacks. This example treats
+a failed attempt as recoverable. The app decides when to call
+`push.retryIfNeeded()`, for example when connectivity returns.
 
 ```swift
 func application(
   _ application: UIApplication,
   didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
 ) {
-  token.resume(returning: deviceToken)
+  push.registered(deviceToken)
 }
 
 func application(
   _ application: UIApplication,
   didFailToRegisterForRemoteNotificationsWithError error: any Error
 ) {
-  token.resume(throwing: error)
+  push.registrationFailed()
 }
 ```
 
-The first read of `token.value` starts registration. If the callback arrives early, Hajime
-buffers it until the initial plan succeeds. An initial failure takes precedence.
-The first callback wins, even if a duplicate reports a different outcome.
+Put `push.availability` directly in the bootstrap. The first wait starts
+registration. Storing the token **before** calling `resume()` means every
+reader can access it as soon as the wait ends.
 
-Boot replacement cancels the association step’s wait. Registration continues
-and the replacement can await the same value. Later token rotations and retries
-need a fresh instance or a service that publishes updates over time.
+```swift
+let boot = Bootstrap {
+  Background {
+    push.availability
+    Step("associate-device") { @MainActor in
+      guard let token = push.token else { return }
+      try await server.register(token)
+    }
+  }
+}
+```
+
+- **Failure followed by success.** A transient failure leaves the wait
+  pending. A later successful registration releases it. Hajime never retries
+  automatically. Use `resume(throwing:)` only to end the whole operation
+  permanently. Without success, terminal failure or cancellation, the wait
+  stays pending. `Background` lets the app become ready in the meantime.
+- **Restart while waiting.** Restarting cancels the old bootstrap's wait.
+  The new attempt joins the same pending operation. It neither initiates
+  another registration nor loses a success delivered between attempts.
+- **Token rotation.** Later callbacks update `push.token`. Availability
+  stays complete, so each new boot reads the latest token. If the server
+  needs immediate updates during an active session, forward changes from
+  the app's registration service. A completed step won't run again by itself.
+
+For a single request whose first success **or failure** should settle all
+readers, use `Resumable<Data>` and deliver the result with `resume(returning:)`
+or `resume(throwing:)`. Early input is buffered until the initial plan
+succeeds. An initial plan failure takes precedence.
 
 ## Run a continuation after confirmation
 
@@ -246,4 +283,4 @@ Keep indirect dependencies acyclic. For example, if boot waits for
 can finish. Finish initialization independently and let the continuation
 wait for it, as in the [bank example](#run-a-continuation-after-confirmation).
 
-Terminal outcomes are permanent. Create a new instance for a new attempt.
+Terminal outcomes are permanent. To retry a completed operation, create a new instance.

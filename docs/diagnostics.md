@@ -14,9 +14,12 @@ let boot = Bootstrap("app-launch") {
     try await session.restore()
   }
 
-  Step("associate-device") {
-    let token = try await pushToken.value
-    try await server.send(token)
+  Background {
+    push.availability
+    Step("associate-device") { @MainActor in
+      guard let token = push.token else { return }
+      try await server.register(token)
+    }
   }
 }
 ```
@@ -26,12 +29,13 @@ No instrumentation declarations belong inside the plan. Hajime emits
 `Performance` in both debug and release builds. Start an Instruments recording
 before launch to capture the complete request-to-readiness interval.
 
-The association step includes time waiting for the [resumable](resumable.md)
-and sending the token. If the callback is shared across boot attempts, each
-step measures only its own wait and work. An initial or continuation plan runs
-with automatic instrumentation under the resumable’s name and its own run ID.
-The bootstrap’s custom handler sees the enclosing step and its operation,
-but receives no intervals from the resumable’s own plans.
+The [push availability example](resumable.md#start-a-request-on-first-use)
+produces two step timings. `push-available` measures this attempt's wait,
+including time between registration attempts. `associate-device` measures
+the subsequent server request. An initial or continuation plan runs with
+automatic instrumentation under the resumable’s name and its own run ID.
+The bootstrap’s custom handler sees the wait and association, while the
+resumable's internal `register` step has its own trace.
 
 ## Forward completed intervals
 
