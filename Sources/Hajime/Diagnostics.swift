@@ -40,7 +40,7 @@ public enum Hajime {
 
         init(_ error: any Error) {
             self.error = error
-            errorType = error.hajimeTypeDescription
+            errorType = hajimeErrorType(error)
         }
     }
 
@@ -152,7 +152,7 @@ enum HajimeLogEvent {
         case .bootCancelled:
             "[boot]\(trace) • cancelled"
         case let .bootFailed(error):
-            "[boot]\(trace) ✗ failed | error=\(error.hajimeTypeDescription)"
+            "[boot]\(trace) ✗ failed | error=\(hajimeErrorType(error))"
         case let .stepStarted(name, priority):
             "[step]\(trace) → started | step=\(name.debugDescription) priority=\(priority.hajimeDescription)"
         case let .stepSucceeded(name):
@@ -160,7 +160,7 @@ enum HajimeLogEvent {
         case let .stepCancelled(name):
             "[step]\(trace) • cancelled | step=\(name.debugDescription)"
         case let .stepFailed(name, error):
-            "[step]\(trace) ✗ failed | step=\(name.debugDescription) error=\(error.hajimeTypeDescription)"
+            "[step]\(trace) ✗ failed | step=\(name.debugDescription) error=\(hajimeErrorType(error))"
         case let .stepReleasedReadiness(name, duration):
             "[step]\(trace) ↗ released readiness | step=\(name.debugDescription) after=\(duration?.hajimeDescription ?? "immediate")"
         case let .parallelStarted(childCount):
@@ -170,7 +170,7 @@ enum HajimeLogEvent {
         case let .parallelCancelled(childCount):
             "[parallel]\(trace) • cancelled | children=\(childCount)"
         case let .parallelFailed(childCount, error):
-            "[parallel]\(trace) ✗ failed | children=\(childCount) error=\(error.hajimeTypeDescription)"
+            "[parallel]\(trace) ✗ failed | children=\(childCount) error=\(hajimeErrorType(error))"
         }
     }
 }
@@ -226,10 +226,8 @@ extension TaskPriority {
     }
 }
 
-extension Error {
-    var hajimeTypeDescription: String {
-        String(describing: type(of: self))
-    }
+func hajimeErrorType(_ error: any Error) -> String {
+    String(describing: type(of: error))
 }
 
 private extension Duration {

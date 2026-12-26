@@ -103,8 +103,52 @@ private actor InstrumentationReplacementProbe {
     }
 }
 
+private final class TraceHandle: Sendable {
+    let releases: OSAllocatedUnfairLock<Int>
+
+    init(_ releases: OSAllocatedUnfairLock<Int>) {
+        self.releases = releases
+    }
+
+    deinit { releases.withLock { $0 += 1 } }
+}
+
 @Suite("Boot instrumentation")
 struct BootInstrumentationTests {
+    @Test("Completed root and scheduling traces release their captures before background teardown")
+    func releasesCompletedTraces() async throws {
+        let releases = OSAllocatedUnfairLock(initialState: 0)
+        let completions = OSAllocatedUnfairLock(initialState: 0)
+        let held = Resumable<Void>("held")
+        let boot = Bootstrap(instrumentation: .intervals { interval in
+            guard interval.scope == .bootstrap || interval.scope == .scheduling else { return nil }
+            let trace = TraceHandle(releases)
+            return { _ in
+                withExtendedLifetime(trace) { completions.withLock { $0 += 1 } }
+            }
+        }) {
+            Background { held }
+        }
+        try await boot.startAndWait()
+        #expect(boot.hasBackgroundWork)
+        #expect(completions.withLock { $0 } == 2)
+        #expect(releases.withLock { $0 } == 2)
+        await boot.cancel()
+    }
+
+    @Test("Cycle errors retain their concrete diagnostic names")
+    func concreteCycleNames() {
+        let errors: [(any Error, String)] = [
+            (Bootstrap.ReadinessCycle(), "ReadinessCycle"),
+            (Resumable<Void>.DependencyCycle(), "DependencyCycle")
+        ]
+        for (error, name) in errors {
+            #expect(Hajime.Failure(error).errorType == name)
+            #expect(BootInstrumentation.Measurement.Outcome(error) == .failed(errorType: name))
+        }
+    }
+
+
     @Test("Lifecycle events share the instrumentation run identifier")
     func correlatesTimingAndLifecycle() async throws {
         let recorder = MeasurementRecorder()

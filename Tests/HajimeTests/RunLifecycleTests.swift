@@ -160,7 +160,7 @@ struct RunLifecycleTests {
         }
         #expect(boot.isReady)
         let warning = HajimeWarning.nonFatalFailure(
-            step: "upload", attempt: 1, errorType: FixtureFailure().hajimeTypeDescription
+            step: "upload", attempt: 1, errorType: hajimeErrorType(FixtureFailure())
         ).message
         #expect(warning.contains("FixtureFailure"))
         #expect(!warning.contains("never log this"))

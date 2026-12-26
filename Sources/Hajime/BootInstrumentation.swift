@@ -43,7 +43,7 @@ public struct BootInstrumentation: Sendable {
             /// The delay between a start request and execution of its plan.
             case scheduling
 
-            /// A complete step, including its requested priority.
+            /// Step execution after conditions pass, including the requested priority.
             case step(name: String, priority: TaskPriority)
 
             /// The operation closure passed to a step.
@@ -281,15 +281,15 @@ struct BootMeasurementDescriptor: Sendable {
 final class BootSpan: Sendable {
     let descriptor: BootMeasurementDescriptor
 
-    private struct Storage {
-        var isFinished = false
+    private enum State: Sendable {
+        case active((@Sendable (BootInstrumentation.Measurement) -> Void)?)
+        case finished
     }
 
     private let scope: BootInstrumentation.Measurement.Scope
     private let start: ContinuousClock.Instant
-    private let completion: (@Sendable (BootInstrumentation.Measurement) -> Void)?
     private let intervalState: OSSignpostIntervalState?
-    private let lock = OSAllocatedUnfairLock(initialState: Storage())
+    private let lock: OSAllocatedUnfairLock<State>
 
     init(
         scope: BootInstrumentation.Measurement.Scope,
@@ -301,7 +301,7 @@ final class BootSpan: Sendable {
         case .bootstrap, .plan, .scheduling: start = descriptor.requestInstant
         default: start = .now
         }
-        completion = descriptor.handler?(.init(
+        let completion = descriptor.handler?(.init(
             bootstrap: descriptor.bootstrap,
             runID: descriptor.runID,
             attempt: descriptor.attempt,
@@ -309,6 +309,8 @@ final class BootSpan: Sendable {
             scope: scope,
             startOffset: descriptor.requestInstant.duration(to: start)
         ))
+
+        lock = OSAllocatedUnfairLock(initialState: .active(completion))
 
         if descriptor.signposter.isEnabled {
             intervalState = descriptor.signposter.beginInterval(
@@ -322,12 +324,13 @@ final class BootSpan: Sendable {
     }
 
     func finish(_ outcome: BootInstrumentation.Measurement.Outcome) {
-        let shouldFinish = lock.withLock { storage in
-            guard !storage.isFinished else { return false }
-            storage.isFinished = true
-            return true
+        // Take the handler exactly once. A background task can retain this
+        // span long after its trace has stopped.
+        let previous = lock.withLock { state in
+            defer { state = .finished }
+            return state
         }
-        guard shouldFinish else { return }
+        guard case .active(let completion) = previous else { return }
 
         let end = ContinuousClock.now
         if let intervalState {
@@ -398,7 +401,7 @@ extension BootInstrumentation.Measurement.Outcome {
         if error is CancellationError {
             self = .cancelled
         } else {
-            self = .failed(errorType: error.hajimeTypeDescription)
+            self = .failed(errorType: hajimeErrorType(error))
         }
     }
 
