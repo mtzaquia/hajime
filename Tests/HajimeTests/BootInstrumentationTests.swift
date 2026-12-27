@@ -140,7 +140,7 @@ struct BootInstrumentationTests {
     func concreteCycleNames() {
         let errors: [(any Error, String)] = [
             (Bootstrap.ReadinessCycle(), "ReadinessCycle"),
-            (Resumable<Void>.DependencyCycle(), "DependencyCycle")
+            (Hajime.DependencyCycle(), "DependencyCycle")
         ]
         for (error, name) in errors {
             #expect(Hajime.Failure(error).errorType == name)

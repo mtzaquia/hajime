@@ -250,8 +250,8 @@ struct ResumablePlanTests {
                 #expect(try await first.value == 11)
                 #expect(try await second.value == 11)
             case .cancelled:
-                await #expect(throws: CancellationError.self) { try await first.value }
-                await #expect(throws: CancellationError.self) { try await second.value }
+                await #expect(throws: CancellationReason.explicit) { try await first.value }
+                await #expect(throws: CancellationReason.explicit) { try await second.value }
             default:
                 Issue.record("Missing terminal state")
             }
@@ -411,8 +411,8 @@ struct ResumablePlanTests {
         } : Resumable<Void>("waiting")
         await request.cancel()
         request.resume()
-        #expect(request.state == .cancelled)
-        await #expect(throws: CancellationError.self) { try await request.value }
+        #expect(request.state == .cancelled(.explicit))
+        await #expect(throws: CancellationReason.explicit) { try await request.value }
     }
 
     @Test("Cancelling the operation drains active work in either phase",
@@ -446,8 +446,8 @@ struct ResumablePlanTests {
             #expect(completed.withLock { $0 })
         }
         try await eventually("missing cancellation") { cancelling.withLock { $0 } }
-        #expect(request.state == .cancelled)
-        await #expect(throws: CancellationError.self) { try await reader.value }
+        #expect(request.state == .cancelled(.explicit))
+        await #expect(throws: CancellationReason.explicit) { try await reader.value }
         let again = Task {
             await request.cancel()
             #expect(completed.withLock { $0 })
@@ -455,7 +455,7 @@ struct ResumablePlanTests {
         blocked.withLock { $0 = false }
         await cancel.value
         await again.value
-        await #expect(throws: CancellationError.self) { try await request.value }
+        await #expect(throws: CancellationReason.explicit) { try await request.value }
     }
 
     @Test("A direct self-wait fails and self-cancellation returns")
@@ -465,12 +465,12 @@ struct ResumablePlanTests {
             Step("wait") { try await owner.withLock { $0 }!.value }
         }
         owner.withLock { $0 = request }
-        await #expect(throws: Resumable<Void>.DependencyCycle.self) { try await request.value }
+        await #expect(throws: Hajime.DependencyCycle.self) { try await request.value }
         let cancel = Resumable<Void>("cancel") {
             Step("cancel") { await owner.withLock { $0 }?.cancel() }
         }
         owner.withLock { $0 = cancel }
-        await #expect(throws: CancellationError.self) { try await cancel.value }
+        await #expect(throws: CancellationReason.explicit) { try await cancel.value }
         await cancel.cancel()
         owner.withLock { $0 = nil }
     }

@@ -37,7 +37,7 @@ public struct BootInstrumentation: Sendable {
             /// A start request through plan completion, failure or cancellation.
             case bootstrap
 
-            /// A caller-owned plan through completion of all its work.
+            /// A plan through completion of all its work, including a scoped plan or resumable phase.
             case plan
 
             /// The delay between a start request and execution of its plan.
@@ -70,7 +70,7 @@ public struct BootInstrumentation: Sendable {
             /// includes an error description or associated values.
             case failed(errorType: String)
 
-            /// The work ended with `CancellationError`.
+            /// The work ended with `CancellationError` or `CancellationReason`.
             case cancelled
 
             /// The interval ended because work stopped delaying readiness.
@@ -79,7 +79,7 @@ public struct BootInstrumentation: Sendable {
             case releasedReadiness
         }
 
-        /// The coordinator name, resumable name or `"plan"` for a standalone plan.
+        /// The coordinator or operation name, or `"plan"` for a standalone plan.
         public let bootstrap: String
 
         /// An opaque identifier shared by measurements from one execution.
@@ -105,7 +105,7 @@ public struct BootInstrumentation: Sendable {
 
     /// Metadata available when a measured interval begins.
     public struct Interval: Sendable {
-        /// The coordinator name, resumable name or `"plan"` for a standalone plan.
+        /// The coordinator or operation name, or `"plan"` for a standalone plan.
         public let bootstrap: String
         /// The identifier shared by all intervals in this attempt.
         public let runID: UUID
@@ -255,7 +255,7 @@ final class BootRunInstrumentation: Sendable {
         let descriptor = rootSpan.descriptor
         guard descriptor.signposter.isEnabled || descriptor.handler != nil
             || descriptor.diagnosticLevel.includes(scope.timingLogLevel) else { return nil }
-        return BootSpan(scope: scope, descriptor: rootSpan.descriptor)
+        return BootSpan(scope: scope, descriptor: descriptor)
     }
 
     func executionStarted() {
@@ -400,7 +400,7 @@ private extension BootInstrumentation.Measurement.Scope {
 
 extension BootInstrumentation.Measurement.Outcome {
     init(_ error: any Error) {
-        if error is CancellationError {
+        if error.isHajimeCancellation {
             self = .cancelled
         } else {
             self = .failed(errorType: hajimeErrorType(error))

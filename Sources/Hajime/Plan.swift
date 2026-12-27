@@ -234,11 +234,11 @@ indirect enum PlanNode: Sendable {
                     hajimeLog.hajimeDebug(
                         .parallelSucceeded(childCount: nodes.count)
                     )
-                } catch is CancellationError {
+                } catch where error.isHajimeCancellation {
                     hajimeLog.hajimeDebug(
                         .parallelCancelled(childCount: nodes.count)
                     )
-                    throw CancellationError()
+                    throw error
                 } catch {
                     hajimeLog.hajimeDebug(
                         .parallelFailed(

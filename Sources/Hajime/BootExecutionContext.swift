@@ -23,69 +23,6 @@
 import Foundation
 import os
 
-// A new owner replaces the caller's identity. Inline plans inherit it.
-// Released groups still belong to their boot attempt for cancellation.
-struct ExecutionOwner: Sendable {
-    // A Task created by app code copies task locals. Its self-wait guard
-    // expires when the originating closure returns, even if it entered a
-    // nested plan in the meantime. Structured children finish within the scope.
-    fileprivate final class Scope: Sendable {
-        let owner: ExecutionOwner
-        let parent: Scope?
-        let active = OSAllocatedUnfairLock(initialState: true)
-
-        init(_ owner: ExecutionOwner, parent: Scope?) {
-            self.owner = owner
-            self.parent = parent
-        }
-
-        var isActive: Bool {
-            active.withLock { $0 } && (parent?.isActive ?? true)
-        }
-    }
-
-    @TaskLocal private static var scope: Scope?
-
-    static var current: ExecutionOwner? {
-        guard let scope, scope.isActive else { return nil }
-        return scope.owner
-    }
-
-    static func scoped<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
-        guard let owner = current else { return try await operation() }
-        return try await owner.run(parent: scope, operation)
-    }
-
-    fileprivate func run<T: Sendable>(
-        parent: Scope? = nil, _ operation: @Sendable () async throws -> T
-    ) async rethrows -> T {
-        let scope = Scope(self, parent: parent)
-        defer { scope.active.withLock { $0 = false } }
-        return try await Self.$scope.withValue(scope) { try await operation() }
-    }
-
-    let bootID: BootRunID?
-    let resumableID: UUID?
-    // An app task spawned by a step can inherit this marker and outlive
-    // the run. It must not keep the group's progress subscriptions alive.
-    private(set) weak var group: BackgroundGroup?
-
-    init(boot: BootRunID, group: BackgroundGroup? = nil) {
-        bootID = boot
-        resumableID = nil
-        self.group = group
-    }
-
-    init(resumable: UUID) {
-        bootID = nil
-        resumableID = resumable
-    }
-
-    func task(_ work: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
-        Task { await run(work) }
-    }
-}
-
 /// A standalone plan only needs timing. A bootstrap also supplies a progress
 /// feed and a lifetime for work released from its required sequence.
 struct BootExecutionContext: Sendable {
@@ -128,7 +65,7 @@ struct BootExecutionContext: Sendable {
     }
 
     func executeBackground(_ node: PlanNode, budget: Duration) async throws {
-        guard let tasks, let progress, let id = ExecutionOwner.current?.bootID else {
+        guard let tasks, let progress, case .boot(let id) = ExecutionOwner.current?.id else {
             preconditionFailure("Only a bootstrap can declare background work")
         }
         // Waiting on a task handle can elevate it to the waiter's priority.
@@ -149,7 +86,7 @@ struct BootExecutionContext: Sendable {
         let driver = tasks.launch(priority: priority) { [child, sender = channel?.continuation] in
             let result: StepResult
             do {
-                try await ExecutionOwner(boot: id, group: group).run {
+                try await ExecutionOwner(.boot(id), group: group).run {
                     try await node.execute(context: child)
                 }
                 result = .success(())
@@ -211,7 +148,7 @@ struct BootExecutionContext: Sendable {
             group?.recordFailure()
             let outcome = Task.isCancelled ? CancellationError() : error
             operation?.finish(.init(outcome))
-            if outcome is CancellationError {
+            if outcome.isHajimeCancellation {
                 hajimeLog.hajimeDebug(.stepCancelled(name: step.name))
             } else {
                 hajimeLog.hajimeDebug(.stepFailed(name: step.name, error: outcome))
@@ -225,7 +162,7 @@ struct BootExecutionContext: Sendable {
         switch result {
         case .success:
             report(step, .succeeded)
-        case .failure(is CancellationError):
+        case .failure(let error) where error.isHajimeCancellation:
             report(step, .cancelled)
         case .failure(let error):
             let failure = Bootstrap.Failure(error)

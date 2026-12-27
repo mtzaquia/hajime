@@ -216,7 +216,7 @@ public final class Bootstrap: Observable, Sendable {
             let previous = (storage.state, feed.reset(attempt: attempt))
             _ = storage.transition(to: .booting(attempt: attempt))
             let tasks = BootTasks(name: name, attempt: attempt)
-            let task = ExecutionOwner(boot: id).task { [weak self, name, instrumentation, plan, stepNames, feed] in
+            let task = ExecutionOwner(.boot(id)).task { [weak self, name, instrumentation, plan, stepNames, feed] in
                 defer { tasks.finish() }
                 let timing = BootRunInstrumentation(
                     bootstrap: name, attempt: attempt, configuration: instrumentation,
@@ -265,25 +265,19 @@ public final class Bootstrap: Observable, Sendable {
     /// - Throws: The original failure, `CancellationError` on cancellation,
     ///   or ``ReadinessCycle`` if initialization tries to wait for itself.
     public func waitUntilReady() async throws {
-        try Task.checkCancellation()
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (waiter: Waiter) in
-                let result = lock.withLock { storage -> Result<Void, any Error>? in
-                    if Task.isCancelled { return .failure(CancellationError()) }
-                    if let result = storage.state.result { return result }
-                    if let owner = ExecutionOwner.current, owner.bootID?.ownerID == ownerID,
-                       owner.group?.isReleased != true {
-                        return .failure(ReadinessCycle())
-                    }
-                    storage.waiters[id] = waiter
-                    return nil
+        try await waitForSharedResult { id, waiter in
+            lock.withLock { storage in
+                if Task.isCancelled { return .failure(CancellationError()) }
+                if let result = storage.state.result { return result }
+                if let owner = ExecutionOwner.current, case .boot(let run) = owner.id,
+                   run.ownerID == ownerID, owner.group?.isReleased != true {
+                    return .failure(ReadinessCycle())
                 }
-                if let result { waiter.resume(with: result) }
+                storage.waiters[id] = waiter
+                return nil
             }
-        } onCancel: {
-            let waiter = lock.withLock { $0.waiters.removeValue(forKey: id) }
-            waiter?.resume(throwing: CancellationError())
+        } remove: { id in
+            lock.withLock { $0.waiters.removeValue(forKey: id) }
         }
     }
 
@@ -297,25 +291,30 @@ public final class Bootstrap: Observable, Sendable {
     /// After five seconds of pending teardown, Hajime logs one warning
     /// and keeps waiting for the attempt to finish.
     public func cancel() async {
-        let current = ExecutionOwner.current?.bootID
-        let caller = current?.ownerID == ownerID ? current : nil
+        let caller: BootRunID?
+        if case .boot(let run) = ExecutionOwner.current?.id, run.ownerID == ownerID {
+            caller = run
+        } else {
+            caller = nil
+        }
         let task = requestCancellation(caller: caller)
         if caller == nil { await task?.value }
     }
 
     private func finish(_ id: BootRunID, result: Result<Void, any Error>) {
+        let state: State = switch result {
+        case .success: .ready
+        case .failure(let error) where error.isHajimeCancellation: .cancelled
+        case .failure(let error): .failed(Failure(error))
+        }
         let waiters: [Waiter]? = lock.withLock { storage in
             guard storage.run?.id == id, case .booting = storage.state else { return nil }
-            let state: State = switch result {
-            case .success: .ready
-            case .failure(let error) where error is CancellationError: .cancelled
-            case .failure(let error): .failed(Failure(error))
-            }
             return storage.transition(to: state)
         }
-        guard let waiters else { return }
+        // Live and later readiness readers must see the same cancellation.
+        guard let waiters, let outcome = state.result else { return }
         notifyStateChanged()
-        waiters.forEach { $0.resume(with: result) }
+        waiters.forEach { $0.resume(with: outcome) }
     }
 
     private func requestCancellation(caller: BootRunID? = nil, notify: Bool = true) -> Task<Void, Never>? {
@@ -351,9 +350,9 @@ public final class Bootstrap: Observable, Sendable {
                 try Task.checkCancellation()
                 try await plan.execute(context: context)
                 hajimeLog.hajimeDebug(.bootSucceeded)
-            } catch is CancellationError {
+            } catch where error.isHajimeCancellation {
                 hajimeLog.hajimeDebug(.bootCancelled)
-                throw CancellationError()
+                throw error
             } catch {
                 hajimeLog.hajimeDebug(.bootFailed(error: error))
                 throw error

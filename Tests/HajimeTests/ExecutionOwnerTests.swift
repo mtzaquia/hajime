@@ -144,7 +144,7 @@ struct ExecutionOwnerTests {
         sender.yield(request)
         if cancel {
             try await launched.value.value
-            await #expect(throws: CancellationError.self) { try await reader.value }
+            await #expect(throws: CancellationReason.explicit) { try await reader.value }
         } else {
             while request.pendingWaiterCount != 2 {
                 try deadline.check()

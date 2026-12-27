@@ -138,7 +138,7 @@ struct ConsumerTests {
             Step("cycle") { try await owner.value.value }
         }
         owner.resume(returning: operation)
-        await #expect(throws: Resumable<Void>.DependencyCycle.self) {
+        await #expect(throws: Hajime.DependencyCycle.self) {
             try await operation.value
         }
         guard case .failed(let failure) = operation.state else {

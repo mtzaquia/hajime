@@ -64,6 +64,27 @@ struct ScopeConsumerTests {
         await session.cancel()
     }
 
+    @Test("Consumers can distinguish a cancelled reader, replacement and sign-out")
+    func cancellationReason() async throws {
+        let session = Scope()
+        let first = session.begin(Resumable<Void>("authorize"), policy: .replace)
+        let reader = Task { try await first.value }
+        reader.cancel()
+        await #expect(throws: CancellationError.self) { try await reader.value }
+        #expect(first.state == .awaitingResume)
+        let second = session.begin(Resumable<Void>("authorize"), policy: .replace)
+        await session.cancel()
+        await first.cancel()
+        await #expect(throws: CancellationReason.replaced) { try await first.value }
+        await #expect(throws: CancellationReason.scopeEnded) { try await second.value }
+        guard case .cancelled(let reason) = first.state else {
+            Issue.record("Missing cancellation")
+            return
+        }
+        #expect(reason == .replaced)
+        #expect(first.state != second.state)
+    }
+
     @Test("An independent operation belongs to the session across bootstrap restarts")
     func sessionLifetime() async throws {
         let session = Scope()
@@ -76,7 +97,7 @@ struct ScopeConsumerTests {
         await boot.cancel()
         #expect(!approval.state.isTerminal)
         await session.cancel()
-        #expect(approval.state == .cancelled)
+        #expect(approval.state == .cancelled(.scopeEnded))
         #expect(approval.state.isTerminal)
     }
 }

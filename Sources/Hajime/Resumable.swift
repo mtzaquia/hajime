@@ -37,7 +37,7 @@ import os
 /// A resumable with no initial plan accepts input immediately. Its continuation
 /// runs even when nobody is waiting. Use a fresh instance for each new request.
 public final class Resumable<Input: Sendable>: Observable, Sendable {
-    /// The observable phase of this operation. Equality ignores error payloads.
+    /// The observable phase. Equality includes cancellation reasons and ignores failure payloads.
     public enum State: Equatable, Sendable {
         /// The initial plan has not started yet.
         case idle
@@ -51,8 +51,8 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         case completed
         /// A plan or the external callback failed.
         case failed(Hajime.Failure)
-        /// Cancellation was requested. Owned work can still be returning.
-        case cancelled
+        /// The operation ended for this reason. Owned work can still be returning.
+        case cancelled(CancellationReason)
 
         /// Whether the outcome is permanent, even if cancellation cleanup is still running.
         public var isTerminal: Bool {
@@ -62,19 +62,16 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
             }
         }
 
-        /// Compares the phases, treating all failures as equal.
+        /// Compares phases and cancellation reasons, treating all failures as equal.
         public static func == (lhs: State, rhs: State) -> Bool {
             switch (lhs, rhs) {
             case (.idle, .idle), (.running, .running), (.awaitingResume, .awaitingResume),
-                 (.resuming, .resuming), (.completed, .completed), (.failed, .failed),
-                 (.cancelled, .cancelled): true
+                 (.resuming, .resuming), (.completed, .completed), (.failed, .failed): true
+            case let (.cancelled(left), .cancelled(right)): left == right
             default: false
             }
         }
     }
-
-    /// A plan attempted to await the same resumable that is executing it.
-    public struct DependencyCycle: Error, Sendable {}
 
     private typealias Outcome = Result<Input, any Error>
     private typealias Waiter = CheckedContinuation<Input, any Error>
@@ -89,17 +86,25 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         var onFinish: (@Sendable () -> Void)?
         var waiters: [UUID: Waiter] = [:]
 
+        // An already running candidate cannot wait for predecessor teardown.
+        // Closing another scope must leave that standalone work alone too.
+        var canBind: Bool { onFinish == nil && task == nil && !state.isTerminal }
+
         var outcome: Outcome? {
             switch state {
             case .idle, .running, .awaitingResume, .resuming: nil
             case .completed: response
             case .failed(let failure): .failure(failure.error)
-            case .cancelled: .failure(CancellationError())
+            case .cancelled(let reason): .failure(reason)
             }
         }
 
         mutating func fail(_ error: any Error) {
-            state = error is CancellationError ? .cancelled : .failed(Hajime.Failure(error))
+            switch error {
+            case let reason as CancellationReason: state = .cancelled(reason)
+            case is CancellationError: state = .cancelled(.explicit)
+            default: state = .failed(Hajime.Failure(error))
+            }
         }
     }
 
@@ -168,28 +173,24 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     /// start work or consume a cached result. An app task launched inside
     /// a step shares the self-wait guard until the operation returns.
     ///
-    /// - Throws: The callback or plan error, `CancellationError` if the
-    ///   reader or operation is cancelled, or ``DependencyCycle`` if an
-    ///   executing plan waits directly on its own operation.
+    /// - Throws: The callback or plan error, `CancellationError` if only this
+    ///   reader is cancelled, ``CancellationReason`` if the operation is
+    ///   cancelled, or ``Hajime/DependencyCycle`` for a direct self-wait.
     public var value: Input {
         get async throws {
-            try Task.checkCancellation()
-            let key = UUID()
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (waiter: Waiter) in
-                    let immediate: Outcome? = update { storage in
-                        if Task.isCancelled { return .failure(CancellationError()) }
-                        if let outcome = storage.outcome { return outcome }
-                        if ExecutionOwner.current?.resumableID == id { return .failure(DependencyCycle()) }
-                        storage.waiters[key] = waiter
-                        startInitial(&storage)
-                        return nil
+            try await waitForSharedResult { key, waiter in
+                update { storage in
+                    if Task.isCancelled { return .failure(CancellationError()) }
+                    if let outcome = storage.outcome { return outcome }
+                    if ExecutionOwner.current?.id == .operation(id) {
+                        return .failure(Hajime.DependencyCycle())
                     }
-                    if let immediate { waiter.resume(with: immediate) }
+                    storage.waiters[key] = waiter
+                    startInitial(&storage)
+                    return nil
                 }
-            } onCancel: {
-                let waiter = lock.withLock { $0.waiters.removeValue(forKey: key) }
-                waiter?.resume(throwing: CancellationError())
+            } remove: { key in
+                lock.withLock { $0.waiters.removeValue(forKey: key) }
             }
         }
     }
@@ -224,15 +225,15 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     /// waiting for that step to return. The same applies to tasks it creates
     /// while its operation is active. Completed outcomes are preserved.
     public func cancel() async {
-        let cancellation = prepareCancellation()
+        let cancellation = prepareCancellation(.explicit)
         cancellation.deliver()
-        if ExecutionOwner.current?.resumableID != id { await cancellation.task?.value }
+        if ExecutionOwner.current?.id != .operation(id) { await cancellation.task?.value }
     }
 
-    func prepareCancellation(onlyIfUnbound: Bool = false) -> OperationCancellation {
+    func prepareCancellation(_ reason: CancellationReason, onlyIfBindable: Bool = false) -> OperationCancellation {
         let (task, publish) = prepareUpdate { storage -> Task<Void, Never>? in
-            if onlyIfUnbound, storage.onFinish != nil { return nil }
-            if !storage.state.isTerminal { storage.state = .cancelled }
+            if onlyIfBindable, !storage.canBind { return nil }
+            if !storage.state.isTerminal { storage.state = .cancelled(reason) }
             return storage.task
         }
         return OperationCancellation(task: task, publish: publish)
@@ -246,9 +247,9 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         replacing previous: Resumable?, onFinish: @escaping @Sendable () -> Void
     ) -> (@Sendable () -> Void)? {
         lock.withLock { storage in
-            guard storage.onFinish == nil, !storage.state.isTerminal else { return nil }
+            guard storage.canBind else { return nil }
             storage.onFinish = onFinish
-            let retired = previous?.prepareCancellation()
+            let retired = previous?.prepareCancellation(.replaced)
             let changed = startInitial(&storage, after: retired?.task)
             return { [self] in
                 retired?.deliver()
@@ -283,7 +284,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         after prior: Task<Void, Never>? = nil,
         _ build: @escaping @Sendable () async -> Plan?
     ) -> Task<Void, Never> {
-        ExecutionOwner(resumable: id).task { [self] in
+        ExecutionOwner(.operation(id)).task { [self] in
             // Even a cancelled intermediate replacement must join its
             // predecessor before the next attempt can begin.
             await prior?.value
@@ -304,7 +305,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     private func finished(error: (any Error)?) {
         update { storage in
             storage.task = nil
-            guard storage.state != .cancelled else { return }
+            guard !storage.state.isTerminal else { return }
             if let error {
                 storage.fail(error)
             } else if storage.state == .running {

@@ -35,7 +35,7 @@ struct ScopeTests {
         for state in [State.idle, .running, .awaitingResume, .resuming] {
             #expect(!state.isTerminal)
         }
-        for state in [State.completed, .failed(Hajime.Failure(CallbackError.rejected)), .cancelled] {
+        for state in [State.completed, .failed(Hajime.Failure(CallbackError.rejected)), .cancelled(.explicit)] {
             #expect(state.isTerminal)
         }
     }
@@ -56,7 +56,7 @@ struct ScopeTests {
         await #expect(throws: CallbackError.self) { try await failing.value }
         let cancelled = Resumable<Int>("cancelled")
         cancelled.resume(with: .failure(CancellationError()))
-        #expect(cancelled.state == .cancelled)
+        #expect(cancelled.state == .cancelled(.explicit))
     }
 
     @Test("Only matching names and input types participate in replacement and reuse")
@@ -75,7 +75,7 @@ struct ScopeTests {
         #expect(scope.begin(unused, policy: .reuse) === first)
         #expect(unused.state == .idle)
         let second = scope.begin(Resumable<Int>("pay"), policy: .replace)
-        #expect(first.state == .cancelled)
+        #expect(first.state == .cancelled(.replaced))
         #expect(scope.begin(second, policy: .replace) === second)
         #expect(scope.begin(Resumable<Int>("pay"), policy: .reuse) === second)
         for live in [one, two, different, separate, second] {
@@ -83,12 +83,12 @@ struct ScopeTests {
         }
         #expect(text.state == .awaitingResume)
         first.resume(returning: 1)
-        await #expect(throws: CancellationError.self) { try await first.value }
+        await #expect(throws: CancellationReason.replaced) { try await first.value }
         await scope.cancel()
         for stopped in [one, two, different, second] {
-            #expect(stopped.state == .cancelled)
+            #expect(stopped.state == .cancelled(.scopeEnded))
         }
-        #expect(text.state == .cancelled)
+        #expect(text.state == .cancelled(.scopeEnded))
         #expect(unused.state == .idle)
         #expect(separate.state == .awaitingResume)
         await other.cancel()
@@ -129,8 +129,8 @@ struct ScopeTests {
             Resumable<Int>("pay") { complete($0) }
         }
         let last = scope.begin(candidate, policy: .replace)
-        #expect(old.state == .cancelled)
-        #expect(middle.state == .cancelled)
+        #expect(old.state == .cancelled(.replaced))
+        #expect(middle.state == .cancelled(.replaced))
         old.resume(returning: 9)
         middle.resume(returning: 2)
         last.resume(returning: 3)
@@ -229,14 +229,14 @@ struct ScopeTests {
                 #expect(cleaned.state == .completed)
             }
         }
-        await #expect(throws: CancellationError.self) { try await other.value }
-        #expect(slow.state == .cancelled)
-        #expect(queued.state == .cancelled)
+        await #expect(throws: CancellationReason.scopeEnded) { try await other.value }
+        #expect(slow.state == .cancelled(.replaced))
+        #expect(queued.state == .cancelled(.scopeEnded))
         #expect(!cleaned.state.isTerminal)
         let rejected = scope.begin(Resumable<Void>("new") {
             Step("unexpected") { Issue.record("Closed scope started work") }
         })
-        #expect(rejected.state == .cancelled)
+        #expect(rejected.state == .cancelled(.scopeEnded))
         release.resume()
         for join in joins { await join.value }
         await scope.cancel()
@@ -249,9 +249,9 @@ struct ScopeTests {
         let member = scope.begin(Resumable<Void>("sign-out") {
             Step("close") { await scope.cancel() }
         })
-        await #expect(throws: CancellationError.self) { try await member.value }
+        await #expect(throws: CancellationReason.scopeEnded) { try await member.value }
         await scope.cancel()
-        #expect(sibling.state == .cancelled)
+        #expect(sibling.state == .cancelled(.scopeEnded))
     }
 
     @Test("Scope ownership ends on settlement and deinitialization cancels pending operations")
@@ -269,7 +269,32 @@ struct ScopeTests {
         let pending = Resumable<Int>("pending")
         scope?.begin(pending)
         scope = nil
-        #expect(pending.state == .cancelled)
+        #expect(pending.state == .cancelled(.scopeEnded))
+    }
+
+    @Test("An already running plan cannot displace a matching member")
+    func runningCandidate() async throws {
+        let scope = Scope()
+        let current = scope.begin(Resumable<Void>("pay"), policy: .reuse)
+        let started = Resumable<Void>("started")
+        let release = Resumable<Void>("release")
+        let running = Resumable<Void>("pay") {
+            Step("present") {
+                started.resume()
+                try await release.value
+            }
+        }
+        let reader = Task { try await running.value }
+        try await started.value
+        scope.begin(running, policy: .replace)
+        #expect(scope.begin(Resumable<Void>("pay"), policy: .reuse) === current)
+        await scope.cancel()
+        #expect(current.state == .cancelled(.scopeEnded))
+        scope.begin(running)
+        #expect(running.state == .running)
+        running.resume()
+        release.resume()
+        try await reader.value
     }
 
     @Test("Another scope cannot take ownership or cancel a bound operation")
@@ -305,8 +330,8 @@ struct ScopeTests {
             }
         }
         await scope.cancel()
-        #expect(first.state == .cancelled)
-        #expect(second.state == .cancelled)
+        #expect(first.state == .cancelled(.scopeEnded))
+        #expect(second.state == .cancelled(.scopeEnded))
     }
 
     @Test("Begins racing with close cannot escape cancellation")
@@ -315,7 +340,10 @@ struct ScopeTests {
         await withTaskGroup(of: Resumable<Int>?.self) { group in
             for index in 0..<32 {
                 if index == 16 {
-                    group.addTask { await scope.cancel(); return nil }
+                    group.addTask {
+                        await scope.cancel()
+                        return nil
+                    }
                 }
                 group.addTask {
                     scope.begin(Resumable<Int>("pay"), policy: index.isMultiple(of: 2) ? .replace : .reuse)
@@ -325,7 +353,9 @@ struct ScopeTests {
             for await attempt in group {
                 if let attempt { attempts.append(attempt) }
             }
-            #expect(attempts.allSatisfy { $0.state == .cancelled })
+            #expect(attempts.allSatisfy {
+                $0.state == .cancelled(.scopeEnded) || $0.state == .cancelled(.replaced)
+            })
         }
     }
 
@@ -341,7 +371,7 @@ struct ScopeTests {
             #expect(reused === next)
         }
         scope.begin(next, policy: .replace)
-        #expect(first.state == .cancelled)
+        #expect(first.state == .cancelled(.replaced))
         #expect(next.state == .awaitingResume)
         await scope.cancel()
     }

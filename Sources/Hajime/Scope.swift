@@ -58,9 +58,7 @@ public final class Scope: Sendable {
     /// Creates an open scope with no operations.
     public init() {}
 
-    deinit {
-        for cancellation in close().values { cancellation.deliver() }
-    }
+    deinit { _ = close() }
 
     /// Binds an operation to this scope and schedules its initial plan.
     ///
@@ -68,7 +66,8 @@ public final class Scope: Sendable {
     /// callbacks while its predecessor returns. Deliver callbacks to the
     /// returned operation and correlate external responses with their requests.
     /// A closed scope cancels new candidates. Beginning an already bound or
-    /// terminal operation does not restart it.
+    /// terminal operation does not restart it. An already running standalone
+    /// plan cannot be adopted or replace a member mid-execution.
     ///
     /// - Parameters:
     ///   - operation: The candidate to start and retain until teardown finishes.
@@ -84,7 +83,7 @@ public final class Scope: Sendable {
         )
         let (selected, publish) = lock.withLock { storage -> (Resumable<Input>, (@Sendable () -> Void)?) in
             guard !storage.closed else {
-                let rejection = operation.prepareCancellation(onlyIfUnbound: true)
+                let rejection = operation.prepareCancellation(.scopeEnded, onlyIfBindable: true)
                 return (operation, { rejection.deliver() })
             }
             guard storage.members[id] == nil else { return (operation, nil) }
@@ -113,18 +112,19 @@ public final class Scope: Sendable {
     /// waiting on itself. Call again from outside to join outstanding work.
     public func cancel() async {
         let cancellations = close()
-        for cancellation in cancellations.values { cancellation.deliver() }
-        if let caller = ExecutionOwner.current?.resumableID, cancellations[caller] != nil { return }
+        if case .operation(let caller) = ExecutionOwner.current?.id, cancellations[caller] != nil { return }
         for cancellation in cancellations.values { await cancellation.task?.value }
     }
 
     // Mark every outcome before observers or cancellation handlers can
     // synchronously deliver a callback to another member.
     private func close() -> [UUID: OperationCancellation] {
-        lock.withLock {
+        let cancellations = lock.withLock {
             $0.closed = true
-            return $0.members.mapValues { $0.prepareCancellation(onlyIfUnbound: false) }
+            return $0.members.mapValues { $0.prepareCancellation(.scopeEnded, onlyIfBindable: false) }
         }
+        for cancellation in cancellations.values { cancellation.deliver() }
+        return cancellations
     }
 
     private func remove(_ id: UUID, key: Key?) {
@@ -147,7 +147,7 @@ struct OperationCancellation: Sendable {
 }
 
 private protocol ScopedOperation: Sendable {
-    func prepareCancellation(onlyIfUnbound: Bool) -> OperationCancellation
+    func prepareCancellation(_ reason: CancellationReason, onlyIfBindable: Bool) -> OperationCancellation
 }
 
 extension Resumable: ScopedOperation {}
