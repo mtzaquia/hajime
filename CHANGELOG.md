@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Use [`Hajime.unwrap(_:)`](docs/migration.md#forward-the-original-failure) to pass the original application failure to an existing error handler. Cancellation and dependency cycles pass through unchanged.
+
 ## 2.0.0-beta.5
 
 Hajime 2.0 lets you run a plan yourself, share it across a session or wait for application readiness, with one way to handle failures and cancellation.

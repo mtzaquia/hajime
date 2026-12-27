@@ -386,7 +386,8 @@ private final class BootLab {
                 append("App ready", kind: .plan)
             } catch {
                 if !Hajime.isCancellation(error) {
-                    append("Initialization failed", kind: .failure)
+                    let flagsUnavailable = Hajime.unwrap(error) as? DemoError == .flagsUnavailable
+                    append(flagsUnavailable ? "Feature flags unavailable" : "Initialization failed", kind: .failure)
                 }
             }
 

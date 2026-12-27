@@ -141,9 +141,9 @@ struct TypedFailureTests {
     @Test("Only matching plan failure types replace one another")
     func planIdentity() async throws {
         let session = Scope()
-        let started = Failable<Never>.Resumable<Void>("started")
-        let hold = Failable<Never>.Resumable<Void>("hold")
-        let returned = Failable<Never>.Resumable<Void>("returned")
+        let started = Resumable<Void>("started")
+        let hold = Resumable<Void>("hold")
+        let returned = Resumable<Void>("returned")
         let payment = Payment.Plan("payment") {
             Step("present") {
                 started.resume()
@@ -189,6 +189,8 @@ struct TypedFailureTests {
         await #expect(throws: ExecutionError<Never>.cancelled(.reader)) { try await reader.value }
         #expect(!unlock.state.isTerminal)
         await scope.cancel()
+        let payment = Payment.Plan { unlock }
+        await #expect(throws: ExecutionError<PaymentError>.cancelled(.scopeEnded)) { try await payment.run() }
         let plan = Failable<Never>.Plan { unlock }
         do {
             try await plan.run()

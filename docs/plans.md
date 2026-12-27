@@ -76,8 +76,10 @@ await session.cancel()
 - **Prefer function references.** Swift can infer `PaymentError` from
   `provider.authorize`. A throwing closure can infer `any Error`. For a closure
   that captures arguments, declare its throws type explicitly as shown below.
-- **Keep the catch local.** A second throwing call of another type in the same
-  `do` block can widen `error` to `any Error`. Use
+- **Keep the catch local.** Inside a closure, use
+  [`do throws(ExecutionError<PaymentError>)`](migration.md#forward-the-original-failure)
+  to keep the switch exhaustive. Mixing different throwing calls in an
+  ordinary `do` block can widen `error` to `any Error`. Use
   [`Hajime.isCancellation(error)`](scope.md#identify-cancellation) there.
 
 The same alias works for callbacks. Both phases and the external result
@@ -98,9 +100,14 @@ confirmation.resume(with: .success(42))
 let receipt = try await confirmation.value
 ```
 
-For an unlock event with no application error, use
-`Failable<Never>.Resumable<Void>("unlock")`. Readers can still see cancellation
-or a dependency cycle. An exhaustive switch can omit `.failed`.
+Use `Resumable<Void>("unlock")` for an ordinary unlock event. Inside a
+`Payment.Plan`, use `Payment.Resumable<Void>` if unlocking can fail with a
+`PaymentError`.
+
+If the same event belongs in several plans with different failure types,
+`Failable<Never>.Resumable<Void>("unlock")` lets each plan wait for it directly.
+Swift rejects any attempt to supply an application error. Readers can still
+see cancellation or a dependency cycle. An exhaustive switch can omit `.failed`.
 
 ## Reuse a sequence
 

@@ -20,9 +20,10 @@ Resumables always require a name.
 ## Update cancellation handling
 
 Audit every catch around `plan.run()`, `scope.run`, `operation.value` and
-`boot.waitUntilReady()`. Older catches can still compile after type erasure
-and silently miss the new error. Keep one execution boundary in the `do`
-block for exhaustive checking.
+`boot.waitUntilReady()`, including `catch { handle(error) }`. That code still
+compiles and passes an `ExecutionError` to the handler. A handler that checks
+for an update requirement or a network failure can show a generic message
+instead. Check both first launch and restarts after sign-in or sign-out.
 
 | Previously | Beta.5 |
 | --- | --- |
@@ -37,9 +38,52 @@ A cancelled readiness waiter leaves the bootstrap running. Cancelling the
 bootstrap itself delivers `.cancelled(.explicit)` to its waiters.
 See [how to distinguish causes](scope.md#identify-cancellation).
 
+### Forward the original failure
+
+**Unreleased, after beta.5.** If your handler accepts `any Error`, use
+`Hajime.unwrap(_:)` to remove one outer `.failed` wrapper. It leaves Swift
+errors, cancellation reasons and dependency cycles unchanged.
+
+```swift
+do {
+  try await boot.waitUntilReady()
+} catch {
+  guard !Hajime.isCancellation(error) else { return }
+  handle(Hajime.unwrap(error))
+}
+```
+
+**On beta.5**, extract the failure with a switch. This also lets you handle
+dependency cycles separately.
+Inside a closure such as `Task { … }`, Swift can infer `error` as `any Error`
+even with one throwing call. Give the `do` block an explicit throws type to
+switch exhaustively. Pass only the payload of `.failed` to the app's handler.
+
+```swift
+Task {
+  do throws(ExecutionError<any Error>) {
+    try await boot.waitUntilReady()
+  } catch {
+    switch error {
+    case .failed(let underlying): handle(underlying)
+    case .cancelled: return
+    case .dependencyCycle: assertionFailure("Initialization waited for itself")
+    }
+  }
+}
+```
+
+Use `do throws(ExecutionError<MyError>)` for a `Failable<MyError>` plan or
+resumable. A `catch is CancellationError` can still compile and miss Hajime
+cancellation. Match `.cancelled` or use `Hajime.isCancellation(error)` when
+the type has been erased.
+
+### Update step annotations
+
 Ordinary declarations accept heterogeneous errors. To [declare one domain
-failure](plans.md#declare-a-failure-type), use `Failable<MyError>`. Update a bare
-`Step` annotation to `Step<any Error>`, `Step<Never>` or `Step<MyError>`.
+failure](plans.md#declare-a-failure-type), use `Failable<MyError>`. Change
+`func restore() -> Step` to `func restore() -> Step<any Error>` for a helper
+that accepts different errors. Use `Step<Never>` or `Step<MyError>` when known.
 Pass a function reference without the old `operation:` label. Trailing closures
 are unchanged. Let the builder infer the context and failure arguments of
 `Parallel` and `PlanBuilder`.

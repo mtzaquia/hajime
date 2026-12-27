@@ -40,7 +40,7 @@ or [migrate from 1.1](docs/migration.md).
 Beta.5 adds [typed failures](docs/plans.md#declare-a-failure-type) and
 [named plans](docs/scope.md#run-a-plan). When upgrading, [review your catch
 clauses](docs/migration.md#update-cancellation-handling). Existing handlers can
-still compile while missing cancellation.
+still compile while missing cancellation or passing a wrapped failure to the app.
 
 Pin the beta in your Swift Package Manager manifest.
 

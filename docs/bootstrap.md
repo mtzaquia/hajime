@@ -46,11 +46,14 @@ struct RootView: View {
           }
         }
         navigation = Task {
-          do {
+          do throws(ExecutionError<any Error>) {
             try await openAccount.run()
           } catch {
-            guard !Hajime.isCancellation(error) else { return }
-            router.presentFailure(error)
+            switch error {
+            case .failed(let underlying): router.presentFailure(underlying)
+            case .cancelled: return
+            case .dependencyCycle: assertionFailure("Account link waited for itself")
+            }
           }
         }
       }

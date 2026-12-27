@@ -11,6 +11,9 @@ uses the parent checkout of Hajime and simulated services.
    two-second cache operation is still running.
 2. Disable **Restore session**, enable **Simulate a flag load failure** and
    tap **Restart boot**. Session restoration is skipped and routing never runs.
+   The trace shows **Feature flags unavailable** because the lab uses
+   [`Hajime.unwrap(_:)`](../docs/migration.md#forward-the-original-failure)
+   to recover the original error.
 3. Disable the failure and restart. Compare attempt numbers, the step timeline
    and measured durations. Delays are fixed, but scheduling can vary.
 4. Use **Reset** to cancel work and clear the presentation. Start again to
