@@ -7,14 +7,19 @@
 
 <a href="https://www.buymeacoffee.com/mtzaquia" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" style="height: 30px !important;" ></a>
 
-Hajime coordinates asynchronous work in Swift. Choose the owner of the work.
+Hajime coordinates asynchronous work in Swift. A `Step` names one operation.
+A `Plan` describes how those operations run. Choose who owns the execution.
 
-| When you need to… | Use |
-| --- | --- |
-| Run a sequence and wait for every operation to finish | [`Plan`](docs/plans.md) |
-| Initialize shared services and let other tasks wait for readiness | [`Bootstrap`](docs/bootstrap.md) |
-| Share one callback result across callers, with optional work before and after | [`Resumable`](docs/resumable.md) |
-| Own plans and callbacks across callers, replace work or share a pending attempt | [`Scope`](docs/scope.md) |
+| Owner | Start or join | When the caller cancels |
+| --- | --- | --- |
+| The calling task | [`try await plan.run()`](docs/plans.md) | Cancels the work and waits for it to return. |
+| The application | [`boot.start()` and `try await boot.waitUntilReady()`](docs/bootstrap.md) | Stops that wait. Initialization and released background work belong to the bootstrap. |
+| A session or feature | [`try await session.run(plan)`](docs/scope.md) | Stops that wait. The scope owns the work until it ends. |
+
+For a callback, create one [`Resumable`](docs/resumable.md) per request.
+Readers share the result. The first read starts any initial work, or
+[`session.begin`](docs/scope.md#replace-a-pending-payment) can start it and
+tie its lifetime to a scope.
 
 For example, the same deep link can wait for a cold launch or open immediately
 in a running app. Start the bootstrap once from the app and run this plan
@@ -32,22 +37,17 @@ try await openAccount.run()
 ## Install
 
 Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
-It has no package dependencies. The latest prerelease is **2.0.0-beta.6**.
-See the [release notes](CHANGELOG.md#200-beta6) for changes since 1.1.0.
-For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
-or [migrate from 1.1](docs/migration.md).
-
-Beta.6 adds [`Hajime.unwrap(_:)`](docs/migration.md#forward-the-original-failure)
-for handlers that expect the original application error. When upgrading,
-[review your catch clauses](docs/migration.md#update-cancellation-handling).
-Existing handlers can still compile while missing cancellation or passing a
-wrapped failure to the app.
+It has no package dependencies. These guides cover **2.0.0-beta.7**.
+Read the [release notes](CHANGELOG.md#200-beta7) or follow the migration
+guide from [1.1](docs/migration.md#upgrade-from-11) or an
+[earlier beta](docs/migration.md#upgrade-from-an-earlier-beta).
+For apps staying on 1.1, use the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme).
 
 Pin the beta in your Swift Package Manager manifest.
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.6"),
+  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.7"),
 ]
 ```
 
@@ -93,20 +93,22 @@ try await boot.waitUntilReady()
 print(await services.canRoute) // true
 ```
 
+The bootstrap owns initialization. Cancelling one waiter ends only that wait.
 Call `start()` again to replace the run. Pending waiters follow the new attempt.
 Its first step waits for the previous run's work to return, including any
 background work. Use `await boot.cancel()` to stop and join the current attempt.
 
 ## Documentation
 
-- [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and [typed failures](docs/plans.md#declare-a-failure-type).
+- [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and [service errors](docs/plans.md#compose-work-that-can-fail).
 - [Coordinate initialization](docs/bootstrap.md), route deep links and give background work a readiness budget.
 - [Resume from a callback](docs/resumable.md) for [push token availability](docs/resumable.md#start-a-request-on-first-use), bank linking or repeated unlocks.
 - [Own work for a session](docs/scope.md) to coordinate launch, replace a refresh or share a pending authorization prompt.
+- [Handle execution errors](docs/errors.md), distinguish cancellation causes and pass the original failure to an app handler.
 - [Observe progress](docs/progress.md) across attempts and [show a weighted progress bar](docs/progress.md#show-a-progress-bar).
 - [Diagnose slow work](docs/diagnostics.md) with Instruments, live traces and debug logs.
 - [LLM guidance](llms.txt) for integrating Hajime into an app.
-- [Changelog](CHANGELOG.md) and [migration from 1.1](docs/migration.md).
+- [Changelog](CHANGELOG.md) and [migration guide](docs/migration.md).
 
 ## Sample app
 

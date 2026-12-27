@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.0.0-beta.7
+
+Hajime 2 lets a caller, a session or the application own asynchronous work and gives each a clear cancellation boundary.
+
+### Added
+
+- Run a reusable [`Plan`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/plans.md) with `try await plan.run()` to wait for all its work. Check a condition on each execution with `.when` on a step or plan.
+- Share a [callback result](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/resumable.md) with `Resumable<Input>`. The first reader can start a request. A continuation can finish a validated return link after relaunch. Deliver a Swift result with `resume(with:)`.
+- Own plans and callbacks in a [`Scope`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/scope.md#choose-a-policy). Use `.reuse` to share pending work, `.replace` to start after previous work returns or `.independent` to run separately. Call `await session.cancel()` to close the scope and join its work.
+- Put [`boot.readiness`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/bootstrap.md#connect-a-deep-link) in a deep-link plan. Distinguish the first start from a restart with `.booting(attempt:)` and use `Bootstrap.ready` for previews.
+- Read `boot.stepCount` for declared steps and `phase.isTerminal` for final outcomes, including skips. Identify [non-fatal failures](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/progress.md#report-non-fatal-failures) during live delivery and replay with `isNonFatalFailure`.
+- Start and stop traces with [`Instrumentation.intervals`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/diagnostics.md#start-and-stop-a-trace). Configure `Scope(instrumentation:)` once for selected work. Each executed resumable phase gets its own run ID.
+
+### Changed
+
+- [Runs and waits](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/errors.md) propagate application errors directly. `CancellationReason` distinguishes a cancelled reader, explicit cancellation, replacement and scope closure. `Hajime.isCancellation(error)` recognizes both Swift and Hajime cancellation.
+- `await boot.cancel()` waits for owned work to return. A replacement `start()` schedules immediately and waits for teardown before executing its first step. Pending readiness waits follow the replacement. After five seconds of pending teardown, Hajime logs the outstanding steps.
+- [`Background`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/bootstrap.md#give-work-a-readiness-budget) gives a group one shared readiness budget. When it expires, the same work continues. Later failures stop that group, appear in `nonFatalFailures` and emit release warnings.
+
+### Fixed
+
+- Cancelling after readiness revokes readiness. Step progress reports cancellation when the operation returns, so work still cleaning up remains visible.
+- A failing parallel branch cancels siblings waiting on a background budget. A failure observed before release still fails initialization if a trace callback delays reporting.
+- Direct self-waits throw `Hajime.DependencyCycle`. [Tasks that outlive a step](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/bootstrap.md#start-independent-work-outside-a-step) can wait or cancel as external callers after the originating closure returns.
+
+### Migration notes
+
+- Pin `2.0.0-beta.7` and follow the [1.1 migration guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/migration.md#upgrade-from-11). Replace `BootPlan` and `BootStep` with `Plan` and `Step`. Replace `Bootstrap.run()` with `start()` and `waitUntilReady()` for shared initialization or `plan.run()` for caller-owned work.
+- Move `.nonBlocking(after:)` to `Background(waitingUpTo:)`. Replace `BootSignal` and `.waiting(for:)` with `Resumable`. Its result survives restarts. Create a fresh instance for a new request.
+- [Review catch clauses](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/migration.md#update-cancellation-handling) even when they still compile. A standalone `catch is CancellationError` misses Hajime cancellation. Rename `BootInstrumentation` to `Instrumentation`, `measurement.bootstrap` to `measurement.name` and `Bootstrap.Failure` to `Hajime.Failure`.
+
+[Full changelog](https://github.com/mtzaquia/hajime/compare/v1.1.0...v2.0.0-beta.7)
+
 ## 2.0.0-beta.6
 
 Hajime 2.0 lets you run a plan yourself, share it across a session or wait for application readiness, with one way to handle failures and cancellation.
