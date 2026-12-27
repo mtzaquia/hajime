@@ -4,8 +4,8 @@
 
 ## Match the app’s version
 
-- Check `Package.resolved` or the local package checkout before proposing code. The [installation example](README.md#install) pins 2.0.0-beta.3. A requirement starting at 1.1.0 will stay on 1.x.
-- **Unreleased checkout** — [`Scope.run` and cancellation reasons](docs/scope.md#identify-cancellation) require the current source. For [beta.3](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.3#readme), `Scope` owns only resumables, `.cancelled` has no payload, `value` throws `CancellationError` for either cancellation and the direct self-wait error is `Resumable<Input>.DependencyCycle`.
+- Check `Package.resolved` or the local package checkout before proposing code. The [installation example](README.md#install) pins 2.0.0-beta.4. A requirement starting at 1.1.0 will stay on 1.x.
+- [`Scope.run` and cancellation reasons](docs/scope.md#identify-cancellation) require beta.4 or later. For [beta.3](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.3#readme), `Scope` owns only resumables, `.cancelled` has no payload, `value` throws `CancellationError` for either cancellation and the direct self-wait error is `Resumable<Input>.DependencyCycle`.
 - [`Scope`](docs/scope.md), `Resumable.resume(with:)` and `Resumable.State.isTerminal` require beta.3 or later. For [beta.2](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.2#readme), manage attempts in the app, switch on `Result` and inspect `.completed`, `.failed` or `.cancelled`.
 - Beta.2 includes `BootProgress.isNonFatalFailure`, the teardown warning and the fix for inherited self-wait guards. For [beta.1](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.1#readme), use `boot.nonFatalFailures`. The original beta.1 revision `4ce325c` also lacks `Bootstrap.stepCount` and `BootProgress.Phase.isTerminal`.
 - For [1.1.0](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme), use the matching tag's source and guides. [Migration](docs/migration.md) covers `BootPlan`, `BootStep`, `BootSignal`, `.waiting(for:)`, `.nonBlocking()` and `Bootstrap.run()`. They are absent in 2.0.

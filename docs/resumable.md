@@ -287,8 +287,8 @@ Reading `state` in SwiftUI observes the lifecycle without initiating work.
 `.failed` and `.cancelled`. Await cancellation to know when cleanup has finished.
 
 Cancelling a reader throws Swift’s `CancellationError` and removes only its
-own wait, even when it is the last one. In this checkout, cancelling the
-operation instead throws `CancellationReason`. See the
+own wait, even when it is the last one. Cancelling the shared operation
+throws `CancellationReason`. See the
 [migration notes](migration.md#update-cancellation-handling).
 Use `await operation.cancel()` to end the shared operation, unblock readers
 and join any executing plan. Teardown is cooperative. Cancelling an operation

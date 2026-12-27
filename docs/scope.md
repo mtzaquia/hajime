@@ -5,8 +5,9 @@ Keep the scope on the object that owns that lifetime. Use `run` for a plan
 and `begin` for a [resumable](resumable.md) that needs an external callback.
 A bootstrap restart leaves both alone.
 
-> `Scope.run` and cancellation reasons are unreleased. For the published
-> `begin` API, see the [beta.3 guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.3/docs/scope.md).
+> `Scope.run` and cancellation reasons require [2.0.0-beta.4](../README.md#install)
+> or later. See [Update cancellation handling](migration.md#update-cancellation-handling)
+> when upgrading from a previous beta.
 
 ## Run a plan
 

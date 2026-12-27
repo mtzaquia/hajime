@@ -22,8 +22,8 @@ cancel, waits for it to return and throws the failure. Cancelling the caller
 also cancels its execution. This guarantee covers work awaited by the steps.
 An unstructured `Task` that a step creates and leaves running belongs to the app.
 
-When work should continue across callers, [run it in a scope](scope.md#run-a-plan)
-(unreleased). `try await session.run("sync", policy: .reuse) { synchronize }`
+When work should continue across callers, [run it in a scope](scope.md#run-a-plan).
+`try await session.run("sync", policy: .reuse) { synchronize }`
 lets multiple callers await the same pending execution. A fresh call after
 completion starts a new execution.
 

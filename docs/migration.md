@@ -1,13 +1,13 @@
 # Migrating from 1.1.0
 
-Pin [2.0.0-beta.3](../README.md#install) and migrate each coordinator according
+Pin [2.0.0-beta.4](../README.md#install) and migrate each coordinator according
 to who owns its work. Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 handy when maintaining a target that still uses the stable package.
 
 ## Update cancellation handling
 
-These changes apply to the unreleased checkout. For beta.3, use its
-[tagged guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.3/docs/migration.md).
+If you adopted an earlier 2.0 beta, review how your app handles cancellation
+before upgrading to beta.4.
 
 - Replace a self-resuming `Resumable<Void>` used to run a plain plan with
   `try await session.run("refresh", policy: .reuse) { refresh }`. Choose
