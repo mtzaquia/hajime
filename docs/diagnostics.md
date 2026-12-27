@@ -140,7 +140,7 @@ Start with the root interval and inspect its children. Overlapping durations do 
 | Scope | Interval |
 | --- | --- |
 | `.bootstrap` | From the synchronous `start()` request through plan success, failure, or cancellation. |
-| `.plan` | A standalone plan or one phase of a resumable, through completion of its work. |
+| `.plan` | A standalone or scoped plan, or one phase of a resumable, through completion of its work. |
 | `.scheduling` | From `start()` until plan execution can begin, including the previous attempt’s teardown. |
 | `.step` | Execution after conditions pass, including callback waits inside the step. |
 | `.operation` | Only the closure passed to `Step`. |
@@ -153,6 +153,10 @@ same `runID`. The scopes carry the names in that group. For the total declared
 step count, use `interval.stepNames.count` on the root interval. This also
 works at trace start. For a progress view, use
 [`boot.stepCount` and final step phases](progress.md#count-steps-and-identify-final-phases).
+
+A [scoped plan](scope.md#run-a-plan) uses automatic instrumentation with its
+declared name. Reusing an execution shares its intervals. Both Swift
+cancellation and `CancellationReason` produce `.cancelled` timing outcomes.
 
 To instrument a standalone plan, use `try await plan.run(instrumentation: instrumentation)`.
 Each invocation has its own `runID`. Standalone plans have no scheduling or

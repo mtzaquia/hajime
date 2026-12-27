@@ -31,9 +31,11 @@ can now pass readiness immediately. **Open account** enters the same handler.
 
 Enable **Lock account** and tap **Open account**. Unlock to let navigation
 finish. Go back and repeat to check that [each lock uses a new event](../docs/resumable.md#reuse-a-plan-across-locks).
-The session [scope](../docs/scope.md) reuses the pending unlock event if the
-account is locked again. **Restart boot** keeps the lock. **Reset** cancels
-the pending link and the old scope, then leaves a fresh session unlocked.
+While locked, tap **Open account** twice. The second [scoped plan](../docs/scope.md)
+replaces the first. Unlock once and check that the trace records one opening.
+The session scope reuses the pending unlock event. **Restart boot** ends the
+navigation scope and keeps the lock. **Reset** ends both scopes and leaves
+a fresh session unlocked.
 
 To test a restart during unlock, let the first boot finish while **Lock account**
 is enabled and a link is pending. Enable **Simulate a flag load failure**, tap

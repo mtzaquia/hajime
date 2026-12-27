@@ -5,6 +5,12 @@ required initialization. The application owns the coordinator. Keep one
 instance for the lifetime of the services it prepares. Use [a plan](plans.md)
 for independent work that should stop when its caller cancels.
 
+Session restoration can run before boot when its result determines whether
+to sign in or initialize services. See the [launch plan](scope.md#run-a-plan).
+Keep access policy and route waiting in the app. If a navigation resolver
+already queues links through a lock, it can wait on `boot.waitUntilReady()`
+and retain its own queue and unlock rules.
+
 ## Connect a deep link
 
 Start initialization from the app’s launch path. Install the URL handler on a
@@ -42,6 +48,8 @@ struct RootView: View {
         navigation = Task {
           do {
             try await openAccount.run()
+          } catch is CancellationReason {
+            return
           } catch is CancellationError {
             return
           } catch {
@@ -205,6 +213,16 @@ let boot = Bootstrap {
 }
 ```
 
+For a collection of steps, the same builder can declare one group per step.
+
+```swift
+let boot = Bootstrap {
+  for step in [refreshConfiguration, registerPushNotifications, preloadImages] {
+    Background { step }
+  }
+}
+```
+
 Each group above can run concurrently. All three still participate in teardown.
 With a positive budget, an error before release can still fail the entire boot.
 
@@ -223,8 +241,9 @@ With a positive budget, an error before release can still fail the entire boot.
   work to return. A step waiting for a shared resumable relinquishes its wait.
   The resumable’s owner can cancel the operation separately. A step reports `.cancelled` only after it returns.
 
-A thrown `CancellationError` counts as cancellation, including when a shared
-event is cancelled while a step awaits it. Before release this cancels boot.
+Swift’s `CancellationError` and a shared operation’s
+[`CancellationReason`](scope.md#identify-cancellation) both count as cancellation.
+Before release this cancels boot. Readiness waiters receive `CancellationError`.
 After release it ends the group without adding a non-fatal failure.
 
 [Progress](progress.md) reports `.continuing` for active steps at release and

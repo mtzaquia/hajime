@@ -4,6 +4,26 @@ Pin [2.0.0-beta.3](../README.md#install) and migrate each coordinator according
 to who owns its work. Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 handy when maintaining a target that still uses the stable package.
 
+## Update cancellation handling
+
+These changes apply to the unreleased checkout. For beta.3, use its
+[tagged guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.3/docs/migration.md).
+
+- Replace a self-resuming `Resumable<Void>` used to run a plain plan with
+  `try await session.run("refresh", policy: .reuse) { refresh }`. Choose
+  `.replace` if a new request should cancel pending work. A scoped plan and
+  a callback with the same name match separately.
+- At `operation.value` and `scope.run`, catch `CancellationReason` when the
+  shared operation ends and `CancellationError` when the caller leaves.
+  [Handle replacement and sign-out](scope.md#identify-cancellation) before
+  presenting failures. A cancelled reader can leave a live operation behind.
+- Match `case .cancelled(let reason)` on `Resumable.State`, or use
+  `case .cancelled` to ignore the reason. Replace equality checks against a
+  bare `.cancelled` with a pattern or a specific cause such as `.cancelled(.replaced)`.
+  Bootstrap readiness, step progress and timing keep their existing phases.
+- Catch `Hajime.DependencyCycle` in place of `Resumable<Input>.DependencyCycle`.
+  It also covers a scoped plan directly reusing itself.
+
 ## Choose a run owner
 
 In 1.1, cancelling the task that called `boot.run()` also cancelled the

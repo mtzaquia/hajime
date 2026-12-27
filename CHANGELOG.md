@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Run [scoped plans](docs/scope.md#run-a-plan) with `try await scope.run("refresh", policy: .reuse) { refresh }`. The scope owns execution. Concurrent callers can share work or replace it without an external callback.
+
+### Changed
+
+- [Operation cancellation](docs/scope.md#identify-cancellation) throws `CancellationReason` (`.explicit`, `.replaced` or `.scopeEnded`). A resumable keeps that reason in `.cancelled(let reason)`. Cancelling just a reader still throws Swift’s `CancellationError`.
+- Scoped plans and resumables report direct self-waits with `Hajime.DependencyCycle`. See the [migration notes](docs/migration.md#update-cancellation-handling).
+
+### Fixed
+
+- Submitting an already running standalone operation for replacement leaves the current scope member intact.
+
 ## 2.0.0-beta.3
 
 Hajime 2.0 lets callers own a plan, share application readiness and manage callback operations across a session.

@@ -160,8 +160,10 @@ func observeLink(_ link: Resumable<BankConfirmation>, for request: BankRequest) 
     do {
       let confirmation = try await link.value
       pending.complete(request, confirmation)
-    } catch is CancellationError {
+    } catch is CancellationReason {
       pending.invalidate(request)
+    } catch is CancellationError {
+      return  // Only this reader stopped waiting.
     } catch {
       pending.fail(request, error)
     }
@@ -278,17 +280,20 @@ change and enforce access when navigating. See the
 | `.resuming` | The continuation is being built or executed. |
 | `.completed` | All work succeeded. Future readers receive the input. |
 | `.failed(let failure)` | A callback or plan failed. Future readers receive `failure.error`. |
-| `.cancelled` | Readers receive `CancellationError`. Teardown can still be in progress. |
+| `.cancelled(let reason)` | Readers throw the same [`CancellationReason`](scope.md#identify-cancellation). Teardown may still be in progress. |
 
 Reading `state` in SwiftUI observes the lifecycle without initiating work.
 `operation.state.isTerminal` is true for `.completed`,
 `.failed` and `.cancelled`. Await cancellation to know when cleanup has finished.
 
-Cancelling a reader removes only its own wait, even when it is the last one.
+Cancelling a reader throws Swift’s `CancellationError` and removes only its
+own wait, even when it is the last one. In this checkout, cancelling the
+operation instead throws `CancellationReason`. See the
+[migration notes](migration.md#update-cancellation-handling).
 Use `await operation.cancel()` to end the shared operation, unblock readers
 and join any executing plan. Teardown is cooperative. Cancelling an operation
 from one of its own steps only requests cancellation to avoid waiting on itself.
-A direct self-wait throws `Resumable<Input>.DependencyCycle`. The
+A direct self-wait throws `Hajime.DependencyCycle`. The
 [same guard](bootstrap.md#start-independent-work-outside-a-step) applies to
 tasks launched inside a step, condition or continuation builder. It expires
 when that closure returns.

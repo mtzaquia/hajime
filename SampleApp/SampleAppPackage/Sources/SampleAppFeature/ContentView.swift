@@ -291,7 +291,8 @@ private final class BootLab {
     private var attempt: UInt64?
     let access = AccountAccess()
     private var accountPlan: Plan?
-    private var linkTask: Task<Void, Never>?
+    // Navigation ends on an explicit restart. The session's lock survives it.
+    private var navigation = Scope()
     private var resetTask: Task<Void, Never>?
     var showAccount = false
     var restoreSession = true
@@ -305,14 +306,6 @@ private final class BootLab {
         accountPlan = Plan {
             bootstrap.readiness
             access.unlocked
-            Step("open-account") { @MainActor [weak self] in
-                try Task.checkCancellation()
-                guard let self, bootstrap.isReady, !access.isLocked else {
-                    throw CancellationError()
-                }
-                showAccount = true
-                append("Account opened", kind: .completed)
-            }
         }
     }
 
@@ -332,25 +325,38 @@ private final class BootLab {
     }
 
     func openAccount() {
-        linkTask?.cancel()
-        linkTask = Task { [weak self] in
+        Task { [weak self, navigation] in
             await self?.resetTask?.value
-            guard !Task.isCancelled, let plan = self?.accountPlan else { return }
+            guard self?.navigation === navigation, let plan = self?.accountPlan else { return }
             if self?.hasRun == false { self?.startBoot() }
             self?.append("Account link received", kind: .plan)
             do {
-                try await plan.run()
+                try await navigation.run("account-link", policy: .replace) {
+                    plan
+                    Step("open-account") { @MainActor [weak self, weak navigation] in
+                        try Task.checkCancellation()
+                        guard let self, self.navigation === navigation,
+                              bootstrap?.isReady == true, !access.isLocked else {
+                            throw CancellationError()
+                        }
+                        showAccount = true
+                        append("Account opened", kind: .completed)
+                    }
+                }
+            } catch is CancellationReason {
+                return
             } catch is CancellationError {
                 return
             } catch {
+                guard self?.navigation === navigation else { return }
                 self?.append("Account unavailable", kind: .failure)
             }
         }
     }
 
     func run() {
-        // An explicit restart invalidates an earlier link, even while locked.
-        cancelNavigation()
+        let previous = endNavigation()
+        Task { await previous.cancel() }
         startBoot()
     }
 
@@ -391,17 +397,19 @@ private final class BootLab {
         }
     }
 
-    private func cancelNavigation() {
-        linkTask?.cancel()
-        linkTask = nil
+    private func endNavigation() -> Scope {
+        let previous = navigation
+        navigation = Scope()
         showAccount = false
+        return previous
     }
 
     func reset() {
-        cancelNavigation()
+        let previousNavigation = endNavigation()
         let previousSession = access.reset()
         clearTrace()
         resetTask = Task { [weak self, bootstrap] in
+            await previousNavigation.cancel()
             await previousSession.cancel()
             await bootstrap?.cancel()
             self?.resetTask = nil
