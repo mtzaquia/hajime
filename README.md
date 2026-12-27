@@ -32,21 +32,22 @@ try await openAccount.run()
 ## Install
 
 Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
-It has no package dependencies. The latest prerelease is **2.0.0-beta.5**.
-See the [release notes](CHANGELOG.md#200-beta5) for changes since 1.1.0.
+It has no package dependencies. The latest prerelease is **2.0.0-beta.6**.
+See the [release notes](CHANGELOG.md#200-beta6) for changes since 1.1.0.
 For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 or [migrate from 1.1](docs/migration.md).
 
-Beta.5 adds [typed failures](docs/plans.md#declare-a-failure-type) and
-[named plans](docs/scope.md#run-a-plan). When upgrading, [review your catch
-clauses](docs/migration.md#update-cancellation-handling). Existing handlers can
-still compile while missing cancellation or passing a wrapped failure to the app.
+Beta.6 adds [`Hajime.unwrap(_:)`](docs/migration.md#forward-the-original-failure)
+for handlers that expect the original application error. When upgrading,
+[review your catch clauses](docs/migration.md#update-cancellation-handling).
+Existing handlers can still compile while missing cancellation or passing a
+wrapped failure to the app.
 
 Pin the beta in your Swift Package Manager manifest.
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.5"),
+  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.6"),
 ]
 ```
 

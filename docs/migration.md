@@ -1,6 +1,6 @@
 # Migrate to Hajime 2
 
-This guide covers [2.0.0-beta.5](../README.md#install). If you are coming from
+This guide covers [2.0.0-beta.6](../README.md#install). If you are coming from
 1.1, [choose a run owner](#choose-a-run-owner) and review how your
 app [handles execution errors](#update-cancellation-handling). For apps
 pinned to beta.4, use the [previous migration guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.4/docs/migration.md).
@@ -25,7 +25,7 @@ compiles and passes an `ExecutionError` to the handler. A handler that checks
 for an update requirement or a network failure can show a generic message
 instead. Check both first launch and restarts after sign-in or sign-out.
 
-| Previously | Beta.5 |
+| Previously | Beta.5 and later |
 | --- | --- |
 | The underlying application error | `.failed(let underlying)` |
 | `CancellationError` when a caller leaves | `.cancelled(.reader)` |
@@ -40,7 +40,7 @@ See [how to distinguish causes](scope.md#identify-cancellation).
 
 ### Forward the original failure
 
-**Unreleased, after beta.5.** If your handler accepts `any Error`, use
+**In beta.6 and later**, if your handler accepts `any Error`, use
 `Hajime.unwrap(_:)` to remove one outer `.failed` wrapper. It leaves Swift
 errors, cancellation reasons and dependency cycles unchanged.
 
@@ -53,8 +53,8 @@ do {
 }
 ```
 
-**On beta.5**, extract the failure with a switch. This also lets you handle
-dependency cycles separately.
+Use a switch on beta.5 or when you want to handle dependency cycles separately.
+
 Inside a closure such as `Task { … }`, Swift can infer `error` as `any Error`
 even with one throwing call. Give the `do` block an explicit throws type to
 switch exhaustively. Pass only the payload of `.failed` to the app's handler.

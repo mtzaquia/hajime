@@ -1,8 +1,39 @@
 # Changelog
 
-## Unreleased
+## 2.0.0-beta.6
 
-- Use [`Hajime.unwrap(_:)`](docs/migration.md#forward-the-original-failure) to pass the original application failure to an existing error handler. Cancellation and dependency cycles pass through unchanged.
+Hajime 2.0 lets you run a plan yourself, share it across a session or wait for application readiness, with one way to handle failures and cancellation.
+
+### Added
+
+- Give a [plan](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/plans.md) a name and call `try await plan.run()` to wait for all its work. Use `.when` on a step or plan to check a condition on every run.
+- Declare [`Failable<PaymentError>.Plan` or `Failable<PaymentError>.Resumable<Int>`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/plans.md#declare-a-failure-type) to preserve application errors. Pass a throwing function directly to a step, as in `Step("authorize", provider.authorize)`.
+- Pass the original application error to an existing handler with [`Hajime.unwrap(error)`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/migration.md#forward-the-original-failure). It removes one `.failed` wrapper and preserves cancellation and dependency cycles.
+- Submit a plan with `session.run(plan, policy: .reuse)` or a callback operation with `session.begin(request, policy: .replace)`. A [scope](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/scope.md#choose-a-policy) can share pending work, wait for a replaced attempt to finish or run attempts independently. Matching includes the failure type and keeps plans separate from callbacks.
+- Share one [callback result](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/resumable.md) with `Resumable`. The first reader can start a request. A continuation can finish a validated return link after relaunch. Forward a Swift result with `resume(with:)` and check `state.isTerminal` before retrying with a fresh instance.
+- Put [`bootstrap.readiness`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/bootstrap.md#connect-a-deep-link) in a deep-link plan. Distinguish the first start from a restart with `.booting(attempt:)` and use `Bootstrap.ready` for previews.
+- Read `stepCount` for declared steps and `phase.isTerminal` for final outcomes, including skips. Identify [non-fatal failures](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/progress.md#report-non-fatal-failures) during live delivery and replay with `isNonFatalFailure`.
+- Start and stop traces using [`BootInstrumentation.intervals`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/diagnostics.md#start-and-stop-a-trace). If bootstrap teardown takes five seconds, Hajime logs one warning naming the outstanding steps.
+
+### Changed
+
+- Runs and readiness waits throw `ExecutionError`. Switch on `.failed`, `.cancelled` and `.dependencyCycle`. [Cancellation reasons](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/scope.md#identify-cancellation) distinguish a reader leaving, explicit cancellation, replacement and scope closure.
+- `await boot.cancel()` joins owned work. A replacement `start()` schedules immediately and waits for teardown before executing its first step. Pending readiness waits follow the replacement.
+- [`Background`](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/bootstrap.md#give-work-a-readiness-budget) gives a group one shared readiness budget. When it expires, the work continues. Later failures stop that group, appear in `nonFatalFailures` and emit release warnings.
+
+### Fixed
+
+- Cancelling after readiness revokes readiness. Step progress reports cancellation when the operation returns, so work still cleaning up remains visible.
+- A failing parallel branch cancels siblings waiting on a background budget. Slow trace handlers cannot change whether a failure blocks readiness.
+- Direct self-waits report `.dependencyCycle`. [Tasks that outlive a step](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/bootstrap.md#start-independent-work-outside-a-step) can wait or cancel as external callers after the originating closure returns.
+
+### Migration notes
+
+- Pin `2.0.0-beta.6` and follow the [1.1 migration guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/migration.md). Replace `BootPlan` and `BootStep` with `Plan` and `Step`. Use `Step<any Error>` for helpers that return steps with different failure types. Use `start()` and `waitUntilReady()` for shared initialization or `Plan.run()` for caller-owned work.
+- Move `.nonBlocking(after:)` to `Background(waitingUpTo:)`. Replace `BootSignal` and `.waiting(for:)` with `Resumable`. Its outcome survives restarts. Create a fresh instance for a new request.
+- [Review catch clauses](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.6/docs/migration.md#update-cancellation-handling) even when they still compile. Use `error.isCancellation` for typed execution errors and `Hajime.isCancellation(error)` when the error type has been erased. In a task closure, use `do throws(ExecutionError<any Error>)` to switch exhaustively on readiness errors.
+
+[Full changelog](https://github.com/mtzaquia/hajime/compare/v1.1.0...v2.0.0-beta.6)
 
 ## 2.0.0-beta.5
 

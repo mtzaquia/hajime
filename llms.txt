@@ -4,8 +4,8 @@
 
 ## Match the app’s version
 
-- Check `Package.resolved` or the local package checkout before proposing code. The [installation example](README.md#install) pins 2.0.0-beta.5. A requirement starting at 1.1.0 will stay on 1.x.
-- `Hajime.unwrap(error)` is unreleased after beta.5. It removes one outer `.failed` wrapper and preserves cancellation and dependency cycles. For beta.5, extract the failure with a switch.
+- Check `Package.resolved` or the local package checkout before proposing code. The [installation example](README.md#install) pins 2.0.0-beta.6. A requirement starting at 1.1.0 will stay on 1.x.
+- Beta.6 adds [`Hajime.unwrap(error)`](docs/migration.md#forward-the-original-failure). It removes one outer `.failed` wrapper and preserves cancellation and dependency cycles. For beta.5, extract the failure with a switch.
 - Beta.5 introduces [typed failures](docs/plans.md#declare-a-failure-type), `Plan("launch") { … }`, `scope.run(plan, policy:)` and public `name` on plans, bootstraps and resumables. On beta.4 use `let launch = Plan { … }` and `try await app.run("launch", policy: .reuse) { launch }`.
 - [Beta.4](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.4/docs/scope.md) throws original application errors, `CancellationReason` for owner cancellation and `CancellationError` for readers. It has no `Failable` or `ExecutionError`. For [beta.3](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.3#readme), `Scope` owns only resumables, `.cancelled` has no payload, `value` throws `CancellationError` for either cancellation and the direct self-wait error is `Resumable<Input>.DependencyCycle`.
 - [`Scope`](docs/scope.md), `Resumable.resume(with:)` and `Resumable.State.isTerminal` require beta.3 or later. For [beta.2](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.2#readme), manage attempts in the app, switch on `Result` and inspect `.completed`, `.failed` or `.cancelled`.
