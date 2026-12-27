@@ -32,17 +32,21 @@ try await openAccount.run()
 ## Install
 
 Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
-It has no package dependencies. The latest prerelease is **2.0.0-beta.4**.
-See the [release notes](CHANGELOG.md#200-beta4) for changes since 1.1.0.
-When upgrading from a previous beta, [update cancellation handling](docs/migration.md#update-cancellation-handling).
+It has no package dependencies. The latest prerelease is **2.0.0-beta.5**.
+See the [release notes](CHANGELOG.md#200-beta5) for changes since 1.1.0.
 For 1.x, see the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
 or [migrate from 1.1](docs/migration.md).
+
+Beta.5 adds [typed failures](docs/plans.md#declare-a-failure-type) and
+[named plans](docs/scope.md#run-a-plan). When upgrading, [review your catch
+clauses](docs/migration.md#update-cancellation-handling). Existing handlers can
+still compile while missing cancellation.
 
 Pin the beta in your Swift Package Manager manifest.
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.4"),
+  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.5"),
 ]
 ```
 
@@ -94,7 +98,7 @@ background work. Use `await boot.cancel()` to stop and join the current attempt.
 
 ## Documentation
 
-- [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and local error handling.
+- [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and [typed failures](docs/plans.md#declare-a-failure-type).
 - [Coordinate initialization](docs/bootstrap.md), route deep links and give background work a readiness budget.
 - [Resume from a callback](docs/resumable.md) for [push token availability](docs/resumable.md#start-a-request-on-first-use), bank linking or repeated unlocks.
 - [Own work for a session](docs/scope.md) to coordinate launch, replace a refresh or share a pending authorization prompt.
