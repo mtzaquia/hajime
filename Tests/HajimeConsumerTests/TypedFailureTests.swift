@@ -33,6 +33,54 @@ private struct Provider: Sendable {
 
 @Suite("Typed execution through the public module", .timeLimit(.minutes(1)))
 struct TypedFailureTests {
+    @Test("An app handler receives the current launch failure after every restart")
+    @MainActor
+    func launchFailure() async {
+        enum LaunchError: Error { case updateRequired, offline }
+        var problem = LaunchError.updateRequired
+        let boot = Bootstrap {
+            Step("restore") { @MainActor in throw problem }
+        }
+
+        for expected in [LaunchError.updateRequired, .offline, .updateRequired] {
+            problem = expected
+            boot.start()
+            let presented = await Task { () -> LaunchError? in
+                do {
+                    try await boot.waitUntilReady()
+                    return nil
+                } catch {
+                    return Hajime.unwrap(error) as? LaunchError
+                }
+            }.value
+            #expect(presented == expected)
+        }
+        await boot.cancel()
+    }
+
+    @Test("Unwrapping preserves error identity and removes only one failure wrapper")
+    func unwrapFailure() {
+        final class Problem: Error {}
+        let original = Problem()
+        let typed = ExecutionError<Problem>.failed(original)
+        let erased: any Error = typed
+        #expect(Hajime.unwrap(erased) as? Problem === original)
+        #expect(Hajime.unwrap(original) as? Problem === original)
+        let nested = ExecutionError<any Error>.failed(typed)
+        #expect(Hajime.unwrap(nested) is ExecutionError<Problem>)
+    }
+
+    @Test("Unwrapping preserves Swift cancellation, Hajime reasons and dependency cycles")
+    func unwrapControlErrors() {
+        #expect(Hajime.unwrap(CancellationError()) is CancellationError)
+        for reason in [CancellationReason.reader, .explicit, .replaced, .scopeEnded] {
+            let error = ExecutionError<PaymentError>.cancelled(reason)
+            #expect(Hajime.unwrap(error) as? ExecutionError<PaymentError> == error)
+        }
+        let cycle = ExecutionError<Never>.dependencyCycle
+        #expect(Hajime.unwrap(cycle) as? ExecutionError<Never> == cycle)
+    }
+
     @Test("A scoped plan preserves the domain through composition and function references")
     func composition() async throws {
         let session = Scope()

@@ -45,6 +45,18 @@ public enum ExecutionError<Failure: Error>: Error {
 extension ExecutionError: Equatable where Failure: Equatable {}
 
 extension Hajime {
+    /// Returns the application error carried by ``ExecutionError/failed(_:)``.
+    ///
+    /// Use this when forwarding a caught error to an existing application
+    /// handler. It removes one failure wrapper, even after type erasure.
+    /// Cancellation, dependency cycles and other errors pass through unchanged.
+    public static func unwrap(_ error: any Error) -> any Error {
+        guard let issue = error as? any ExecutionIssue, case .failed(let failure) = issue.erased else {
+            return error
+        }
+        return failure
+    }
+
     /// Recognizes Swift cancellation and any specialization of ``ExecutionError/cancelled(_:)``.
     ///
     /// Use this when a surrounding `do` block or task has erased the error type.
@@ -104,10 +116,5 @@ extension Error {
     var isDependencyCycle: Bool {
         if case .dependencyCycle = (self as? any ExecutionIssue)?.erased { return true }
         return false
-    }
-
-    var diagnosticError: any Error {
-        guard let issue = self as? any ExecutionIssue, case .failed(let failure) = issue.erased else { return self }
-        return failure
     }
 }

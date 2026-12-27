@@ -101,7 +101,7 @@ extension Failable {
                 timing.finish(.success(()))
             } catch {
                 let failure: ExecutionError<Failure> = Task.isCancelled ? .cancelled(.reader) : .init(catching: error)
-                timing.finish(.failure(failure.diagnosticError))
+                timing.finish(.failure(Hajime.unwrap(failure)))
                 throw failure
             }
         }

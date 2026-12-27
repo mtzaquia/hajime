@@ -39,7 +39,7 @@ public enum Hajime {
         public let errorType: String
 
         init(_ error: any Error) {
-            self.error = error.diagnosticError
+            self.error = Hajime.unwrap(error)
             errorType = hajimeErrorType(error)
         }
     }
@@ -232,7 +232,7 @@ extension TaskPriority {
 
 func hajimeErrorType(_ error: any Error) -> String {
     if error.isDependencyCycle { return "DependencyCycle" }
-    return String(describing: type(of: error.diagnosticError))
+    return String(describing: type(of: Hajime.unwrap(error)))
 }
 
 private extension Duration {
