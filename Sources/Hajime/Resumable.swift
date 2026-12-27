@@ -113,12 +113,18 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     private let lock: OSAllocatedUnfairLock<Storage>
     private let registrar = ObservationRegistrar()
 
-    private init(_ name: String, initial: Plan?, continuation: Continuation?) {
+    private init(_ name: String, initial: Plan?, continuation: Continuation?, response: Outcome? = nil) {
         self.name = name
         lock = OSAllocatedUnfairLock(initialState: Storage(
             state: initial == nil ? .awaitingResume : .idle,
-            initial: initial, continuation: continuation
+            initial: initial, continuation: continuation, response: response
         ))
+    }
+
+    // A plain scoped plan has no external dependency. Its only prerequisite
+    // for success is the return of its initial work.
+    convenience init(_ name: String, plan: Plan) where Input == Void {
+        self.init(name, initial: plan, continuation: nil, response: .success(()))
     }
 
     /// Creates a shared callback value without an initial or continuation plan.

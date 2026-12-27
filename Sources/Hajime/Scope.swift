@@ -23,7 +23,7 @@
 import Foundation
 import os
 
-/// Owns related callback operations until they finish or the scope is cancelled.
+/// Owns related plans and callback operations until they finish or the scope closes.
 ///
 /// Keep one scope for the lifetime of a session or feature. Beginning an
 /// operation schedules its initial work without requiring a reader. Standalone
@@ -32,7 +32,8 @@ import os
 /// ``cancel()`` closes the scope permanently. Releasing it also requests
 /// cancellation. Await cancellation before disposing shared resources.
 public final class Scope: Sendable {
-    /// How to handle another operation with the same name and input type.
+    /// How to handle a matching operation. Plans match by name. Resumables
+    /// match by name and input type, separately from plans.
     public enum Policy: Sendable {
         /// Run separately. Independent operations never participate in matching.
         case independent
@@ -42,9 +43,9 @@ public final class Scope: Sendable {
         case reuse
     }
 
-    private struct Key: Hashable {
-        let name: String
-        let type: ObjectIdentifier
+    private enum Key: Hashable {
+        case plan(String)
+        case callback(String, ObjectIdentifier)
     }
 
     private struct Storage {
@@ -59,6 +60,32 @@ public final class Scope: Sendable {
     public init() {}
 
     deinit { _ = close() }
+
+    /// Runs a plan owned by this scope and waits for its outcome.
+    ///
+    /// The builder declares work on the caller's actor. Put side effects in
+    /// steps because reuse may select an existing plan. Cancellation of one
+    /// caller only ends its wait. Replacement cancels the previous plan and
+    /// waits for its work to return before starting the new plan.
+    ///
+    /// - Parameters:
+    ///   - name: A stable name without user data, used for matching and timing.
+    ///   - policy: Whether to run independently, replace a match or reuse one.
+    ///   - content: Steps or an existing plan to execute.
+    /// - Throws: The plan error, `CancellationError` if the caller stops waiting,
+    ///   ``CancellationReason`` if work is cancelled, or ``Hajime/DependencyCycle``
+    ///   if a plan tries to reuse itself.
+    public nonisolated(nonsending) func run(
+        _ name: String, policy: Policy = .independent,
+        @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
+    ) async throws {
+        try Task.checkCancellation()
+        let plan = Plan(content)
+        try Task.checkCancellation()
+        let operation = Resumable<Void>(name, plan: plan)
+        let selected = select(operation, policy: policy, matching: .plan(name))
+        try await selected.value
+    }
 
     /// Binds an operation to this scope and schedules its initial plan.
     ///
@@ -77,10 +104,14 @@ public final class Scope: Sendable {
     public func begin<Input: Sendable>(
         _ operation: Resumable<Input>, policy: Policy = .independent
     ) -> Resumable<Input> {
+        select(operation, policy: policy, matching: .callback(operation.name, ObjectIdentifier(Input.self)))
+    }
+
+    private func select<Input>(
+        _ operation: Resumable<Input>, policy: Policy, matching match: Key
+    ) -> Resumable<Input> {
         let id = operation.id
-        let key = policy == .independent ? nil : Key(
-            name: operation.name, type: ObjectIdentifier(Resumable<Input>.self)
-        )
+        let key = policy == .independent ? nil : match
         let (selected, publish) = lock.withLock { storage -> (Resumable<Input>, (@Sendable () -> Void)?) in
             guard !storage.closed else {
                 let rejection = operation.prepareCancellation(.scopeEnded, onlyIfBindable: true)
@@ -125,6 +156,13 @@ public final class Scope: Sendable {
         }
         for cancellation in cancellations.values { cancellation.deliver() }
         return cancellations
+    }
+
+    func waiterCount(forPlan name: String) -> Int {
+        lock.withLock { storage in
+            guard let id = storage.current[.plan(name)] else { return 0 }
+            return (storage.members[id] as? Resumable<Void>)?.pendingWaiterCount ?? 0
+        }
     }
 
     private func remove(_ id: UUID, key: Key?) {

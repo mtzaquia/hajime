@@ -64,6 +64,33 @@ struct ScopeConsumerTests {
         await session.cancel()
     }
 
+    @Test("A launch can restore the session before choosing how to initialize")
+    @MainActor
+    func launch() async throws {
+        let lifecycle = Scope()
+        let boot = Bootstrap {}
+        var restored = false
+        var signedIn = false
+        let restore = Plan {
+            Step("restore") { @MainActor in restored = true }
+        }
+        try await lifecycle.run("launch", policy: .reuse) {
+            restore
+            Step("sign-in") { @MainActor in signedIn = true }
+                .when { @MainActor in !restored }
+            Step("boot") {
+                boot.start()
+                try await boot.waitUntilReady()
+            }
+        }
+        #expect(restored)
+        #expect(!signedIn)
+        #expect(boot.isReady)
+        await lifecycle.cancel()
+        #expect(boot.isReady)
+        await boot.cancel()
+    }
+
     @Test("Consumers can distinguish a cancelled reader, replacement and sign-out")
     func cancellationReason() async throws {
         let session = Scope()
@@ -83,6 +110,9 @@ struct ScopeConsumerTests {
         }
         #expect(reason == .replaced)
         #expect(first.state != second.state)
+        await #expect(throws: CancellationReason.scopeEnded) {
+            try await session.run("foreground", policy: .reuse) {}
+        }
     }
 
     @Test("An independent operation belongs to the session across bootstrap restarts")
