@@ -108,7 +108,9 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         }
     }
 
-    let name: String
+    /// The stable name used for scope matching and timing both phases.
+    public let name: String
+
     let id = UUID()
     private let lock: OSAllocatedUnfairLock<Storage>
     private let registrar = ObservationRegistrar()
@@ -123,8 +125,8 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
 
     // A plain scoped plan has no external dependency. Its only prerequisite
     // for success is the return of its initial work.
-    convenience init(_ name: String, plan: Plan) where Input == Void {
-        self.init(name, initial: plan, continuation: nil, response: .success(()))
+    convenience init(plan: Plan) where Input == Void {
+        self.init(plan.name, initial: plan, continuation: nil, response: .success(()))
     }
 
     /// Creates a shared callback value without an initial or continuation plan.
@@ -140,7 +142,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         _ name: String,
         @PlanBuilder<Plan> _ initial: () -> PlanBuilder<Plan>
     ) {
-        self.init(name, initial: Plan(initial), continuation: nil)
+        self.init(name, initial: Plan(name, initial), continuation: nil)
     }
 
     /// Creates an operation already awaiting input, for example when restoring
@@ -150,7 +152,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         @PlanBuilder<Plan> resume: @isolated(any) @escaping @Sendable (Input) -> PlanBuilder<Plan>
     ) {
         self.init(name, initial: nil) { input in
-            await Plan(built: resume(input))
+            await Plan(name, built: resume(input))
         }
     }
 
@@ -161,8 +163,8 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         @PlanBuilder<Plan> _ initial: () -> PlanBuilder<Plan>,
         @PlanBuilder<Plan> resume: @isolated(any) @escaping @Sendable (Input) -> PlanBuilder<Plan>
     ) {
-        self.init(name, initial: Plan(initial)) { input in
-            await Plan(built: resume(input))
+        self.init(name, initial: Plan(name, initial)) { input in
+            await Plan(name, built: resume(input))
         }
     }
 
@@ -299,7 +301,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
                 guard isPending else { throw CancellationError() }
                 try Task.checkCancellation()
                 if let plan = await ExecutionOwner.scoped(build) {
-                    try await plan.run(named: name, instrumentation: .automatic)
+                    try await plan.run()
                 }
                 finished(error: nil)
             } catch {

@@ -32,8 +32,9 @@ import os
 /// ``cancel()`` closes the scope permanently. Releasing it also requests
 /// cancellation. Await cancellation before disposing shared resources.
 public final class Scope: Sendable {
-    /// How to handle a matching operation. Plans match by name. Resumables
-    /// match by name and input type, separately from plans.
+    /// How to handle a matching operation. Plans match by explicit name or,
+    /// when unnamed, by the original declaration. Resumables match separately
+    /// by name and input type.
     public enum Policy: Sendable {
         /// Run separately. Independent operations never participate in matching.
         case independent
@@ -44,7 +45,7 @@ public final class Scope: Sendable {
     }
 
     private enum Key: Hashable {
-        case plan(String)
+        case plan(Plan.Identity)
         case callback(String, ObjectIdentifier)
     }
 
@@ -80,10 +81,27 @@ public final class Scope: Sendable {
         @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
     ) async throws {
         try Task.checkCancellation()
-        let plan = Plan(content)
+        try await run(Plan(name, content), policy: policy)
+    }
+
+    /// Submits an existing plan to this scope and waits for the selected execution.
+    ///
+    /// An explicit name matches other plans with that name, including inline
+    /// declarations. An unnamed plan matches only copies of itself. Cancelling
+    /// a caller ends its wait while the scope continues to own the work.
+    ///
+    /// - Parameters:
+    ///   - plan: The plan to run without rebuilding its declarations.
+    ///   - policy: Whether to run independently, replace a match or reuse one.
+    /// - Throws: The plan error, `CancellationError` if the caller stops waiting,
+    ///   ``CancellationReason`` if work is cancelled, or ``Hajime/DependencyCycle``
+    ///   if a plan tries to reuse itself.
+    public nonisolated(nonsending) func run(
+        _ plan: Plan, policy: Policy = .independent
+    ) async throws {
         try Task.checkCancellation()
-        let operation = Resumable<Void>(name, plan: plan)
-        let selected = select(operation, policy: policy, matching: .plan(name))
+        let operation = Resumable<Void>(plan: plan)
+        let selected = select(operation, policy: policy, matching: .plan(plan.identity))
         try await selected.value
     }
 
@@ -160,7 +178,7 @@ public final class Scope: Sendable {
 
     func waiterCount(forPlan name: String) -> Int {
         lock.withLock { storage in
-            guard let id = storage.current[.plan(name)] else { return 0 }
+            guard let id = storage.current[.plan(.named(name))] else { return 0 }
             return (storage.members[id] as? Resumable<Void>)?.pendingWaiterCount ?? 0
         }
     }

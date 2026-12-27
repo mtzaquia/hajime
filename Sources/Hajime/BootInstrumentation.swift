@@ -79,7 +79,7 @@ public struct BootInstrumentation: Sendable {
             case releasedReadiness
         }
 
-        /// The coordinator or operation name, or `"plan"` for a standalone plan.
+        /// The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`.
         public let bootstrap: String
 
         /// An opaque identifier shared by measurements from one execution.
@@ -105,7 +105,7 @@ public struct BootInstrumentation: Sendable {
 
     /// Metadata available when a measured interval begins.
     public struct Interval: Sendable {
-        /// The coordinator or operation name, or `"plan"` for a standalone plan.
+        /// The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`.
         public let bootstrap: String
         /// The identifier shared by all intervals in this attempt.
         public let runID: UUID

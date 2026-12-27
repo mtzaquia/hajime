@@ -34,6 +34,7 @@ struct ScopeConsumerTests {
         let payment = Resumable<Int>("payment") {
             Step("present") { opened.resume() }
         }
+        #expect(payment.name == "payment")
         session.begin(payment, policy: .replace)
         try await opened.value
         #expect(!payment.state.isTerminal)
@@ -68,13 +69,13 @@ struct ScopeConsumerTests {
     @MainActor
     func launch() async throws {
         let lifecycle = Scope()
-        let boot = Bootstrap {}
+        let boot = Bootstrap("services") {}
         var restored = false
         var signedIn = false
         let restore = Plan {
             Step("restore") { @MainActor in restored = true }
         }
-        try await lifecycle.run("launch", policy: .reuse) {
+        let launch = Plan("launch") {
             restore
             Step("sign-in") { @MainActor in signedIn = true }
                 .when { @MainActor in !restored }
@@ -83,6 +84,9 @@ struct ScopeConsumerTests {
                 try await boot.waitUntilReady()
             }
         }
+        #expect(launch.name == "launch")
+        #expect(boot.name == "services")
+        try await lifecycle.run(launch, policy: .reuse)
         #expect(restored)
         #expect(!signedIn)
         #expect(boot.isReady)

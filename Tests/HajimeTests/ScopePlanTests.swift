@@ -45,11 +45,10 @@ struct ScopePlanTests {
         try await started.value
         launch.cancel()
         await #expect(throws: CancellationError.self) { try await launch.value }
-        let survivor = Task {
-            try await scope.run("launch", policy: .reuse) {
-                Step("unexpected") { Issue.record("Reused work started again") }
-            }
+        let candidate = Plan("launch") {
+            Step("unexpected") { Issue.record("Reused work started again") }
         }
+        let survivor = Task { try await scope.run(candidate, policy: .reuse) }
         // The reused caller must have selected the plan before we release it.
         let deadline = TestDeadline("missing survivor")
         while scope.waiterCount(forPlan: "launch") != 1 {
@@ -59,6 +58,33 @@ struct ScopePlanTests {
         finish.resume()
         await #expect(throws: Problem.unavailable) { try await survivor.value }
         try await scope.run("launch", policy: .reuse) {}
+        await scope.cancel()
+    }
+
+    @Test("Unnamed plans match their copies but never another declaration or the default label")
+    func unnamedPlanIdentity() async throws {
+        let scope = Scope()
+        let started = Resumable<Void>("started")
+        let finish = Resumable<Void>("finish")
+        let plan = Plan {
+            Step("hold") {
+                started.resume()
+                try await finish.value
+            }
+        }
+        let first = Task { try await scope.run(plan, policy: .reuse) }
+        try await started.value
+        let deadline = TestDeadline("missing unnamed plan")
+        while finish.pendingWaiterCount != 1 {
+            try deadline.check()
+            await Task.yield()
+        }
+        try await scope.run(Plan {}, policy: .replace)
+        try await scope.run("plan", policy: .replace) {}
+        #expect(finish.pendingWaiterCount == 1)
+        try await scope.run(plan.when { false }, policy: .replace)
+        finish.resume()
+        await #expect(throws: CancellationReason.replaced) { try await first.value }
         await scope.cancel()
     }
 
@@ -127,11 +153,10 @@ struct ScopePlanTests {
             }
         }
         await #expect(throws: CancellationReason.replaced) { try await first.value }
-        let last = Task {
-            try await scope.run("sync", policy: .replace) {
-                Step("finish") { #expect(returned.state == .completed) }
-            }
+        let sync = Plan("sync") {
+            Step("finish") { #expect(returned.state == .completed) }
         }
+        let last = Task { try await scope.run(sync, policy: .replace) }
         await #expect(throws: CancellationReason.replaced) { try await middle.value }
         release.resume()
         try await last.value

@@ -115,6 +115,23 @@ private final class TraceHandle: Sendable {
 
 @Suite("Boot instrumentation")
 struct BootInstrumentationTests {
+    @Test("Timing uses the enclosing plan name and leaves nested step names intact")
+    func planNames() async throws {
+        let recorder = MeasurementRecorder()
+        let nested = Plan("nested") { Step("persist") {} }
+        let outer = Plan("refresh") { nested }.when { true }
+        try await outer.run(instrumentation: .measurements(recorder.record))
+        let measurements = recorder.measurements
+        #expect(measurements.contains { $0.scope == .plan })
+        #expect(measurements.allSatisfy { $0.bootstrap == "refresh" })
+        #expect(measurements.first?.stepNames == ["persist"])
+
+        let unnamed = Plan {}
+        try await unnamed.run(instrumentation: .measurements(recorder.record))
+        #expect(recorder.measurements.last?.bootstrap == "plan")
+        #expect(Bootstrap.ready.name == "application")
+    }
+
     @Test("Completed root and scheduling traces release their captures before background teardown")
     func releasesCompletedTraces() async throws {
         let releases = OSAllocatedUnfairLock(initialState: 0)

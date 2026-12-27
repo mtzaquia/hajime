@@ -20,21 +20,45 @@
 //  SOFTWARE.
 //
 
+import Foundation
+
 /// A reusable sequence of asynchronous operations.
 ///
 /// Each call to ``run(instrumentation:)`` owns a separate execution and
 /// awaits all its work. Embed the sequence in a ``Bootstrap`` to include
 /// it in shared initialization.
 public struct Plan: Sendable {
+    // Copies of an unnamed plan can share work without matching every
+    // other plan that happens to use the default diagnostic label.
+    enum Identity: Hashable, Sendable {
+        case named(String)
+        case anonymous(UUID)
+    }
+
+    let identity: Identity
     fileprivate let nodes: [PlanNode]
     private var conditions = Conditions()
 
-    /// Builds the declarations once. Use ``when(_:)`` for per-run decisions.
-    public init(@PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>) {
-        nodes = content().nodes
+    /// The public timing label, defaulting to `"plan"` for unnamed plans.
+    public var name: String {
+        switch identity {
+        case .named(let name): name
+        case .anonymous: "plan"
+        }
     }
 
-    init(built: PlanBuilder<Plan>) {
+    /// Builds the declarations once. Use ``when(_:)`` for per-run decisions.
+    ///
+    /// - Parameters:
+    ///   - name: A stable name without user data for timing and scope matching.
+    ///     Omit it to match only copies of this plan within a scope.
+    ///   - content: The declarations to execute on each run.
+    public init(_ name: String? = nil, @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>) {
+        self.init(name, built: content())
+    }
+
+    init(_ name: String?, built: PlanBuilder<Plan>) {
+        identity = name.map(Identity.named) ?? .anonymous(UUID())
         nodes = built.nodes
     }
 
@@ -60,10 +84,6 @@ public struct Plan: Sendable {
     /// - Throws: The first unhandled failure or `CancellationError` if the
     ///   calling task is cancelled.
     public func run(instrumentation: BootInstrumentation = .automatic) async throws {
-        try await run(named: "plan", instrumentation: instrumentation)
-    }
-
-    func run(named name: String, instrumentation: BootInstrumentation) async throws {
         try Task.checkCancellation()
         let timing = BootRunInstrumentation(
             bootstrap: name, attempt: 1, configuration: instrumentation,

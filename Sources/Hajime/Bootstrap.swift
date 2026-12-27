@@ -103,12 +103,14 @@ public final class Bootstrap: Observable, Sendable {
 
     private let plan: PlanNode
     private let stepNames: [String]
-    private let name: String
     private let instrumentation: BootInstrumentation
     private let ownerID = UUID()
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
     private let feed = BootProgressFeed()
     private let registrar = ObservationRegistrar()
+
+    /// The diagnostic name shared by every attempt. Defaults to `"application"`.
+    public let name: String
 
     /// A fresh, already-ready coordinator for previews or tests.
     ///
