@@ -163,7 +163,7 @@ public struct ContentView: View {
             CardHeading(
                 number: "03",
                 title: "Inspect performance",
-                detail: "These intervals come from BootInstrumentation, the same release-safe stream available to Instruments and telemetry."
+                detail: "These intervals come from Instrumentation, the same release-safe stream available to Instruments and telemetry."
             )
 
             if lab.measurements.isEmpty {
@@ -218,7 +218,7 @@ private final class AccountAccess {
     private var gate: Resumable<Void>?
     var isLocked: Bool { gate != nil }
 
-    var unlocked: Step<any Error> {
+    var unlocked: Step {
         Step("unlock") { @MainActor in
             while let gate = self.gate { try await gate.value }
         }
@@ -281,7 +281,7 @@ private final class BootLab {
         ),
     ]
     private(set) var events: [LabEvent] = []
-    private(set) var measurements: [BootInstrumentation.Measurement] = []
+    private(set) var measurements: [Instrumentation.Measurement] = []
     private(set) var hasRun = false
 
     private var startedAt: ContinuousClock.Instant?
@@ -382,11 +382,12 @@ private final class BootLab {
 
             do {
                 try await bootstrap.waitUntilReady()
-                try Task.checkCancellation()
+                guard !Task.isCancelled else { return }
                 append("App ready", kind: .plan)
             } catch {
+                guard !Task.isCancelled else { return }
                 if !Hajime.isCancellation(error) {
-                    let flagsUnavailable = Hajime.unwrap(error) as? DemoError == .flagsUnavailable
+                    let flagsUnavailable = error as? DemoError == .flagsUnavailable
                     append(flagsUnavailable ? "Feature flags unavailable" : "Initialization failed", kind: .failure)
                 }
             }
@@ -403,6 +404,7 @@ private final class BootLab {
     }
 
     func reset() {
+        guard resetTask == nil else { return }
         let previousNavigation = endNavigation()
         let previousSession = access.reset()
         clearTrace()
@@ -508,7 +510,7 @@ private final class BootLab {
         append(message, kind: kind)
     }
 
-    private func record(_ measurement: BootInstrumentation.Measurement) {
+    private func record(_ measurement: Instrumentation.Measurement) {
         guard hasRun, measurement.attempt == attempt else { return }
         measurements.append(measurement)
         measurements.sort { $0.startOffset < $1.startOffset }
@@ -526,7 +528,7 @@ private final class BootLab {
     }
 }
 
-private extension BootInstrumentation.Measurement {
+private extension Instrumentation.Measurement {
     var scopeTitle: String {
         switch scope {
         case .bootstrap: "Complete boot"
