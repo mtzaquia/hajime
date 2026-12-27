@@ -91,9 +91,10 @@ Releasing the `Bootstrap` requests cancellation. Progress ends after the last
 step returns.
 
 The stream is nonthrowing. A step failure appears as
-`BootProgress.Phase.failed`, carrying a `Bootstrap.Failure`. A contained
-failure leaves the overall state alone. Use `waitUntilReady()` when subsequent
-work must suspend for readiness and receive the original error through `throw`.
+`BootProgress.Phase.failed`, carrying a `Hajime.Failure`. A contained
+failure leaves the overall state alone. For dependent work, await
+`boot.waitUntilReady()`. A failed attempt [throws its original error](errors.md).
+Inspect `failure.error` on the step for the application error.
 
 ## Report non-fatal failures
 

@@ -4,6 +4,11 @@ Use Instruments to see which steps delay readiness. To send timings to your
 own telemetry service, forward completed measurements or start and stop a
 trace as each operation runs.
 
+Use `Instrumentation` on `Bootstrap` or pass it to `plan.run(instrumentation:)`.
+Use [`Scope(instrumentation:)`](#trace-a-scope) for session work. Each interval
+and its measurement share the enclosing execution’s `name` and `runID`.
+For an individual step’s name, match `.step(let name, _)` on `scope`.
+
 ## Profile a release boot
 
 Give each coordinator a stable name and profile the app with Instruments.
@@ -29,17 +34,52 @@ No instrumentation declarations belong inside the plan. Hajime emits
 `Performance` in both debug and release builds. Start an Instruments recording
 before launch to capture the complete request-to-readiness interval.
 
-The [push availability example](resumable.md#start-a-request-on-first-use)
-produces two step timings. `push-available` measures this attempt's wait,
-including time between registration attempts. `associate-device` measures
-the subsequent server request. An initial or continuation plan runs with
-automatic instrumentation under the resumable’s name and its own run ID.
-The bootstrap’s custom handler sees the wait and association, while the
-resumable's internal `register` step has its own trace.
+In the [push availability example](resumable.md#start-a-request-on-first-use),
+the bootstrap measures the `push-available` wait and the `associate-device`
+request. The wait can span multiple registration attempts. The standalone
+resumable traces its `register` step separately with automatic instrumentation
+and its own run ID.
+
+## Trace a scope
+
+Set the timing configuration once on the [owner](scope.md). It applies to
+inline submissions, existing plans and both phases of a scoped resumable.
+
+```swift
+import Hajime
+
+let session = Scope(instrumentation: .measurements { measurement in
+  guard measurement.scope == .plan else { return }
+  print(measurement.name, measurement.runID, measurement.outcome)
+})
+
+let refresh = Plan("refresh") { Step("load") {} }
+try await session.run(refresh)
+
+let authorization = session.begin(Resumable<Void>("authorization") {
+  Step("present") {}
+} resume: { _ in
+  Step("finish") {}
+}, policy: .reuse)
+authorization.resume()
+try await authorization.value
+await session.cancel()
+```
+
+This emits three plan measurements. The two authorization phases have
+the same name and distinct run IDs. If the reply arrives after the initial
+plan finishes, neither measurement includes the wait between phases.
+A callback without either plan has no intervals of its own. Measure a step
+awaiting that callback to include the wait.
+
+Reusing a pending operation adds no trace. A replacement gets a fresh run
+after its predecessor returns. Unused candidates, rejected work and
+independently owned bootstraps do not inherit the handler. Standalone
+resumables and scopes created with `Scope()` use `.automatic`.
 
 ## Forward completed intervals
 
-Use `BootInstrumentation.measurements(_:)` when another observability system
+Use `Instrumentation.measurements(_:)` when another observability system
 needs a duration and outcome.
 
 ```swift
@@ -70,7 +110,7 @@ closure for each interval you track. This keeps simultaneous steps with
 identical names paired correctly.
 
 ```swift
-let instrumentation = BootInstrumentation.intervals { interval in
+let instrumentation = Instrumentation.intervals { interval in
   guard case .step(let name, _) = interval.scope else { return nil }
   let trace = telemetry.startTrace(name: name)
   return { measurement in
@@ -92,6 +132,10 @@ conformance alone gives no access to main actor state. If the tracer requires
 the main actor, keep the trace inside an actor-isolated operation. Scheduling
 separate tasks for start and stop can shift timestamps or reorder the calls.
 
+Tasks started by a timing callback can wait for the observed work or join
+its cancellation. They run independently of the [self-wait guard](bootstrap.md#start-independent-work-outside-a-step).
+Return from the callback promptly so the measured work can continue.
+
 Step conditions run before `.step` and `.operation` intervals begin. Slow
 conditions can explain gaps between steps in a root trace. Skipped steps
 emit [progress](progress.md) only. A zero-duration interval would count
@@ -106,7 +150,7 @@ counter once for each `.step` interval. Group by `runID` so a retiring run
 cannot add to the next attempt's count.
 
 ```swift
-let instrumentation = BootInstrumentation.intervals { interval in
+let instrumentation = Instrumentation.intervals { interval in
   if case .step = interval.scope {
     telemetry.incrementTaskCount(for: interval.runID)
   }
@@ -122,11 +166,11 @@ service. A failed or cancelled run may never reach some declarations.
 
 ## Interpret a measurement
 
-Use `BootInstrumentation.Measurement` to relate work to a single execution.
+Use `Instrumentation.Measurement` to relate work to a single execution.
 
 | Field | Meaning |
 | --- | --- |
-| `bootstrap` | The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`. |
+| `name` | The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`. |
 | `runID` | An opaque identifier shared by every interval from one execution. |
 | `attempt` | The one-based start number for a coordinator. Independent plan runs each use 1. |
 | `stepNames` | The declaration order for the full execution, including duplicates and skipped steps. |
@@ -154,9 +198,10 @@ step count, use `interval.stepNames.count` on the root interval. This also
 works at trace start. For a progress view, use
 [`boot.stepCount` and final step phases](progress.md#count-steps-and-identify-final-phases).
 
-A [scoped plan](scope.md#run-a-plan) uses automatic instrumentation with its
-declared name. Reusing an execution shares its intervals. Both Swift
-cancellation and `ExecutionError.cancelled` produce `.cancelled` timing outcomes.
+Swift cancellation and `CancellationReason` both produce `.cancelled` timing
+outcomes. Each interval reports its own outcome. For example, if one parallel
+step fails and the owner cancels during sibling cleanup, the failed step keeps
+`.failed(errorType:)`. The parallel group and enclosing run report `.cancelled`.
 
 To instrument a standalone plan, use `try await plan.run(instrumentation: instrumentation)`.
 Each invocation has its own `runID` and uses `plan.name` for the timing label.
@@ -214,7 +259,7 @@ place. The next attempt must wait until the old work releases its resources.
 
 ## Keep diagnostic data safe
 
-Bootstrap, step and resumable names are public metadata. Use stable labels
+Bootstrap, plan, step and resumable names are public metadata. Use stable labels
 such as `"restore-session"`. Keep tokens, account IDs, URLs and request
 parameters out of names. Hajime's measurements and signposts omit callback
 values and use only the concrete error type. Apply your own redaction when

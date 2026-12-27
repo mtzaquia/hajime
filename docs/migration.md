@@ -1,99 +1,45 @@
 # Migrate to Hajime 2
 
-This guide covers [2.0.0-beta.6](../README.md#install). If you are coming from
-1.1, [choose a run owner](#choose-a-run-owner) and review how your
-app [handles execution errors](#update-cancellation-handling). For apps
-pinned to beta.4, use the [previous migration guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.4/docs/migration.md).
+Check `Package.resolved` before changing call sites. Pin
+[2.0.0-beta.7](../README.md#install), then follow the path for your version.
 
-## Submit an existing plan
-
-Beta.5 adds `Plan("refresh") { … }` and
-`try await session.run(refresh, policy: .reuse)`. Move the name from the
-scope call to the declaration when submitting an existing plan. The
-[inline builder](scope.md#run-a-plan) remains available. Give each plan a
-stable name if independently constructed declarations should match.
-
-`Plan.name`, `Bootstrap.name` and `Resumable.name` expose the public timing
-labels. The defaults are `"plan"` and `"application"` for plans and bootstraps.
-Resumables always require a name.
+| Starting version | What to review |
+| --- | --- |
+| [1.1](#upgrade-from-11) | Run ownership, builder helpers, background work and callback signals. |
+| [Beta.1 through beta.4](#upgrade-from-an-earlier-beta) | Scope matching, cancellation and timing names. |
+| [Beta.5 and beta.6](#replace-typed-execution-errors) | Remove typed execution errors and check which operations can now match. |
 
 ## Update cancellation handling
 
-Audit every catch around `plan.run()`, `scope.run`, `operation.value` and
-`boot.waitUntilReady()`, including `catch { handle(error) }`. That code still
-compiles and passes an `ExecutionError` to the handler. A handler that checks
-for an update requirement or a network failure can show a generic message
-instead. Check both first launch and restarts after sign-in or sign-out.
+Review catches around `plan.run()`, `session.run(…)`, `operation.value`
+and `boot.waitUntilReady()`. **`catch is CancellationError` can still
+compile and miss cancellation.** Use `catch let reason as CancellationReason`
+when the cause matters or `Hajime.isCancellation(error)` to recognize
+both Swift and Hajime cancellation. Direct self-waits throw `Hajime.DependencyCycle`.
 
-| Previously | Beta.5 and later |
-| --- | --- |
-| The underlying application error | `.failed(let underlying)` |
-| `CancellationError` when a caller leaves | `.cancelled(.reader)` |
-| `CancellationReason` thrown directly by shared work | `.cancelled(.explicit)`, `.cancelled(.replaced)` or `.cancelled(.scopeEnded)` |
-| `Hajime.DependencyCycle`, `Bootstrap.ReadinessCycle` or the previous resumable cycle error | `.dependencyCycle` |
+Test a cancelled reader next to a surviving one, replacement and sign-out.
+Only a cancelled caller gets `.reader`. Forwarding it through another step
+or callback ends that operation with `.explicit`. Verify that launch and
+session restarts [deliver the original failure](errors.md#forward-the-original-failure)
+to the app handler.
 
-`CancellationReason` is now the payload of `.cancelled`. A step or callback
-that reports Swift's `CancellationError` produces `.cancelled(.explicit)`.
-A cancelled readiness waiter leaves the bootstrap running. Cancelling the
-bootstrap itself delivers `.cancelled(.explicit)` to its waiters.
-See [how to distinguish causes](scope.md#identify-cancellation).
+## Update diagnostics
 
-### Forward the original failure
-
-**In beta.6 and later**, if your handler accepts `any Error`, use
-`Hajime.unwrap(_:)` to remove one outer `.failed` wrapper. It leaves Swift
-errors, cancellation reasons and dependency cycles unchanged.
-
-```swift
-do {
-  try await boot.waitUntilReady()
-} catch {
-  guard !Hajime.isCancellation(error) else { return }
-  handle(Hajime.unwrap(error))
-}
-```
-
-Use a switch on beta.5 or when you want to handle dependency cycles separately.
-
-Inside a closure such as `Task { … }`, Swift can infer `error` as `any Error`
-even with one throwing call. Give the `do` block an explicit throws type to
-switch exhaustively. Pass only the payload of `.failed` to the app's handler.
-
-```swift
-Task {
-  do throws(ExecutionError<any Error>) {
-    try await boot.waitUntilReady()
-  } catch {
-    switch error {
-    case .failed(let underlying): handle(underlying)
-    case .cancelled: return
-    case .dependencyCycle: assertionFailure("Initialization waited for itself")
-    }
-  }
-}
-```
-
-Use `do throws(ExecutionError<MyError>)` for a `Failable<MyError>` plan or
-resumable. A `catch is CancellationError` can still compile and miss Hajime
-cancellation. Match `.cancelled` or use `Hajime.isCancellation(error)` when
-the type has been erased.
-
-### Update step annotations
-
-Ordinary declarations accept heterogeneous errors. To [declare one domain
-failure](plans.md#declare-a-failure-type), use `Failable<MyError>`. Change
-`func restore() -> Step` to `func restore() -> Step<any Error>` for a helper
-that accepts different errors. Use `Step<Never>` or `Step<MyError>` when known.
-Pass a function reference without the old `operation:` label. Trailing closures
-are unchanged. Let the builder infer the context and failure arguments of
-`Parallel` and `PlanBuilder`.
+- Rename `Bootstrap.Failure` to `Hajime.Failure` in type annotations.
+  Keep `case .failed(let failure)` and read `failure.error` from snapshots.
+- Rename `BootInstrumentation` to `Instrumentation`. Read `measurement.name`
+  and `interval.name` in place of `.bootstrap`. The measurement scope
+  `.bootstrap` still identifies initialization. Update log filters to use `name=`.
+- [Timing hooks](diagnostics.md#start-and-stop-a-trace) can launch independent
+  waiters. If cancellation interrupts parallel cleanup, the active group and
+  run report cancellation. A step that already failed keeps its failure.
 
 ## Upgrade from 1.1
 
-Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
-handy when maintaining a target that still uses the stable package.
+Start by deciding who owns each run. Apply the [cancellation](#update-cancellation-handling)
+and [diagnostic](#update-diagnostics) changes above to existing handlers.
 
-## Choose a run owner
+### Choose a run owner
 
 In 1.1, cancelling the task that called `boot.run()` also cancelled the
 bootstrap. In 2.0, cancelling a readiness waiter only stops that wait.
@@ -117,7 +63,7 @@ boot.start()
 try await boot.waitUntilReady()
 ```
 
-## Migrate builder helpers
+### Migrate builder helpers
 
 For a helper that returned `BootPlan` with `@BootPlanBuilder`, remove the
 builder attribute and return a `Plan` directly.
@@ -136,10 +82,12 @@ let boot = Bootstrap { prepare() }
 A builder attribute produces builder components. Return the constructed
 plan from the helper and let `Plan { … }` or `Bootstrap { … }` infer the context.
 
-## Update declarations and observers
+### Update declarations and observers
 
 - Rename `BootStep` to `Step` and `BootPlan` to `Plan`. Change `Bootstrap(plan: plan)`
-  to `Bootstrap { plan }`. Store a standalone parallel group as
+  to `Bootstrap { plan }`. For a function reference, change
+  `BootStep("restore", operation: session.restore)` to `Step("restore", session.restore)`.
+  Trailing closures still work. Store a standalone parallel group as
   `Plan { Parallel { … } }` so Swift can infer its context.
 - Use [`.when`](plans.md#check-a-condition-each-time) for per-run checks.
   Builder control flow still chooses declarations once.
@@ -170,7 +118,7 @@ plan from the helper and let `Plan { … }` or `Bootstrap { … }` infer the con
 
 See [Readiness](bootstrap.md) for the full lifecycle.
 
-## Replace callback signals
+### Replace callback signals
 
 `BootSignal`, `BootSignalError`, `BootStep.waiting(for:)` and the grouped handler
 overloads have been removed. See [Resumable operations](resumable.md).
@@ -208,3 +156,49 @@ and cancel other readers. For typed values used together, Swift’s `async let`
 can start both reads concurrently. Awaiting a tuple observes errors in
 argument order, so use a throwing task group if either failure must end the
 wait while another callback is still pending.
+
+## Upgrade from an earlier beta
+
+Check [cancellation](#update-cancellation-handling) and [diagnostics](#update-diagnostics)
+even if the original code still builds.
+
+### Replace typed execution errors
+
+For beta.5 and beta.6, remove `Failable` and failure type arguments. Use
+`Plan`, `Step` and `Resumable<Input>`. Let the builder infer the context of
+`Parallel`. Typed service functions and Swift `Result` callbacks still work.
+
+| Beta.5 and beta.6 | Beta.7 |
+| --- | --- |
+| `do throws(ExecutionError<PaymentError>)` | `do` with ordinary Swift catches |
+| `case .failed(.declined)` | `catch PaymentError.declined` |
+| `case .cancelled(.reader)` | `catch CancellationReason.reader` |
+| `case .dependencyCycle` | `catch is Hajime.DependencyCycle` |
+| `handle(Hajime.unwrap(error))` on beta.6 | `handle(error)` after filtering cancellation |
+
+### Check scope matching
+
+**Failure types no longer separate operations.** Two plans named `"refresh"`
+can now replace or reuse each other even if their services throw different
+errors. Give unrelated work different names or use `.independent`.
+[Resumables match separately](scope.md#choose-a-policy) by name and input type.
+
+For an existing `Plan("refresh") { … }`, use
+`try await session.run(refresh, policy: .reuse)`. An inline submission
+with the same name matches that plan. Unnamed plans match their copies.
+Use [`Scope(instrumentation:)`](diagnostics.md#trace-a-scope) to trace selected work.
+
+Store the result of `session.begin(candidate, policy: .reuse)`. Swift now
+warns if you ignore it. Always deliver the callback to the
+[selected instance](scope.md#share-an-authorization-prompt).
+
+## Earlier beta versions
+
+| Version | First available |
+| --- | --- |
+| [Beta.6](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.6#readme) | `Hajime.unwrap(_:)` for existing application handlers. |
+| [Beta.5](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.5#readme) | Named plans, direct plan submission, `Failable` and `ExecutionError`. |
+| [Beta.4](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.4#readme) | Scoped plans and owner cancellation reasons. Submit work with `session.run("refresh", policy: .reuse) { refresh }`. |
+| [Beta.3](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.3#readme) | `Scope` for resumables, `resume(with:)` and `state.isTerminal`. |
+| [Beta.2](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.2#readme) | `BootProgress.isNonFatalFailure`, the teardown warning and expiration of inherited self-wait guards. |
+| [Beta.1](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.1#readme) | `Plan`, `Background` and `Resumable`. The original revision `4ce325c` predates `stepCount` and `phase.isTerminal`. |

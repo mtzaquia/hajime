@@ -5,8 +5,8 @@ Keep the scope on the object that owns that lifetime. Use `run` for a plan
 and `begin` for a [resumable](resumable.md) that needs an external callback.
 A bootstrap restart leaves both alone.
 
-> Named plans and [typed execution errors](plans.md#declare-a-failure-type)
-> require beta.5 or later. When upgrading, [update cancellation handling](migration.md#update-cancellation-handling).
+Use [`Scope(instrumentation:)`](diagnostics.md#trace-a-scope) to trace selected
+plans and callback phases. By default the scope uses automatic signposts.
 
 ## Run a plan
 
@@ -60,8 +60,7 @@ caller’s actor each time. `session.run(refresh, policy: .replace)` takes an
 existing plan and uses its name. Both wait for the selected execution.
 Keep side effects inside steps because `.reuse` can select an existing run.
 
-Cancelling one caller ends only its wait, even
-if it was the last caller. For work that should stop with its caller, use
+Cancelling a caller ends only its wait, even if it was the last caller. For work that should stop with its caller, use
 [`plan.run()`](plans.md).
 
 The app decides what ends at sign-out. Here the app scope can outlive
@@ -106,15 +105,13 @@ current. Keep names stable and free of user data.
 
 ## Choose a policy
 
-Matching stays inside one scope and requires the **same failure type**.
+Matching stays inside one scope and ignores application error types.
 Choose stable names without personal data.
 
 - `Plan("refresh") { … }` matches other plans named `"refresh"`, including
   inline work submitted with `scope.run("refresh", policy: .reuse) { … }`.
 - `Plan { … }` matches only copies of that declaration, including copies made
   with `.when`. The timing label `"plan"` never groups unrelated unnamed plans.
-- `Failable<PaymentError>.Plan("refresh")` matches only plans declaring
-  `PaymentError`. The inline builder always uses `any Error`.
 - Resumables also require the same name and input type. A plan called `"payment"`,
   `Resumable<Int>("payment")` and `Resumable<Void>("payment")` have separate lifetimes.
 
@@ -127,13 +124,14 @@ Choose stable names without personal data.
 `.replace` and `.reuse` see the same matches. A chain of rapid replacements
 preserves the ordering even when a queued attempt never starts. A resumable
 waiting for its predecessor is `.running` and buffers an early callback.
-A plan trying to reuse itself throws `.dependencyCycle`. Keep indirect
+A plan trying to reuse itself throws `Hajime.DependencyCycle`. Keep indirect
 dependencies acyclic and submit replacements from outside the retiring work.
 
 ## Share an authorization prompt
 
-Always use the returned instance with `.reuse`. The unused candidate stays
-unbound. Keep side effects inside `Step` so constructing another candidate
+Always read and resume the instance returned by `begin`. With `.reuse` the
+candidate may stay unbound. Resuming that candidate would leave the shared
+prompt waiting. Keep side effects inside `Step` so constructing another candidate
 doesn't present the prompt twice.
 
 ```swift
@@ -165,41 +163,9 @@ readers keep their original result.
 
 ## Identify cancellation
 
-Both `try await scope.run(…)` and `try await operation.value` distinguish a
-caller leaving from shared work ending. The error delivered to the reader
-identifies which happened, even if another cancellation follows.
-
-| Execution error | What ended |
-| --- | --- |
-| `.cancelled(.reader)` | This caller stopped waiting. Other callers can continue. |
-| `.cancelled(.explicit)` | Someone cancelled the operation, or its work or callback reported Swift cancellation. |
-| `.cancelled(.replaced)` | A newer matching attempt took over. |
-| `.cancelled(.scopeEnded)` | The owner closed or rejected work submitted after closure. |
-
-```swift
-import Hajime
-
-func readPayment(_ payment: Resumable<Int>) async throws(ExecutionError<any Error>) {
-  do {
-    print(try await payment.value)
-  } catch {
-    switch error {
-    case .cancelled(.replaced): return  // The new attempt owns the presentation.
-    case .cancelled(.reader): return    // The request can still be pending.
-    default: throw error
-    }
-  }
-}
-```
-
-Use `error.isCancellation` to handle all reasons alike. After Swift erases
-the type, `Hajime.isCancellation(error)` recognizes Swift's `CancellationError`
-and any specialization of `ExecutionError.cancelled`.
-
-In the example, other errors propagate to the caller. A cancelled resumable stores the same
-reason in `.cancelled(let reason)` for observation and future reads. The
-first terminal outcome wins. Cancellation can reach readers while a step is
-still unwinding. Await the owner’s cancellation to join cleanup.
+A cancelled reader can leave a payment pending. Replacement and sign-out
+end the shared request. Use the [delivered cancellation reason](errors.md#identify-cancellation)
+to decide which happened, even if another cancellation follows.
 
 ## End a session
 

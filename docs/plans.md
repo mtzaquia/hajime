@@ -21,8 +21,8 @@ try await synchronize.run()
 
 The download finishes first. The next two operations can overlap. The caller
 resumes once both have returned. If either fails, Hajime asks the other to
-cancel, waits for it to return and throws `.failed(error)`. Cancelling the caller
-also cancels its execution and reports `.cancelled(.reader)`. This guarantee covers work awaited by the steps.
+cancel, waits for it to return and throws the original error. Cancelling the caller
+also cancels its execution and throws `CancellationReason.reader`. This guarantee covers work awaited by the steps.
 An unstructured `Task` that a step creates and leaves running belongs to the app.
 
 When work should continue across callers, [run it in a scope](scope.md#run-a-plan).
@@ -30,84 +30,45 @@ When work should continue across callers, [run it in a scope](scope.md#run-a-pla
 lets multiple callers await the same pending execution. A fresh call after
 completion starts a new execution.
 
-## Declare a failure type
+## Compose work that can fail
 
-Every run or wait throws `ExecutionError<Failure>`.
-Ordinary `Plan`, `Resumable<Input>`, inline scope builders and bootstrap
-readiness use `any Error` for the application failure. Opt into a specific
-type when the caller can act on its cases.
+Services can use typed throws and result callbacks. A `Step` can call them,
+await a [resumable](resumable.md) or run a nested plan without converting
+errors. Catch specific application errors at the calling site.
 
 ```swift
 import Hajime
 
 enum PaymentError: Error { case declined, expired }
-typealias Payment = Failable<PaymentError>
 
-struct Provider: Sendable {
-  func authorize() async throws(PaymentError) { throw .declined }
-}
-
-let provider = Provider()
-let session = Scope()
-let payment = Payment.Plan("payment") {
-  Step("prepare") {}
-  Step("authorize", provider.authorize)
-}
-
-do {
-  try await session.run(payment, policy: .replace)
-} catch {
-  switch error {
-  case .failed(.declined): print("Choose another payment method")
-  case .failed(.expired): print("Request a new authorization")
-  case .cancelled: break
-  case .dependencyCycle: assertionFailure("Payment waited for itself")
-  }
-}
-await session.cancel()
-```
-
-- **Declare the contract once.** A typed plan accepts steps, nested plans and
-  void events with that failure type or `Never`. A heterogeneous plan can
-  include typed work. `Parallel` inherits the surrounding contract.
-- **Preserve it at submission.** `session.run(payment, policy: .replace)` keeps
-  `PaymentError`. Wrapping it in `session.run("payment") { payment }` creates
-  a heterogeneous parent with a different [scope match](scope.md#choose-a-policy).
-- **Prefer function references.** Swift can infer `PaymentError` from
-  `provider.authorize`. A throwing closure can infer `any Error`. For a closure
-  that captures arguments, declare its throws type explicitly as shown below.
-- **Keep the catch local.** Inside a closure, use
-  [`do throws(ExecutionError<PaymentError>)`](migration.md#forward-the-original-failure)
-  to keep the switch exhaustive. Mixing different throwing calls in an
-  ordinary `do` block can widen `error` to `any Error`. Use
-  [`Hajime.isCancellation(error)`](scope.md#identify-cancellation) there.
-
-The same alias works for callbacks. Both phases and the external result
-share the declared failure type. The first accepted result is permanent
-once the initial plan succeeds.
-
-```swift
 func capture(_ receipt: Int) async throws(PaymentError) {
   guard receipt > 0 else { throw .expired }
 }
 
-let confirmation = Payment.Resumable<Int>("confirmation") { receipt in
-  Step("capture") { () throws(PaymentError) in
+let confirmation = Resumable<Int>("confirmation")
+let reply: @Sendable (Result<Int, PaymentError>) -> Void = confirmation.resume(with:)
+let checkout = Plan("checkout") {
+  Step("capture") {
+    let receipt = try await confirmation.value
     try await capture(receipt)
   }
 }
-confirmation.resume(with: .success(42))
-let receipt = try await confirmation.value
+
+reply(.success(42))
+do {
+  try await checkout.run()
+} catch PaymentError.declined {
+  print("Choose another payment method")
+} catch PaymentError.expired {
+  print("Request a new authorization")
+}
 ```
 
-Use `Resumable<Void>("unlock")` for an ordinary unlock event. Inside a
-`Payment.Plan`, use `Payment.Resumable<Void>` if unlocking can fail with a
-`PaymentError`.
-
-If the same event belongs in several plans with different failure types,
-`Failable<Never>.Resumable<Void>("unlock")` lets each plan wait for it directly.
-Swift rejects any attempt to supply an application error. Readers can still
-see cancellation or a dependency cycle. An exhaustive switch can omit `.failed`.
+Each run calls `capture` with the shared result. To capture once for all
+readers, put that step in the resumable's [continuation](resumable.md#run-a-continuation-after-confirmation).
+A `Resumable<Void>` can appear directly in the builder as a named wait.
+For a reusable step, return `Step` from a helper. See
+[execution errors](errors.md) for cancellation and direct self-waits.
 
 ## Reuse a sequence
 
