@@ -218,7 +218,7 @@ private final class AccountAccess {
     private var gate: Resumable<Void>?
     var isLocked: Bool { gate != nil }
 
-    var unlocked: Step {
+    var unlocked: Step<any Error> {
         Step("unlock") { @MainActor in
             while let gate = self.gate { try await gate.value }
         }
@@ -290,7 +290,7 @@ private final class BootLab {
     private var bootstrap: Bootstrap?
     private var attempt: UInt64?
     let access = AccountAccess()
-    private var accountPlan: Plan?
+    private var accountPrerequisites: Plan?
     // Navigation ends on an explicit restart. The session's lock survives it.
     private var navigation = Scope()
     private var resetTask: Task<Void, Never>?
@@ -303,7 +303,7 @@ private final class BootLab {
         Hajime.debug = .trace
         let bootstrap = makeBootstrap()
         self.bootstrap = bootstrap
-        accountPlan = Plan {
+        accountPrerequisites = Plan {
             bootstrap.readiness
             access.unlocked
         }
@@ -327,28 +327,25 @@ private final class BootLab {
     func openAccount() {
         Task { [weak self, navigation] in
             await self?.resetTask?.value
-            guard self?.navigation === navigation, let plan = self?.accountPlan else { return }
+            guard self?.navigation === navigation, let prerequisites = self?.accountPrerequisites else { return }
             if self?.hasRun == false { self?.startBoot() }
             self?.append("Account link received", kind: .plan)
-            do {
-                try await navigation.run("account-link", policy: .replace) {
-                    plan
-                    Step("open-account") { @MainActor [weak self, weak navigation] in
-                        try Task.checkCancellation()
-                        guard let self, self.navigation === navigation,
-                              bootstrap?.isReady == true, !access.isLocked else {
-                            throw CancellationError()
-                        }
-                        showAccount = true
-                        append("Account opened", kind: .completed)
+            let link = Plan("account-link") {
+                prerequisites
+                Step("open-account") { @MainActor [weak self, weak navigation] in
+                    try Task.checkCancellation()
+                    guard let self, self.navigation === navigation,
+                          bootstrap?.isReady == true, !access.isLocked else {
+                        throw CancellationError()
                     }
+                    showAccount = true
+                    append("Account opened", kind: .completed)
                 }
-            } catch is CancellationReason {
-                return
-            } catch is CancellationError {
-                return
+            }
+            do {
+                try await navigation.run(link, policy: .replace)
             } catch {
-                guard self?.navigation === navigation else { return }
+                guard !Hajime.isCancellation(error), self?.navigation === navigation else { return }
                 self?.append("Account unavailable", kind: .failure)
             }
         }
@@ -387,10 +384,10 @@ private final class BootLab {
                 try await bootstrap.waitUntilReady()
                 try Task.checkCancellation()
                 append("App ready", kind: .plan)
-            } catch is CancellationError {
-                return
             } catch {
-                append("Plan failed: \(type(of: error))", kind: .failure)
+                if !Hajime.isCancellation(error) {
+                    append("Initialization failed", kind: .failure)
+                }
             }
 
             runTask = nil

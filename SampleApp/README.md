@@ -31,8 +31,9 @@ can now pass readiness immediately. **Open account** enters the same handler.
 
 Enable **Lock account** and tap **Open account**. Unlock to let navigation
 finish. Go back and repeat to check that [each lock uses a new event](../docs/resumable.md#reuse-a-plan-across-locks).
-While locked, tap **Open account** twice. The second [scoped plan](../docs/scope.md)
-replaces the first. Unlock once and check that the trace records one opening.
+While locked, tap **Open account** twice. Each link builds a fresh
+`Plan("account-link")`. Both go through `navigation.run(link, policy: .replace)`,
+so the shared [name](../docs/scope.md#choose-a-policy) lets the second replace the first. Unlock once and check that the trace records one opening.
 The session scope reuses the pending unlock event. **Restart boot** ends the
 navigation scope and keeps the lock. **Reset** ends both scopes and leaves
 a fresh session unlocked.
