@@ -1,28 +1,53 @@
-# Migrating from 1.1.0
+# Migrate to Hajime 2
 
-Pin [2.0.0-beta.4](../README.md#install) and migrate each coordinator according
-to who owns its work. Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
-handy when maintaining a target that still uses the stable package.
+This guide covers [2.0.0-beta.5](../README.md#install). If you are coming from
+1.1, [choose a run owner](#choose-a-run-owner) and review how your
+app [handles execution errors](#update-cancellation-handling). For apps
+pinned to beta.4, use the [previous migration guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.4/docs/migration.md).
+
+## Submit an existing plan
+
+Beta.5 adds `Plan("refresh") { … }` and
+`try await session.run(refresh, policy: .reuse)`. Move the name from the
+scope call to the declaration when submitting an existing plan. The
+[inline builder](scope.md#run-a-plan) remains available. Give each plan a
+stable name if independently constructed declarations should match.
+
+`Plan.name`, `Bootstrap.name` and `Resumable.name` expose the public timing
+labels. The defaults are `"plan"` and `"application"` for plans and bootstraps.
+Resumables always require a name.
 
 ## Update cancellation handling
 
-If you adopted an earlier 2.0 beta, review how your app handles cancellation
-before upgrading to beta.4.
+Audit every catch around `plan.run()`, `scope.run`, `operation.value` and
+`boot.waitUntilReady()`. Older catches can still compile after type erasure
+and silently miss the new error. Keep one execution boundary in the `do`
+block for exhaustive checking.
 
-- Replace a self-resuming `Resumable<Void>` used to run a plain plan with
-  `try await session.run("refresh", policy: .reuse) { refresh }`. Choose
-  `.replace` if a new request should cancel pending work. A scoped plan and
-  a callback with the same name match separately.
-- At `operation.value` and `scope.run`, catch `CancellationReason` when the
-  shared operation ends and `CancellationError` when the caller leaves.
-  [Handle replacement and sign-out](scope.md#identify-cancellation) before
-  presenting failures. A cancelled reader can leave a live operation behind.
-- Match `case .cancelled(let reason)` on `Resumable.State`, or use
-  `case .cancelled` to ignore the reason. Replace equality checks against a
-  bare `.cancelled` with a pattern or a specific cause such as `.cancelled(.replaced)`.
-  Bootstrap readiness, step progress and timing keep their existing phases.
-- Catch `Hajime.DependencyCycle` in place of `Resumable<Input>.DependencyCycle`.
-  It also covers a scoped plan directly reusing itself.
+| Previously | Beta.5 |
+| --- | --- |
+| The underlying application error | `.failed(let underlying)` |
+| `CancellationError` when a caller leaves | `.cancelled(.reader)` |
+| `CancellationReason` thrown directly by shared work | `.cancelled(.explicit)`, `.cancelled(.replaced)` or `.cancelled(.scopeEnded)` |
+| `Hajime.DependencyCycle`, `Bootstrap.ReadinessCycle` or the previous resumable cycle error | `.dependencyCycle` |
+
+`CancellationReason` is now the payload of `.cancelled`. A step or callback
+that reports Swift's `CancellationError` produces `.cancelled(.explicit)`.
+A cancelled readiness waiter leaves the bootstrap running. Cancelling the
+bootstrap itself delivers `.cancelled(.explicit)` to its waiters.
+See [how to distinguish causes](scope.md#identify-cancellation).
+
+Ordinary declarations accept heterogeneous errors. To [declare one domain
+failure](plans.md#declare-a-failure-type), use `Failable<MyError>`. Update a bare
+`Step` annotation to `Step<any Error>`, `Step<Never>` or `Step<MyError>`.
+Pass a function reference without the old `operation:` label. Trailing closures
+are unchanged. Let the builder infer the context and failure arguments of
+`Parallel` and `PlanBuilder`.
+
+## Upgrade from 1.1
+
+Keep the [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
+handy when maintaining a target that still uses the stable package.
 
 ## Choose a run owner
 
@@ -64,9 +89,8 @@ func prepare() -> Plan {
 let boot = Bootstrap { prepare() }
 ```
 
-`@PlanBuilder<Plan>` produces `PlanBuilder<Plan>`, so a mechanical attribute
-rename on a function returning `Plan` fails to compile. Let `Plan { … }` or
-`Bootstrap { … }` infer the appropriate context.
+A builder attribute produces builder components. Return the constructed
+plan from the helper and let `Plan { … }` or `Bootstrap { … }` infer the context.
 
 ## Update declarations and observers
 

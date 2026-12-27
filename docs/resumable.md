@@ -106,8 +106,10 @@ readers, use `Resumable<Data>` and deliver the result with `resume(returning:)`
 or `resume(throwing:)`. Early input is buffered until the initial plan
 succeeds. An initial plan failure takes precedence.
 
-`operation.resume(with: result)` also accepts a Swift
-`Result` with either a specific error type or `any Error`. You can pass
+For `Resumable<Input>`, `operation.resume(with: result)` accepts a Swift
+`Result` with either a specific error type or `any Error`. A
+[typed resumable](plans.md#declare-a-failure-type) requires its declared
+failure type in both `resume(with:)` and `resume(throwing:)`. You can pass
 [`operation.resume(with:)` directly to a service](scope.md#replace-a-pending-payment).
 The first delivery wins across all `resume` methods. A failure settles the
 request once initial work succeeds. Keep recoverable APNs failures outside
@@ -157,15 +159,16 @@ requires a new request to try again.
 @MainActor
 func observeLink(_ link: Resumable<BankConfirmation>, for request: BankRequest) {
   Task {
-    do {
+    do throws(ExecutionError<any Error>) {
       let confirmation = try await link.value
       pending.complete(request, confirmation)
-    } catch is CancellationReason {
-      pending.invalidate(request)
-    } catch is CancellationError {
-      return  // Only this reader stopped waiting.
     } catch {
-      pending.fail(request, error)
+      switch error {
+      case .cancelled(.reader): return
+      case .cancelled: pending.invalidate(request)
+      case .failed(let underlying): pending.fail(request, underlying)
+      case .dependencyCycle: pending.fail(request, error)
+      }
     }
   }
 }
@@ -235,7 +238,7 @@ final class Authentication {
   private var gate: Resumable<Void>?
   var isUnlocked: Bool { gate == nil }
 
-  var unlocked: Step {
+  var unlocked: Step<any Error> {
     Step("unlock") { @MainActor in
       while let gate = self.gate { try await gate.value }
     }
@@ -279,21 +282,21 @@ change and enforce access when navigating. See the
 | `.awaitingResume` | The operation needs input. Instances without an initial plan start here. |
 | `.resuming` | The continuation is being built or executed. |
 | `.completed` | All work succeeded. Future readers receive the input. |
-| `.failed(let failure)` | A callback or plan failed. Future readers receive `failure.error`. |
-| `.cancelled(let reason)` | Readers throw the same [`CancellationReason`](scope.md#identify-cancellation). Teardown may still be in progress. |
+| `.failed(let failure)` | The diagnostic snapshot retains the underlying error. Reads replay `.failed(underlying)` or `.dependencyCycle`. |
+| `.cancelled(let reason)` | Readers receive the same [`.cancelled(reason)`](scope.md#identify-cancellation). Teardown may still be in progress. |
 
 Reading `state` in SwiftUI observes the lifecycle without initiating work.
 `operation.state.isTerminal` is true for `.completed`,
 `.failed` and `.cancelled`. Await cancellation to know when cleanup has finished.
 
-Cancelling a reader throws Swift’s `CancellationError` and removes only its
-own wait, even when it is the last one. Cancelling the shared operation
-throws `CancellationReason`. See the
+Cancelling a reader throws `.cancelled(.reader)` and removes only its own
+wait, even when it is the last one. Cancelling the shared operation delivers
+`.cancelled(.explicit)` to its readers. For previous betas, see the
 [migration notes](migration.md#update-cancellation-handling).
 Use `await operation.cancel()` to end the shared operation, unblock readers
 and join any executing plan. Teardown is cooperative. Cancelling an operation
 from one of its own steps only requests cancellation to avoid waiting on itself.
-A direct self-wait throws `Hajime.DependencyCycle`. The
+A direct self-wait throws `.dependencyCycle`. The
 [same guard](bootstrap.md#start-independent-work-outside-a-step) applies to
 tasks launched inside a step, condition or continuation builder. It expires
 when that closure returns.

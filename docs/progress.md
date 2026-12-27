@@ -25,7 +25,7 @@ for await step in boot.progress {
 | `.continuing` | The step is active in a group that released readiness. |
 | `.succeeded` | The operation returned successfully. |
 | `.failed` | Work failed, possibly after the step released readiness. |
-| `.cancelled` | The step returned after cancellation or threw `CancellationError` or `CancellationReason`. |
+| `.cancelled` | The step returned after cancellation or reported Swift or Hajime cancellation. |
 
 Cancellation can leave a step running or continuing during cooperative
 cleanup. The lifecycle changes immediately. Use `await boot.cancel()`

@@ -126,7 +126,7 @@ Use `BootInstrumentation.Measurement` to relate work to a single execution.
 
 | Field | Meaning |
 | --- | --- |
-| `bootstrap` | The coordinator or resumable name, or `"plan"` for a standalone plan. |
+| `bootstrap` | The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`. |
 | `runID` | An opaque identifier shared by every interval from one execution. |
 | `attempt` | The one-based start number for a coordinator. Independent plan runs each use 1. |
 | `stepNames` | The declaration order for the full execution, including duplicates and skipped steps. |
@@ -156,11 +156,12 @@ works at trace start. For a progress view, use
 
 A [scoped plan](scope.md#run-a-plan) uses automatic instrumentation with its
 declared name. Reusing an execution shares its intervals. Both Swift
-cancellation and `CancellationReason` produce `.cancelled` timing outcomes.
+cancellation and `ExecutionError.cancelled` produce `.cancelled` timing outcomes.
 
 To instrument a standalone plan, use `try await plan.run(instrumentation: instrumentation)`.
-Each invocation has its own `runID`. Standalone plans have no scheduling or
-background intervals.
+Each invocation has its own `runID` and uses `plan.name` for the timing label.
+Embedding a plan keeps the enclosing run's name and step list. Standalone
+plans have no scheduling or background intervals.
 
 ## Inspect failures and waits
 

@@ -4,8 +4,11 @@ A `Step` names one asynchronous operation. A `Plan` groups declarations into a
 reusable sequence. The builder evaluates once at construction. Every `run()` executes the plan
 again, with its own cancellation and timing.
 
+Name a plan once for timing and [scope matching](scope.md#choose-a-policy).
+Use a stable name without user data.
+
 ```swift
-let synchronize = Plan {
+let synchronize = Plan("sync") {
   Step("download") { try await service.download() }
   Parallel {
     Step("persist") { try await database.persist() }
@@ -18,14 +21,86 @@ try await synchronize.run()
 
 The download finishes first. The next two operations can overlap. The caller
 resumes once both have returned. If either fails, Hajime asks the other to
-cancel, waits for it to return and throws the failure. Cancelling the caller
-also cancels its execution. This guarantee covers work awaited by the steps.
+cancel, waits for it to return and throws `.failed(error)`. Cancelling the caller
+also cancels its execution and reports `.cancelled(.reader)`. This guarantee covers work awaited by the steps.
 An unstructured `Task` that a step creates and leaves running belongs to the app.
 
 When work should continue across callers, [run it in a scope](scope.md#run-a-plan).
-`try await session.run("sync", policy: .reuse) { synchronize }`
+`try await session.run(synchronize, policy: .reuse)`
 lets multiple callers await the same pending execution. A fresh call after
 completion starts a new execution.
+
+## Declare a failure type
+
+Every run or wait throws `ExecutionError<Failure>`.
+Ordinary `Plan`, `Resumable<Input>`, inline scope builders and bootstrap
+readiness use `any Error` for the application failure. Opt into a specific
+type when the caller can act on its cases.
+
+```swift
+import Hajime
+
+enum PaymentError: Error { case declined, expired }
+typealias Payment = Failable<PaymentError>
+
+struct Provider: Sendable {
+  func authorize() async throws(PaymentError) { throw .declined }
+}
+
+let provider = Provider()
+let session = Scope()
+let payment = Payment.Plan("payment") {
+  Step("prepare") {}
+  Step("authorize", provider.authorize)
+}
+
+do {
+  try await session.run(payment, policy: .replace)
+} catch {
+  switch error {
+  case .failed(.declined): print("Choose another payment method")
+  case .failed(.expired): print("Request a new authorization")
+  case .cancelled: break
+  case .dependencyCycle: assertionFailure("Payment waited for itself")
+  }
+}
+await session.cancel()
+```
+
+- **Declare the contract once.** A typed plan accepts steps, nested plans and
+  void events with that failure type or `Never`. A heterogeneous plan can
+  include typed work. `Parallel` inherits the surrounding contract.
+- **Preserve it at submission.** `session.run(payment, policy: .replace)` keeps
+  `PaymentError`. Wrapping it in `session.run("payment") { payment }` creates
+  a heterogeneous parent with a different [scope match](scope.md#choose-a-policy).
+- **Prefer function references.** Swift can infer `PaymentError` from
+  `provider.authorize`. A throwing closure can infer `any Error`. For a closure
+  that captures arguments, declare its throws type explicitly as shown below.
+- **Keep the catch local.** A second throwing call of another type in the same
+  `do` block can widen `error` to `any Error`. Use
+  [`Hajime.isCancellation(error)`](scope.md#identify-cancellation) there.
+
+The same alias works for callbacks. Both phases and the external result
+share the declared failure type. The first accepted result is permanent
+once the initial plan succeeds.
+
+```swift
+func capture(_ receipt: Int) async throws(PaymentError) {
+  guard receipt > 0 else { throw .expired }
+}
+
+let confirmation = Payment.Resumable<Int>("confirmation") { receipt in
+  Step("capture") { () throws(PaymentError) in
+    try await capture(receipt)
+  }
+}
+confirmation.resume(with: .success(42))
+let receipt = try await confirmation.value
+```
+
+For an unlock event with no application error, use
+`Failable<Never>.Resumable<Void>("unlock")`. Readers can still see cancellation
+or a dependency cycle. An exhaustive switch can omit `.failed`.
 
 ## Reuse a sequence
 

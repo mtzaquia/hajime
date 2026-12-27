@@ -48,12 +48,9 @@ struct RootView: View {
         navigation = Task {
           do {
             try await openAccount.run()
-          } catch is CancellationReason {
-            return
-          } catch is CancellationError {
-            return
           } catch {
-            if !Task.isCancelled { router.presentFailure(error) }
+            guard !Hajime.isCancellation(error) else { return }
+            router.presentFailure(error)
           }
         }
       }
@@ -78,7 +75,7 @@ navigation on an explicit restart. A link can still start an idle bootstrap.
 
 If initialization needs a [callback](resumable.md#run-a-continuation-after-confirmation),
 deliver it directly to the waiting operation. Waiting for readiness first would form a cycle.
-Hajime throws `Bootstrap.ReadinessCycle` for direct self-waits inside the
+Hajime throws `.dependencyCycle` for direct self-waits inside the
 current initialization, including through a nested plan. A background group
 can wait for readiness once it has released its budget. An independently
 owned `Resumable` may receive a callback from a boot step and await readiness
@@ -101,15 +98,18 @@ the step finish. A superseded step cannot cancel its replacement. Releasing
 the coordinator also requests cancellation. A [slow teardown warning](diagnostics.md#investigate-a-stalled-teardown)
 helps identify work delaying sign-out or a restart.
 
-A failed attempt makes `waitUntilReady()` throw the original error. A cancelled
-attempt throws `CancellationError`. Call `start()` explicitly to retry.
+`waitUntilReady()` throws
+[`ExecutionError<any Error>`](plans.md#declare-a-failure-type). A failed
+attempt delivers `.failed(underlying)`. Calling `cancel()` delivers
+`.cancelled(.explicit)`. Cancelling just one waiter delivers `.cancelled(.reader)`
+to that task. Call `start()` explicitly to retry.
 An idle coordinator waits indefinitely for its first start.
 
 ### Start independent work outside a step
 
 A task created with `Task { … }` inside a step can run before the step returns.
 While the originating closure is active, the task shares its self-wait guard.
-For example, calling `waitUntilReady()` from there can throw `ReadinessCycle`.
+For example, calling `waitUntilReady()` from there can throw `.dependencyCycle`.
 Calling `cancel()` from that context requests cancellation without joining.
 This protects structured children and nested plans that must finish before
 initialization can complete.
@@ -241,9 +241,9 @@ With a positive budget, an error before release can still fail the entire boot.
   work to return. A step waiting for a shared resumable relinquishes its wait.
   The resumable’s owner can cancel the operation separately. A step reports `.cancelled` only after it returns.
 
-Swift’s `CancellationError` and a shared operation’s
-[`CancellationReason`](scope.md#identify-cancellation) both count as cancellation.
-Before release this cancels boot. Readiness waiters receive `CancellationError`.
+Swift’s `CancellationError` and Hajime’s [`.cancelled`](scope.md#identify-cancellation)
+both count as cancellation. Before release this cancels boot. Readiness
+waiters receive the same execution reason, including on a later read.
 After release it ends the group without adding a non-fatal failure.
 
 [Progress](progress.md) reports `.continuing` for active steps at release and
