@@ -70,7 +70,7 @@ public struct BootInstrumentation: Sendable {
             /// includes an error description or associated values.
             case failed(errorType: String)
 
-            /// The work ended with `CancellationError` or `CancellationReason`.
+            /// The work ended through Swift or Hajime cancellation.
             case cancelled
 
             /// The interval ended because work stopped delaying readiness.

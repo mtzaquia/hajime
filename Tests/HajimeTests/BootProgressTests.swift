@@ -140,7 +140,7 @@ struct BootProgressTests {
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
-        await #expect(throws: ProgressFailure.self) {
+        await expectExecutionError(.failed(ProgressFailure.self)) {
             try await bootstrap.startAndWait()
         }
 

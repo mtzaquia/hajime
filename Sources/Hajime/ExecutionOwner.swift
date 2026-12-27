@@ -23,27 +23,16 @@
 import Foundation
 import os
 
-/// Why shared work ended before completing.
-///
-/// A scoped plan throws this error when the work is cancelled. Cancelling
-/// only the caller's wait throws Swift's `CancellationError` instead.
-/// A cancelled resumable stores the same reason in its observable state.
-public enum CancellationReason: Error, Equatable, Sendable {
-    /// The operation was cancelled explicitly or its work reported cancellation.
+/// Why execution or an individual wait ended early.
+public enum CancellationReason: Equatable, Sendable {
+    /// The caller cancelled its own task. Shared work can still be active.
+    case reader
+    /// The owner cancelled the operation or the work reported cancellation.
     case explicit
     /// A matching replacement superseded this attempt.
     case replaced
     /// The owning scope closed or rejected work after closure.
     case scopeEnded
-}
-
-extension Error {
-    var isHajimeCancellation: Bool { self is CancellationError || self is CancellationReason }
-}
-
-extension Hajime {
-    /// A step tried to await its own resumable or reuse its own scoped plan.
-    public struct DependencyCycle: Error, Sendable {}
 }
 
 // A new owner replaces the caller's identity. Inline plans inherit it.
@@ -113,17 +102,20 @@ struct ExecutionOwner: Sendable {
 
 // Registration and removal must use the same owner lock. Check cancellation
 // again inside registration to cover cancellation just before insertion.
-func waitForSharedResult<Value: Sendable>(
-    register: @Sendable (UUID, CheckedContinuation<Value, any Error>) -> Result<Value, any Error>?,
-    remove: @Sendable (UUID) -> CheckedContinuation<Value, any Error>?
-) async throws -> Value {
-    try Task.checkCancellation()
+func waitForSharedResult<Value: Sendable, Failure: Error>(
+    register: @Sendable (UUID, ExecutionWaiter<Value, Failure>) -> Result<Value, ExecutionError<Failure>>?,
+    remove: @Sendable (UUID) -> ExecutionWaiter<Value, Failure>?
+) async throws(ExecutionError<Failure>) -> Value {
+    if Task.isCancelled { throw .cancelled(.reader) }
     let id = UUID()
-    return try await withTaskCancellationHandler {
-        try await withCheckedThrowingContinuation { waiter in
-            if let result = register(id, waiter) { waiter.resume(with: result) }
+    let result = await withTaskCancellationHandler {
+        await withCheckedContinuation { waiter in
+            if let result = register(id, waiter) { waiter.resume(returning: result) }
         }
     } onCancel: {
-        remove(id)?.resume(throwing: CancellationError())
+        remove(id)?.resume(returning: .failure(.cancelled(.reader)))
     }
+    return try result.get()
 }
+
+typealias ExecutionWaiter<Value, Failure: Error> = CheckedContinuation<Result<Value, ExecutionError<Failure>>, Never>

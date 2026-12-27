@@ -64,21 +64,10 @@ public final class Bootstrap: Observable, Sendable {
             default: false
             }
         }
-
-        fileprivate var result: Result<Void, any Error>? {
-            switch self {
-            case .idle, .booting: nil
-            case .ready: .success(())
-            case .failed(let failure): .failure(failure.error)
-            case .cancelled: .failure(CancellationError())
-            }
-        }
     }
 
-    /// A bootstrap cannot wait for its own initialization.
-    public struct ReadinessCycle: Error, Sendable {}
-
-    private typealias Waiter = CheckedContinuation<Void, any Error>
+    private typealias Outcome = Result<Void, ExecutionError<any Error>>
+    private typealias Waiter = ExecutionWaiter<Void, any Error>
 
     private struct Run: Sendable {
         let id: BootRunID
@@ -87,15 +76,29 @@ public final class Bootstrap: Observable, Sendable {
     }
 
     private struct Storage {
-        var state: State = .idle
+        private(set) var state: State = .idle {
+            didSet {
+                for subscriber in subscribers.values { subscriber.yield(state) }
+            }
+        }
+        // State collapses cancellation reasons. Keep the exact result for late waiters.
+        private(set) var result: Outcome?
         var run: Run?
         var waiters: [UUID: Waiter] = [:]
         var subscribers: [UUID: AsyncStream<State>.Continuation] = [:]
 
-        mutating func transition(to next: State) -> [Waiter] {
-            state = next
-            for subscriber in subscribers.values { subscriber.yield(next) }
-            guard next.result != nil else { return [] }
+        mutating func begin(attempt: UInt64) {
+            result = nil
+            state = .booting(attempt: attempt)
+        }
+
+        mutating func settle(_ outcome: Outcome) -> [Waiter] {
+            result = outcome
+            state = switch outcome {
+            case .success: .ready
+            case .failure(.cancelled): .cancelled
+            case .failure(let error): .failed(Failure(error))
+            }
             defer { waiters.removeAll() }
             return Array(waiters.values)
         }
@@ -117,7 +120,7 @@ public final class Bootstrap: Observable, Sendable {
     /// Each access creates an independent empty plan with no start request.
     public static var ready: Bootstrap {
         let boot = Bootstrap(instrumentation: .disabled) {}
-        boot.lock.withLock { $0.state = .ready }
+        _ = boot.lock.withLock { $0.settle(.success(())) }
         return boot
     }
 
@@ -130,7 +133,7 @@ public final class Bootstrap: Observable, Sendable {
     public init(
         _ name: String = "application",
         instrumentation: BootInstrumentation = .automatic,
-        @PlanBuilder<Bootstrap> _ content: () -> PlanBuilder<Bootstrap>
+        @PlanBuilder<Bootstrap, any Error> _ content: () -> PlanBuilder<Bootstrap, any Error>
     ) {
         var names: [String] = []
         plan = PlanNode.sequence(content().nodes).preparedForBootstrap(names: &names)
@@ -201,7 +204,7 @@ public final class Bootstrap: Observable, Sendable {
     ///
     /// This step calls ``waitUntilReady()`` when reached. An independent
     /// owner must call ``start()`` to initiate boot.
-    public var readiness: Step {
+    public var readiness: Step<any Error> {
         Step("readiness") { try await self.waitUntilReady() }
     }
 
@@ -216,7 +219,7 @@ public final class Bootstrap: Observable, Sendable {
             let attempt = (prior?.id.attempt ?? 0) &+ 1
             let id = BootRunID(ownerID: ownerID, attempt: attempt)
             let previous = (storage.state, feed.reset(attempt: attempt))
-            _ = storage.transition(to: .booting(attempt: attempt))
+            storage.begin(attempt: attempt)
             let tasks = BootTasks(name: name, attempt: attempt)
             let task = ExecutionOwner(.boot(id)).task { [weak self, name, instrumentation, plan, stepNames, feed] in
                 defer { tasks.finish() }
@@ -264,16 +267,16 @@ public final class Bootstrap: Observable, Sendable {
     /// task created inside a required step shares its self-wait guard
     /// until the operation returns.
     ///
-    /// - Throws: The original failure, `CancellationError` on cancellation,
-    ///   or ``ReadinessCycle`` if initialization tries to wait for itself.
-    public func waitUntilReady() async throws {
+    /// - Throws: An ``ExecutionError`` with the original failure, cancellation
+    ///   reason or a dependency cycle if initialization waits for itself.
+    public func waitUntilReady() async throws(ExecutionError<any Error>) {
         try await waitForSharedResult { id, waiter in
             lock.withLock { storage in
-                if Task.isCancelled { return .failure(CancellationError()) }
-                if let result = storage.state.result { return result }
+                if Task.isCancelled { return .failure(.cancelled(.reader)) }
+                if let result = storage.result { return result }
                 if let owner = ExecutionOwner.current, case .boot(let run) = owner.id,
                    run.ownerID == ownerID, owner.group?.isReleased != true {
-                    return .failure(ReadinessCycle())
+                    return .failure(.dependencyCycle)
                 }
                 storage.waiters[id] = waiter
                 return nil
@@ -304,34 +307,31 @@ public final class Bootstrap: Observable, Sendable {
     }
 
     private func finish(_ id: BootRunID, result: Result<Void, any Error>) {
-        let state: State = switch result {
-        case .success: .ready
-        case .failure(let error) where error.isHajimeCancellation: .cancelled
-        case .failure(let error): .failed(Failure(error))
-        }
+        let outcome = result.mapError(ExecutionError<any Error>.init(catching:))
         let waiters: [Waiter]? = lock.withLock { storage in
             guard storage.run?.id == id, case .booting = storage.state else { return nil }
-            return storage.transition(to: state)
+            return storage.settle(outcome)
         }
         // Live and later readiness readers must see the same cancellation.
-        guard let waiters, let outcome = state.result else { return }
+        guard let waiters else { return }
         notifyStateChanged()
-        waiters.forEach { $0.resume(with: outcome) }
+        waiters.forEach { $0.resume(returning: outcome) }
     }
 
     private func requestCancellation(caller: BootRunID? = nil, notify: Bool = true) -> Task<Void, Never>? {
+        let outcome: Outcome = .failure(.cancelled(.explicit))
         let (run, waiters): (Run?, [Waiter]?) = lock.withLock { storage in
             // A step winding down must not cancel the attempt replacing it.
             if let caller, storage.run?.id != caller { return (nil, nil) }
             switch storage.state {
             case .cancelled, .failed: return (storage.run, nil)
-            default: return (storage.run, storage.transition(to: .cancelled))
+            default: return (storage.run, storage.settle(outcome))
             }
         }
         if let waiters {
             run?.task.cancel()
             if notify { notifyStateChanged() }
-            waiters.forEach { $0.resume(throwing: CancellationError()) }
+            waiters.forEach { $0.resume(returning: outcome) }
         }
         return run?.task
     }

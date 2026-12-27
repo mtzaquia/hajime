@@ -44,7 +44,7 @@ struct ScopePlanTests {
         }
         try await started.value
         launch.cancel()
-        await #expect(throws: CancellationError.self) { try await launch.value }
+        await expectExecutionError(.cancelled(.reader)) { try await launch.value }
         let candidate = Plan("launch") {
             Step("unexpected") { Issue.record("Reused work started again") }
         }
@@ -56,7 +56,7 @@ struct ScopePlanTests {
             await Task.yield()
         }
         finish.resume()
-        await #expect(throws: Problem.unavailable) { try await survivor.value }
+        await expectExecutionError(.failed(Problem.unavailable)) { try await survivor.value }
         try await scope.run("launch", policy: .reuse) {}
         await scope.cancel()
     }
@@ -84,7 +84,7 @@ struct ScopePlanTests {
         #expect(finish.pendingWaiterCount == 1)
         try await scope.run(plan.when { false }, policy: .replace)
         finish.resume()
-        await #expect(throws: CancellationReason.replaced) { try await first.value }
+        await expectExecutionError(.cancelled(.replaced)) { try await first.value }
         await scope.cancel()
     }
 
@@ -109,7 +109,7 @@ struct ScopePlanTests {
             await Task.yield()
         }
         readers[0].cancel()
-        await #expect(throws: CancellationError.self) { try await readers[0].value }
+        await expectExecutionError(.cancelled(.reader)) { try await readers[0].value }
         release.resume()
         for reader in readers.dropFirst() { try await reader.value }
         #expect(starts.withLock { $0 } == 1)
@@ -119,15 +119,15 @@ struct ScopePlanTests {
     @Test("A plan reporting cancellation is distinct from a reader leaving")
     func stepCancellation() async throws {
         let scope = Scope()
-        await #expect(throws: CancellationReason.explicit) {
+        await expectExecutionError(.cancelled(.explicit)) {
             try await scope.run("cancel") {
                 Step("abort") { throw CancellationError() }
             }
         }
         let request = Resumable<Void>("chain") {
-            Step("nested") { throw CancellationReason.replaced }
+            Step("nested") { throw ExecutionError<Never>.cancelled(.replaced) }
         }
-        await #expect(throws: CancellationReason.replaced) { try await request.value }
+        await expectExecutionError(.cancelled(.replaced)) { try await request.value }
         #expect(request.state == .cancelled(.replaced))
         await scope.cancel()
     }
@@ -152,12 +152,12 @@ struct ScopePlanTests {
                 Step("unexpected") { Issue.record("Superseded work ran") }
             }
         }
-        await #expect(throws: CancellationReason.replaced) { try await first.value }
+        await expectExecutionError(.cancelled(.replaced)) { try await first.value }
         let sync = Plan("sync") {
             Step("finish") { #expect(returned.state == .completed) }
         }
         let last = Task { try await scope.run(sync, policy: .replace) }
-        await #expect(throws: CancellationReason.replaced) { try await middle.value }
+        await expectExecutionError(.cancelled(.replaced)) { try await middle.value }
         release.resume()
         try await last.value
         await scope.cancel()
@@ -181,8 +181,8 @@ struct ScopePlanTests {
             await scope.cancel()
             #expect(returned.state == .completed)
         }
-        await #expect(throws: CancellationReason.scopeEnded) { try await reader.value }
-        await #expect(throws: CancellationReason.scopeEnded) {
+        await expectExecutionError(.cancelled(.scopeEnded)) { try await reader.value }
+        await expectExecutionError(.cancelled(.scopeEnded)) {
             try await scope.run("after") {
                 Step("unexpected") { Issue.record("Closed scope executed a step") }
             }
@@ -237,7 +237,7 @@ struct ScopePlanTests {
                 Step("unexpected") { Issue.record("Cancelled caller submitted work") }
             }
         }
-        await #expect(throws: CancellationError.self) { try await reader.value }
+        await expectExecutionError(.cancelled(.reader)) { try await reader.value }
         finish.resume()
         try await first.value
         await scope.cancel()
@@ -246,12 +246,12 @@ struct ScopePlanTests {
     @Test("A member may close the scope and cannot await itself through reuse")
     func selfWait() async {
         let scope = Scope()
-        await #expect(throws: Hajime.DependencyCycle.self) {
+        await expectExecutionError(.dependencyCycle) {
             try await scope.run("open", policy: .reuse) {
                 Step("again") { try await scope.run("open", policy: .reuse) {} }
             }
         }
-        await #expect(throws: CancellationReason.scopeEnded) {
+        await expectExecutionError(.cancelled(.scopeEnded)) {
             try await scope.run("close") {
                 Step("end") { await scope.cancel() }
             }
@@ -270,7 +270,7 @@ struct ScopePlanTests {
                 Step("refresh") { try await scope.run("closed") {} }
             }
         }
-        await #expect(throws: CancellationReason.scopeEnded) { try await plan.run() }
+        await expectExecutionError(.cancelled(.scopeEnded)) { try await plan.run() }
         let boot = Bootstrap(instrumentation: .measurements { measurement in
             measurements.withLock { $0.append(measurement) }
         }) {
@@ -281,8 +281,9 @@ struct ScopePlanTests {
         if background {
             try await boot.waitUntilReady()
         } else {
-            await #expect(throws: CancellationError.self) { try await boot.waitUntilReady() }
+            await expectExecutionError(.cancelled(.scopeEnded)) { try await boot.waitUntilReady() }
             #expect(boot.state == .cancelled)
+            await expectExecutionError(.cancelled(.scopeEnded)) { try await boot.waitUntilReady() }
         }
         for await event in progress where event.phase.isTerminal {
             guard case .cancelled = event.phase else {

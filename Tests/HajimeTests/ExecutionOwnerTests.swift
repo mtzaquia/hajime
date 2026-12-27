@@ -144,7 +144,7 @@ struct ExecutionOwnerTests {
         sender.yield(request)
         if cancel {
             try await launched.value.value
-            await #expect(throws: CancellationReason.explicit) { try await reader.value }
+            await expectExecutionError(.cancelled(.explicit)) { try await reader.value }
         } else {
             while request.pendingWaiterCount != 2 {
                 try deadline.check()
@@ -168,6 +168,6 @@ struct ExecutionOwnerTests {
             }
         }
         sender.yield(boot)
-        await #expect(throws: Bootstrap.ReadinessCycle.self) { try await boot.startAndWait() }
+        await expectExecutionError(.dependencyCycle) { try await boot.startAndWait() }
     }
 }

@@ -32,8 +32,8 @@ import os
 /// ``cancel()`` closes the scope permanently. Releasing it also requests
 /// cancellation. Await cancellation before disposing shared resources.
 public final class Scope: Sendable {
-    /// How to handle a matching operation. Plans match by explicit name or,
-    /// when unnamed, by the original declaration. Resumables match separately
+    /// How to handle work with the same failure type. Plans match by explicit
+    /// name or by their original unnamed declaration. Resumables match separately
     /// by name and input type.
     public enum Policy: Sendable {
         /// Run separately. Independent operations never participate in matching.
@@ -45,9 +45,11 @@ public final class Scope: Sendable {
     }
 
     private enum Key: Hashable {
-        case plan(Plan.Identity)
+        case plan(PlanIdentity, ObjectIdentifier)
         case callback(String, ObjectIdentifier)
     }
+
+    private typealias Publication = @Sendable () -> Void
 
     private struct Storage {
         var closed = false
@@ -64,6 +66,8 @@ public final class Scope: Sendable {
 
     /// Runs a plan owned by this scope and waits for its outcome.
     ///
+    /// The builder accepts heterogeneous failures. Pass a typed plan directly
+    /// to ``run(_:policy:)`` to preserve its failure type.
     /// The builder declares work on the caller's actor. Put side effects in
     /// steps because reuse may select an existing plan. Cancellation of one
     /// caller only ends its wait. Replacement cancels the previous plan and
@@ -73,35 +77,34 @@ public final class Scope: Sendable {
     ///   - name: A stable name without user data, used for matching and timing.
     ///   - policy: Whether to run independently, replace a match or reuse one.
     ///   - content: Steps or an existing plan to execute.
-    /// - Throws: The plan error, `CancellationError` if the caller stops waiting,
-    ///   ``CancellationReason`` if work is cancelled, or ``Hajime/DependencyCycle``
-    ///   if a plan tries to reuse itself.
+    /// - Throws: An ``ExecutionError`` with a plan failure, cancellation reason
+    ///   or dependency cycle if a plan tries to reuse itself.
     public nonisolated(nonsending) func run(
         _ name: String, policy: Policy = .independent,
-        @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
-    ) async throws {
-        try Task.checkCancellation()
+        @PlanBuilder<Plan, any Error> _ content: () -> PlanBuilder<Plan, any Error>
+    ) async throws(ExecutionError<any Error>) {
+        if Task.isCancelled { throw .cancelled(.reader) }
         try await run(Plan(name, content), policy: policy)
     }
 
     /// Submits an existing plan to this scope and waits for the selected execution.
     ///
-    /// An explicit name matches other plans with that name, including inline
-    /// declarations. An unnamed plan matches only copies of itself. Cancelling
+    /// A named plan matches work with the same name and failure type. Inline
+    /// work uses `any Error`. An unnamed plan matches only copies of itself. Cancelling
     /// a caller ends its wait while the scope continues to own the work.
     ///
     /// - Parameters:
     ///   - plan: The plan to run without rebuilding its declarations.
     ///   - policy: Whether to run independently, replace a match or reuse one.
-    /// - Throws: The plan error, `CancellationError` if the caller stops waiting,
-    ///   ``CancellationReason`` if work is cancelled, or ``Hajime/DependencyCycle``
-    ///   if a plan tries to reuse itself.
-    public nonisolated(nonsending) func run(
-        _ plan: Plan, policy: Policy = .independent
-    ) async throws {
-        try Task.checkCancellation()
-        let operation = Resumable<Void>(plan: plan)
-        let selected = select(operation, policy: policy, matching: .plan(plan.identity))
+    /// - Throws: An ``ExecutionError`` with a plan failure, cancellation reason
+    ///   or dependency cycle if a plan tries to reuse itself.
+    public nonisolated(nonsending) func run<Failure>(
+        _ plan: Failable<Failure>.Plan, policy: Policy = .independent
+    ) async throws(ExecutionError<Failure>) {
+        if Task.isCancelled { throw .cancelled(.reader) }
+        let operation = Failable<Failure>.Resumable<Void>(plan: plan)
+        let key = Key.plan(plan.identity, ObjectIdentifier(Failure.self))
+        let selected = select(operation, policy: policy, matching: key)
         try await selected.value
     }
 
@@ -119,25 +122,26 @@ public final class Scope: Sendable {
     ///   - policy: Whether to run independently, replace a match or reuse one.
     /// - Returns: The selected operation, which may be an existing instance for `.reuse`.
     @discardableResult
-    public func begin<Input: Sendable>(
-        _ operation: Resumable<Input>, policy: Policy = .independent
-    ) -> Resumable<Input> {
-        select(operation, policy: policy, matching: .callback(operation.name, ObjectIdentifier(Input.self)))
+    public func begin<Failure, Input: Sendable>(
+        _ operation: Failable<Failure>.Resumable<Input>, policy: Policy = .independent
+    ) -> Failable<Failure>.Resumable<Input> {
+        let key = Key.callback(operation.name, ObjectIdentifier(type(of: operation)))
+        return select(operation, policy: policy, matching: key)
     }
 
-    private func select<Input>(
-        _ operation: Resumable<Input>, policy: Policy, matching match: Key
-    ) -> Resumable<Input> {
+    private func select<Failure, Input>(
+        _ operation: Failable<Failure>.Resumable<Input>, policy: Policy, matching match: Key
+    ) -> Failable<Failure>.Resumable<Input> {
         let id = operation.id
         let key = policy == .independent ? nil : match
-        let (selected, publish) = lock.withLock { storage -> (Resumable<Input>, (@Sendable () -> Void)?) in
+        let (selected, publish) = lock.withLock { storage -> (Failable<Failure>.Resumable<Input>, Publication?) in
             guard !storage.closed else {
                 let rejection = operation.prepareCancellation(.scopeEnded, onlyIfBindable: true)
                 return (operation, { rejection.deliver() })
             }
             guard storage.members[id] == nil else { return (operation, nil) }
             let previous = key.flatMap { storage.current[$0] }
-                .flatMap { storage.members[$0] as? Resumable<Input> }
+                .flatMap { storage.members[$0] as? Failable<Failure>.Resumable<Input> }
             if policy == .reuse, let previous, previous.isPending {
                 return (previous, nil)
             }
@@ -178,7 +182,7 @@ public final class Scope: Sendable {
 
     func waiterCount(forPlan name: String) -> Int {
         lock.withLock { storage in
-            guard let id = storage.current[.plan(.named(name))] else { return 0 }
+            guard let id = storage.current[.plan(.named(name), ObjectIdentifier((any Error).self))] else { return 0 }
             return (storage.members[id] as? Resumable<Void>)?.pendingWaiterCount ?? 0
         }
     }
@@ -206,4 +210,4 @@ private protocol ScopedOperation: Sendable {
     func prepareCancellation(_ reason: CancellationReason, onlyIfBindable: Bool) -> OperationCancellation
 }
 
-extension Resumable: ScopedOperation {}
+extension Failable.Resumable: ScopedOperation {}

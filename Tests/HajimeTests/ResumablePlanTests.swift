@@ -43,7 +43,7 @@ private func eventually(
 @MainActor
 private final class AccessService {
     var gate = Resumable<Void>("unlock")
-    var unlocked: Step {
+    var unlocked: Step<any Error> {
         Step("unlock") { @MainActor in try await self.gate.value }
     }
 }
@@ -211,7 +211,7 @@ struct ResumablePlanTests {
             slow.pendingWaiterCount == 1 && failure.pendingWaiterCount == 1
         }
         failure.resume(throwing: PhaseError.callback)
-        await #expect(throws: PhaseError.callback) { try await run.value }
+        await expectExecutionError(.failed(PhaseError.callback)) { try await run.value }
         #expect(slow.pendingWaiterCount == 0)
         #expect(slow.state == .awaitingResume)
         slow.resume()
@@ -250,8 +250,8 @@ struct ResumablePlanTests {
                 #expect(try await first.value == 11)
                 #expect(try await second.value == 11)
             case .cancelled:
-                await #expect(throws: CancellationReason.explicit) { try await first.value }
-                await #expect(throws: CancellationReason.explicit) { try await second.value }
+                await expectExecutionError(.cancelled(.explicit)) { try await first.value }
+                await expectExecutionError(.cancelled(.explicit)) { try await second.value }
             default:
                 Issue.record("Missing terminal state")
             }
@@ -339,9 +339,9 @@ struct ResumablePlanTests {
         }
         if callbackFails { request.resume(throwing: PhaseError.callback) }
         else { request.resume(returning: 1) }
-        await #expect(throws: PhaseError.initial) { try await request.value }
+        await expectExecutionError(.failed(PhaseError.initial)) { try await request.value }
         await request.cancel()
-        await #expect(throws: PhaseError.initial) { try await request.value }
+        await expectExecutionError(.failed(PhaseError.initial)) { try await request.value }
         guard case .failed(let failure) = request.state else {
             Issue.record("Expected failure")
             return
@@ -357,7 +357,7 @@ struct ResumablePlanTests {
         }
         request.resume(throwing: PhaseError.callback)
         request.resume(returning: 1)
-        await #expect(throws: PhaseError.callback) { try await request.value }
+        await expectExecutionError(.failed(PhaseError.callback)) { try await request.value }
     }
 
     @Test("A continuation failure replaces the input for all readers")
@@ -366,8 +366,8 @@ struct ResumablePlanTests {
             Step("handle") { throw PhaseError.continuation }
         }
         request.resume(returning: 2)
-        await #expect(throws: PhaseError.continuation) { try await request.value }
-        await #expect(throws: PhaseError.continuation) { try await request.value }
+        await expectExecutionError(.failed(PhaseError.continuation)) { try await request.value }
+        await expectExecutionError(.failed(PhaseError.continuation)) { try await request.value }
     }
 
     @Test("A cancelled reader neither starts an operation nor consumes a cached result")
@@ -382,7 +382,7 @@ struct ResumablePlanTests {
                 withUnsafeCurrentTask { $0?.cancel() }
                 try await request.value
             }
-            await #expect(throws: CancellationError.self) { try await reader.value }
+            await expectExecutionError(.cancelled(.reader)) { try await reader.value }
         }
         #expect(lazy.state == .idle)
         #expect(cached.state == .completed)
@@ -395,7 +395,7 @@ struct ResumablePlanTests {
         let reader = Task { try await request.value }
         try await eventually("missing initial wait") { first.pendingWaiterCount == 1 }
         reader.cancel()
-        await #expect(throws: CancellationError.self) { try await reader.value }
+        await expectExecutionError(.cancelled(.reader)) { try await reader.value }
         #expect(request.pendingWaiterCount == 0)
         #expect(request.state == .running)
         request.resume(returning: 4)
@@ -412,7 +412,7 @@ struct ResumablePlanTests {
         await request.cancel()
         request.resume()
         #expect(request.state == .cancelled(.explicit))
-        await #expect(throws: CancellationReason.explicit) { try await request.value }
+        await expectExecutionError(.cancelled(.explicit)) { try await request.value }
     }
 
     @Test("Cancelling the operation drains active work in either phase",
@@ -447,7 +447,7 @@ struct ResumablePlanTests {
         }
         try await eventually("missing cancellation") { cancelling.withLock { $0 } }
         #expect(request.state == .cancelled(.explicit))
-        await #expect(throws: CancellationReason.explicit) { try await reader.value }
+        await expectExecutionError(.cancelled(.explicit)) { try await reader.value }
         let again = Task {
             await request.cancel()
             #expect(completed.withLock { $0 })
@@ -455,7 +455,7 @@ struct ResumablePlanTests {
         blocked.withLock { $0 = false }
         await cancel.value
         await again.value
-        await #expect(throws: CancellationReason.explicit) { try await request.value }
+        await expectExecutionError(.cancelled(.explicit)) { try await request.value }
     }
 
     @Test("A direct self-wait fails and self-cancellation returns")
@@ -465,12 +465,12 @@ struct ResumablePlanTests {
             Step("wait") { try await owner.withLock { $0 }!.value }
         }
         owner.withLock { $0 = request }
-        await #expect(throws: Hajime.DependencyCycle.self) { try await request.value }
+        await expectExecutionError(.dependencyCycle) { try await request.value }
         let cancel = Resumable<Void>("cancel") {
             Step("cancel") { await owner.withLock { $0 }?.cancel() }
         }
         owner.withLock { $0 = cancel }
-        await #expect(throws: CancellationReason.explicit) { try await cancel.value }
+        await expectExecutionError(.cancelled(.explicit)) { try await cancel.value }
         await cancel.cancel()
         owner.withLock { $0 = nil }
     }

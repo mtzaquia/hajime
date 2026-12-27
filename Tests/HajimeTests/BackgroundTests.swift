@@ -204,7 +204,7 @@ struct BackgroundTests {
             await Task.yield()
         }
         await cleanup.releaseFirst()
-        await #expect(throws: BackgroundFailure.self) { try await boot.waitUntilReady() }
+        await expectExecutionError(.failed(BackgroundFailure.self)) { try await boot.waitUntilReady() }
         #expect(commit.state == .awaitingResume)
     }
 
@@ -336,7 +336,7 @@ struct BackgroundTests {
             }
         }
 
-        await #expect(throws: BackgroundFailure.self) {
+        await expectExecutionError(.failed(BackgroundFailure.self)) {
             try await bootstrap.startAndWait()
         }
         var replay = bootstrap.progress.makeAsyncIterator()
@@ -428,7 +428,7 @@ struct BackgroundTests {
         try await Task.sleep(for: .milliseconds(250))
         #expect(boot.state == .booting(attempt: 1))
         await probe.releaseFirst()
-        await #expect(throws: BackgroundFailure.self) { try await boot.waitUntilReady() }
+        await expectExecutionError(.failed(BackgroundFailure.self)) { try await boot.waitUntilReady() }
         #expect(boot.nonFatalFailures.isEmpty)
     }
 

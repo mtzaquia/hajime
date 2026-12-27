@@ -156,8 +156,8 @@ struct BootInstrumentationTests {
     @Test("Cycle errors retain their concrete diagnostic names")
     func concreteCycleNames() {
         let errors: [(any Error, String)] = [
-            (Bootstrap.ReadinessCycle(), "ReadinessCycle"),
-            (Hajime.DependencyCycle(), "DependencyCycle")
+            (ExecutionError<any Error>.dependencyCycle, "DependencyCycle"),
+            (ExecutionError<Never>.dependencyCycle, "DependencyCycle")
         ]
         for (error, name) in errors {
             #expect(Hajime.Failure(error).errorType == name)
@@ -386,7 +386,7 @@ struct BootInstrumentationTests {
             }
         }
 
-        await #expect(throws: InstrumentationFailure.self) {
+        await expectExecutionError(.failed(InstrumentationFailure.self)) {
             try await bootstrap.startAndWait()
         }
 
@@ -419,7 +419,7 @@ struct BootInstrumentationTests {
         try await probe.waitUntilStarted()
         await bootstrap.cancel()
 
-        await #expect(throws: CancellationError.self) {
+        await expectExecutionError(.cancelled(.explicit)) {
             try await bootstrap.waitUntilReady()
         }
         let receivedRoot = await recorder.waitFor { measurements in

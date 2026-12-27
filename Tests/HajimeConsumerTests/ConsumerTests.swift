@@ -138,8 +138,11 @@ struct ConsumerTests {
             Step("cycle") { try await owner.value.value }
         }
         owner.resume(returning: operation)
-        await #expect(throws: Hajime.DependencyCycle.self) {
+        await #expect {
             try await operation.value
+        } throws: { error in
+            guard case .dependencyCycle = error as? ExecutionError<any Error> else { return false }
+            return true
         }
         guard case .failed(let failure) = operation.state else {
             Issue.record("Expected a dependency error")

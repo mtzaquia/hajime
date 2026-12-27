@@ -147,7 +147,7 @@ struct BootPlanDSLTests {
             }
         }
 
-        await #expect(throws: TestFailure.self) {
+        await expectExecutionError(.failed(TestFailure.self)) {
             try await plan.run()
         }
         #expect(await trace.events.isEmpty)
@@ -232,7 +232,7 @@ struct BootPlanDSLTests {
             }
         }
 
-        await #expect(throws: TestFailure.self) {
+        await expectExecutionError(.failed(TestFailure.self)) {
             try await plan.run()
         }
         #expect(await trace.events == ["cancelled"])
@@ -266,7 +266,7 @@ struct BootPlanDSLTests {
         for priority: TaskPriority?
     ) async throws -> TaskPriority {
         let probe = PriorityProbe()
-        let step: Step
+        let step: Step<any Error>
         if let priority {
             step = Step("priority", priority: priority) {
                 await probe.record(Task.currentPriority)

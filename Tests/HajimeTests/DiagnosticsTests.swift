@@ -41,7 +41,7 @@ struct DiagnosticsTests {
     @Test("Teardown warnings use the retiring attempt and only outstanding occurrences")
     func teardownWarning() throws {
         let tasks = BootTasks(name: "app", attempt: 7)
-        var first = Step("sync") {}
+        var first = Step<any Error>("sync") {}
         first.progressID = BootProgress.ID()
         var second = first
         second.progressID = BootProgress.ID()

@@ -43,9 +43,9 @@ struct BootExecutionContext: Sendable {
         self.tasks = tasks
     }
 
-    func skip(_ step: Step) { report(step, .skipped) }
+    func skip(_ step: Step<any Error>) { report(step, .skipped) }
 
-    func execute(_ step: Step) async throws {
+    func execute(_ step: Step<any Error>) async throws {
         tasks?.enter(step)
         defer { tasks?.leave(step) }
         guard try await step.shouldRun() else { return skip(step) }
@@ -131,7 +131,7 @@ struct BootExecutionContext: Sendable {
         }
     }
 
-    private func perform(_ step: Step) async -> StepResult {
+    private func perform(_ step: Step<any Error>) async -> StepResult {
         let span = instrumentation.start(.step(name: step.name, priority: step.priority))
         hajimeLog.hajimeDebug(.stepStarted(name: step.name, priority: step.priority))
         let operation = instrumentation.start(.operation(step: step.name))
@@ -158,7 +158,7 @@ struct BootExecutionContext: Sendable {
         }
     }
 
-    private func complete(_ step: Step, _ result: StepResult, released: Bool) {
+    private func complete(_ step: Step<any Error>, _ result: StepResult, released: Bool) {
         switch result {
         case .success:
             report(step, .succeeded)
@@ -175,7 +175,7 @@ struct BootExecutionContext: Sendable {
         }
     }
 
-    private func report(_ step: Step, _ phase: BootProgress.Phase, nonFatal: Bool = false) {
+    private func report(_ step: Step<any Error>, _ phase: BootProgress.Phase, nonFatal: Bool = false) {
         progress?.publish(.init(
             id: step.progressID, attempt: attempt, name: step.name, phase: phase,
             isNonFatalFailure: nonFatal
@@ -211,7 +211,7 @@ final class BackgroundGroup: Sendable {
 
     var isReleased: Bool { lock.withLock { $0.phase == .released } }
 
-    func started(_ step: Step) {
+    func started(_ step: Step<any Error>) {
         lock.withLock {
             if $0.phase == .released { continuing(step.progressID, step.name) }
             else { $0.active[step.progressID] = step.name }
@@ -224,7 +224,7 @@ final class BackgroundGroup: Sendable {
         }
     }
 
-    func ended(_ step: Step) -> Bool {
+    func ended(_ step: Step<any Error>) -> Bool {
         lock.withLock {
             $0.active[step.progressID] = nil
             return $0.phase == .released
@@ -275,11 +275,11 @@ final class BootTasks: Sendable {
         self.attempt = attempt
     }
 
-    func enter(_ step: Step) {
+    func enter(_ step: Step<any Error>) {
         lock.withLock { $0.active[step.progressID] = step.name }
     }
 
-    func leave(_ step: Step) {
+    func leave(_ step: Step<any Error>) {
         lock.withLock { $0.active[step.progressID] = nil }
     }
 

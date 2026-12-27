@@ -57,7 +57,7 @@ public struct BootProgress: Identifiable, Sendable {
         /// The step ended with its retained failure.
         case failed(Bootstrap.Failure)
 
-        /// The step returned after cancellation or threw `CancellationError` or `CancellationReason`.
+        /// The step returned after cancellation or reported Swift or Hajime cancellation.
         case cancelled
 
         /// Whether this step has reached its final phase for the attempt.

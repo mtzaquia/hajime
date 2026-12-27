@@ -203,10 +203,10 @@ struct BootstrapObservationTests {
 
         event.resume()
 
-        await #expect(throws: ObservedBootFailure.self) {
+        await expectExecutionError(.failed(ObservedBootFailure.self)) {
             try await firstWaiter.value
         }
-        await #expect(throws: ObservedBootFailure.self) {
+        await expectExecutionError(.failed(ObservedBootFailure.self)) {
             try await secondWaiter.value
         }
         #expect(invalidated.withLock { $0 })
@@ -249,7 +249,7 @@ struct BootstrapObservationTests {
         #expect(await states.next() == .idle)
 
         bootstrap.start()
-        await #expect(throws: ObservedBootFailure.self) {
+        await expectExecutionError(.failed(ObservedBootFailure.self)) {
             try await bootstrap.waitUntilReady()
         }
         #expect(await states.next() == .booting(attempt: 1))
@@ -298,7 +298,7 @@ struct BootstrapObservationTests {
         await bootstrap.cancel()
 
         #expect(await states.next() == .cancelled)
-        await #expect(throws: CancellationError.self) {
+        await expectExecutionError(.cancelled(.explicit)) {
             try await waiter.value
         }
         guard case .cancelled = bootstrap.state else {
@@ -409,7 +409,7 @@ struct BootstrapObservationTests {
         failure = nil
 
         bootstrap.start()
-        await #expect(throws: ObservedReferenceFailure.self) {
+        await expectExecutionError(.failed(ObservedReferenceFailure.self)) {
             try await bootstrap.waitUntilReady()
         }
         #expect(weakFailure != nil)

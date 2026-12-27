@@ -54,7 +54,12 @@ struct ScopeConsumerTests {
         let callback: @Sendable (Result<Int, AuthorizationError>) -> Void = shared.resume(with:)
         callback(.failure(.denied))
         #expect(first.state.isTerminal)
-        await #expect(throws: AuthorizationError.self) { try await first.value }
+        await #expect {
+            try await first.value
+        } throws: { error in
+            guard case .failed(is AuthorizationError) = error as? ExecutionError<any Error> else { return false }
+            return true
+        }
 
         let retry = session.begin(Resumable<Int>("authorization"), policy: .reuse)
         #expect(retry !== first)
@@ -101,21 +106,39 @@ struct ScopeConsumerTests {
         let first = session.begin(Resumable<Void>("authorize"), policy: .replace)
         let reader = Task { try await first.value }
         reader.cancel()
-        await #expect(throws: CancellationError.self) { try await reader.value }
+        await #expect {
+            try await reader.value
+        } throws: { error in
+            guard case .cancelled(.reader) = error as? ExecutionError<any Error> else { return false }
+            return true
+        }
         #expect(first.state == .awaitingResume)
         let second = session.begin(Resumable<Void>("authorize"), policy: .replace)
         await session.cancel()
         await first.cancel()
-        await #expect(throws: CancellationReason.replaced) { try await first.value }
-        await #expect(throws: CancellationReason.scopeEnded) { try await second.value }
+        await #expect {
+            try await first.value
+        } throws: { error in
+            guard case .cancelled(.replaced) = error as? ExecutionError<any Error> else { return false }
+            return true
+        }
+        await #expect {
+            try await second.value
+        } throws: { error in
+            guard case .cancelled(.scopeEnded) = error as? ExecutionError<any Error> else { return false }
+            return true
+        }
         guard case .cancelled(let reason) = first.state else {
             Issue.record("Missing cancellation")
             return
         }
         #expect(reason == .replaced)
         #expect(first.state != second.state)
-        await #expect(throws: CancellationReason.scopeEnded) {
+        await #expect {
             try await session.run("foreground", policy: .reuse) {}
+        } throws: { error in
+            guard case .cancelled(.scopeEnded) = error as? ExecutionError<any Error> else { return false }
+            return true
         }
     }
 

@@ -101,7 +101,7 @@ struct RunLifecycleTests {
             Step("flags") {
                 do {
                     _ = try await event.value
-                } catch is FixtureFailure {
+                } catch ExecutionError<any Error>.failed(is FixtureFailure) {
                     events.withLock { $0.append("fallback") }
                 }
             }
@@ -124,7 +124,7 @@ struct RunLifecycleTests {
             Step("cancel") { throw CancellationError() }
             Step("unexpected") { Issue.record("Continued after cancellation") }
         }
-        await #expect(throws: CancellationError.self) { try await boot.startAndWait() }
+        await expectExecutionError(.cancelled(.explicit)) { try await boot.startAndWait() }
         #expect(boot.state == .cancelled)
         #expect(boot.nonFatalFailures.isEmpty)
     }
@@ -242,7 +242,7 @@ struct RunLifecycleTests {
         try await plan.run()
         #expect(trace.withLock { $0 } == ["received", "open", "received", "open"])
         await boot.cancel()
-        await #expect(throws: CancellationError.self) { try await plan.run() }
+        await expectExecutionError(.cancelled(.explicit)) { try await plan.run() }
     }
 
     @Test("Direct self-dependencies fail even through a nested plan")
@@ -256,7 +256,7 @@ struct RunLifecycleTests {
             }
         }
         owner.withLock { $0 = boot }
-        await #expect(throws: Bootstrap.ReadinessCycle.self) { try await boot.startAndWait() }
+        await expectExecutionError(.dependencyCycle) { try await boot.startAndWait() }
     }
 
     @Test("Ready previews are independent")
@@ -328,7 +328,7 @@ struct RunLifecycleTests {
             try await boot.waitUntilReady()
             #expect(boot.isReady)
         } else {
-            await #expect(throws: CancellationError.self) { try await boot.waitUntilReady() }
+            await expectExecutionError(.cancelled(.explicit)) { try await boot.waitUntilReady() }
             await boot.cancel()
             #expect(boot.state == .cancelled)
         }
@@ -351,7 +351,7 @@ struct RunLifecycleTests {
             await Task.yield()
         }
         first.cancel()
-        await #expect(throws: CancellationError.self) { try await first.value }
+        await expectExecutionError(.cancelled(.reader)) { try await first.value }
         #expect(event.pendingWaiterCount == 1)
         event.resume()
         try await second.value
