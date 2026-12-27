@@ -53,7 +53,7 @@ struct ScopeTests {
             Step("initial") { throw CallbackError.rejected }
         }
         failing.resume(with: Result<Int, Never>.success(2))
-        await expectExecutionError(.failed(CallbackError.self)) { try await failing.value }
+        await #expect(throws: CallbackError.self) { try await failing.value }
         let cancelled = Resumable<Int>("cancelled")
         cancelled.resume(with: .failure(CancellationError()))
         #expect(cancelled.state == .cancelled(.explicit))
@@ -83,7 +83,7 @@ struct ScopeTests {
         }
         #expect(text.state == .awaitingResume)
         first.resume(returning: 1)
-        await expectExecutionError(.cancelled(.replaced)) { try await first.value }
+        await #expect(throws: CancellationReason.replaced) { try await first.value }
         await scope.cancel()
         for stopped in [one, two, different, second] {
             #expect(stopped.state == .cancelled(.scopeEnded))
@@ -115,7 +115,7 @@ struct ScopeTests {
         let middle = scope.begin(Resumable<Int>("pay") {
             Step("unexpected") { Issue.record("Superseded work ran") }
         }, policy: .replace)
-        let complete: @Sendable (Int) -> Step<any Error> = { input in
+        let complete: @Sendable (Int) -> Step = { input in
             Step("complete") {
                 #expect(cleaned.state == .completed)
                 #expect(input == 3)
@@ -197,7 +197,7 @@ struct ScopeTests {
             await Task.yield()
         }
         first.cancel()
-        await expectExecutionError(.cancelled(.reader)) { try await first.value }
+        await #expect(throws: CancellationReason.reader) { try await first.value }
         #expect(!selected.state.isTerminal)
         selected.resume(returning: 5)
         #expect(try await second.value == 5)
@@ -229,7 +229,7 @@ struct ScopeTests {
                 #expect(cleaned.state == .completed)
             }
         }
-        await expectExecutionError(.cancelled(.scopeEnded)) { try await other.value }
+        await #expect(throws: CancellationReason.scopeEnded) { try await other.value }
         #expect(slow.state == .cancelled(.replaced))
         #expect(queued.state == .cancelled(.scopeEnded))
         #expect(!cleaned.state.isTerminal)
@@ -249,7 +249,7 @@ struct ScopeTests {
         let member = scope.begin(Resumable<Void>("sign-out") {
             Step("close") { await scope.cancel() }
         })
-        await expectExecutionError(.cancelled(.scopeEnded)) { try await member.value }
+        await #expect(throws: CancellationReason.scopeEnded) { try await member.value }
         await scope.cancel()
         #expect(sibling.state == .cancelled(.scopeEnded))
     }
@@ -259,15 +259,13 @@ struct ScopeTests {
         var scope: Scope? = Scope()
         weak var retained: Resumable<Int>?
         do {
-            let item = Resumable<Int>("event")
-            retained = item
-            scope?.begin(item, policy: .reuse)
+            retained = scope?.begin(Resumable<Int>("event"), policy: .reuse)
         }
         #expect(retained != nil)
         retained?.resume(returning: 1)
         #expect(retained == nil)
         let pending = Resumable<Int>("pending")
-        scope?.begin(pending)
+        #expect(scope?.begin(pending) === pending)
         scope = nil
         #expect(pending.state == .cancelled(.scopeEnded))
     }
@@ -286,11 +284,11 @@ struct ScopeTests {
         }
         let reader = Task { try await running.value }
         try await started.value
-        scope.begin(running, policy: .replace)
+        #expect(scope.begin(running, policy: .replace) === running)
         #expect(scope.begin(Resumable<Void>("pay"), policy: .reuse) === current)
         await scope.cancel()
         #expect(current.state == .cancelled(.scopeEnded))
-        scope.begin(running)
+        #expect(scope.begin(running) === running)
         #expect(running.state == .running)
         running.resume()
         release.resume()
@@ -303,18 +301,18 @@ struct ScopeTests {
         let other = Scope()
         let payment = owner.begin(Resumable<Int>("pay"), policy: .reuse)
         let existing = other.begin(Resumable<Int>("pay"), policy: .replace)
-        other.begin(payment, policy: .replace)
+        #expect(other.begin(payment, policy: .replace) === payment)
         #expect(existing.state == .awaitingResume)
         await other.cancel()
-        other.begin(payment)
+        #expect(other.begin(payment) === payment)
         #expect(payment.state == .awaitingResume)
         payment.resume(with: .failure(CallbackError.rejected))
         let retry = owner.begin(Resumable<Int>("pay"), policy: .reuse)
-        owner.begin(payment, policy: .replace)
+        #expect(owner.begin(payment, policy: .replace) === payment)
         #expect(retry !== payment)
         #expect(retry.state == .awaitingResume)
         await owner.cancel()
-        await expectExecutionError(.failed(CallbackError.self)) { try await payment.value }
+        await #expect(throws: CallbackError.self) { try await payment.value }
     }
 
     @Test("Closing settles siblings before notifying cancellation observers")
@@ -370,7 +368,7 @@ struct ScopeTests {
             let reused = scope.begin(Resumable<Int>("pay"), policy: .reuse)
             #expect(reused === next)
         }
-        scope.begin(next, policy: .replace)
+        #expect(scope.begin(next, policy: .replace) === next)
         #expect(first.state == .cancelled(.replaced))
         #expect(next.state == .awaitingResume)
         await scope.cancel()

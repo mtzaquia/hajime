@@ -39,7 +39,7 @@ public enum Hajime {
         public let errorType: String
 
         init(_ error: any Error) {
-            self.error = Hajime.unwrap(error)
+            self.error = error
             errorType = hajimeErrorType(error)
         }
     }
@@ -99,7 +99,7 @@ enum HajimeLogTrace {
 }
 
 enum HajimeLogEvent {
-    case timing(BootInstrumentation.Measurement)
+    case timing(Instrumentation.Measurement)
     case bootStarted(stepCount: Int)
     case bootSucceeded
     case bootCancelled
@@ -142,7 +142,7 @@ enum HajimeLogEvent {
         return switch self {
         case .timing(let measurement):
             "[timing][\(String(measurement.runID.uuidString.prefix(8)))] • measured | "
-                + "boot=\(measurement.bootstrap.debugDescription) attempt=\(measurement.attempt) "
+                + "name=\(measurement.name.debugDescription) attempt=\(measurement.attempt) "
                 + "\(measurement.scope.timingDescription) start=\(measurement.startOffset.hajimeDescription) "
                 + "elapsed=\(measurement.duration.hajimeDescription) outcome=\(measurement.outcome.signpostDescription)"
         case let .bootStarted(stepCount):
@@ -231,8 +231,7 @@ extension TaskPriority {
 }
 
 func hajimeErrorType(_ error: any Error) -> String {
-    if error.isDependencyCycle { return "DependencyCycle" }
-    return String(describing: type(of: Hajime.unwrap(error)))
+    String(describing: type(of: error))
 }
 
 private extension Duration {
@@ -244,7 +243,7 @@ private extension Duration {
     }
 }
 
-extension BootInstrumentation.Measurement.Scope {
+extension Instrumentation.Measurement.Scope {
     var timingLogLevel: Hajime.DebugLogLevel {
         switch self {
         case .bootstrap, .plan, .scheduling, .step, .background, .readinessBudget:

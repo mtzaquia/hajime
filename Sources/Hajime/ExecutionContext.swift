@@ -25,30 +25,104 @@ import os
 
 /// A standalone plan only needs timing. A bootstrap also supplies a progress
 /// feed and a lifetime for work released from its required sequence.
-struct BootExecutionContext: Sendable {
-    private typealias StepResult = Result<Void, any Error>
-    let instrumentation: BootRunInstrumentation
-    let attempt: UInt64
-    let progress: BootProgressFeed?
-    let tasks: BootTasks?
-    var group: BackgroundGroup?
-
-    init(
-        instrumentation: BootRunInstrumentation, attempt: UInt64 = 1,
-        progress: BootProgressFeed? = nil, tasks: BootTasks? = nil
-    ) {
-        self.instrumentation = instrumentation
-        self.attempt = attempt
-        self.progress = progress
-        self.tasks = tasks
+struct ExecutionContext: Sendable {
+    struct Boot: Sendable {
+        let id: BootRunID
+        let progress: BootProgressFeed
+        let tasks: BootTasks
+        let stepCount: Int
     }
 
-    func skip(_ step: Step<any Error>) { report(step, .skipped) }
+    typealias Outcome = Result<Void, any Error>
+    private let instrumentation: RunInstrumentation
+    private let boot: Boot?
+    var group: BackgroundGroup?
 
-    func execute(_ step: Step<any Error>) async throws {
-        tasks?.enter(step)
-        defer { tasks?.leave(step) }
-        guard try await step.shouldRun() else { return skip(step) }
+    init(instrumentation: RunInstrumentation, boot: Boot? = nil) {
+        self.instrumentation = instrumentation
+        self.boot = boot
+    }
+
+    // Decide the outcome once, after all required children have returned.
+    // Timing and callers must agree even if cancellation arrived during cleanup.
+    func run(_ plan: PlanNode) async -> Outcome {
+        let result: Outcome = await HajimeLogTrace.withNewID(instrumentation.traceID) {
+            do {
+                try Task.checkCancellation()
+                if let boot {
+                    instrumentation.executionStarted()
+                    hajimeLog.hajimeDebug(.bootStarted(stepCount: boot.stepCount))
+                }
+                try await execute(plan)
+                try Task.checkCancellation()
+                if boot != nil { hajimeLog.hajimeDebug(.bootSucceeded) }
+                return .success(())
+            } catch {
+                let failure: any Error
+                if Task.isCancelled {
+                    failure = boot == nil ? CancellationReason.reader : CancellationReason.explicit
+                } else {
+                    failure = error.operationError
+                }
+                if let boot {
+                    boot.tasks.cancel()
+                    hajimeLog.hajimeDebug(Hajime.isCancellation(failure) ? .bootCancelled : .bootFailed(error: failure))
+                }
+                return .failure(failure)
+            }
+        }
+        instrumentation.finish(result)
+        return result
+    }
+
+    private func execute(_ node: PlanNode) async throws {
+        try Task.checkCancellation()
+        switch node {
+        case .step(let step):
+            try await execute(step)
+        case .sequence(let nodes, let conditions):
+            guard try await conditions.evaluate() else {
+                node.forEachStep { report($0, .skipped) }
+                return
+            }
+            for child in nodes { try await execute(child) }
+        case .background(let child, let budget):
+            try await executeBackground(child, budget: budget)
+        case .parallel(let nodes):
+            try await executeParallel(nodes)
+        }
+    }
+
+    private func executeParallel(_ nodes: [PlanNode]) async throws {
+        let span = instrumentation.start(.parallel)
+        hajimeLog.hajimeDebug(.parallelStarted(childCount: nodes.count))
+        do {
+            if nodes.count == 1, let node = nodes.first {
+                try await execute(node)
+            } else {
+                try await withThrowingDiscardingTaskGroup { group in
+                    for node in nodes { group.addTask { try await execute(node) } }
+                }
+            }
+            try Task.checkCancellation()
+            hajimeLog.hajimeDebug(.parallelSucceeded(childCount: nodes.count))
+            span?.finish(.succeeded)
+        } catch {
+            let outcome = Task.isCancelled ? CancellationError() : error
+            if Hajime.isCancellation(outcome) {
+                hajimeLog.hajimeDebug(.parallelCancelled(childCount: nodes.count))
+            } else {
+                hajimeLog.hajimeDebug(.parallelFailed(childCount: nodes.count, error: outcome))
+            }
+            span?.finish(.init(outcome))
+            throw outcome
+        }
+    }
+
+    func execute(_ step: Step) async throws {
+        boot?.tasks.enter(step)
+        defer { boot?.tasks.leave(step) }
+        guard try await step.shouldRun() else { return report(step, .skipped) }
         try Task.checkCancellation()
         report(step, .running)
         group?.started(step)
@@ -64,8 +138,8 @@ struct BootExecutionContext: Sendable {
         try result.get()
     }
 
-    func executeBackground(_ node: PlanNode, budget: Duration) async throws {
-        guard let tasks, let progress, case .boot(let id) = ExecutionOwner.current?.id else {
+    private func executeBackground(_ node: PlanNode, budget: Duration) async throws {
+        guard let boot else {
             preconditionFailure("Only a bootstrap can declare background work")
         }
         // Waiting on a task handle can elevate it to the waiter's priority.
@@ -76,18 +150,18 @@ struct BootExecutionContext: Sendable {
             names.append(step.name)
             priority = min(priority ?? step.priority, step.priority)
         }
-        let group = BackgroundGroup(attempt: attempt, progress: progress, budget: budget)
+        let group = BackgroundGroup(attempt: boot.id.attempt, progress: boot.progress, budget: budget)
         var child = self
         child.group = group
         let span = instrumentation.start(.background(steps: names))
         let wait = budget > .zero ? instrumentation.start(.readinessBudget(steps: names)) : nil
         let deadline = ContinuousClock.now.advanced(by: budget)
-        let channel = budget > .zero ? AsyncStream.makeStream(of: StepResult.self) : nil
-        let driver = tasks.launch(priority: priority) { [child, sender = channel?.continuation] in
-            let result: StepResult
+        let channel = budget > .zero ? AsyncStream.makeStream(of: Outcome.self) : nil
+        let driver = boot.tasks.launch(priority: priority) { [child, sender = channel?.continuation] in
+            let result: Outcome
             do {
-                try await ExecutionOwner(.boot(id), group: group).run {
-                    try await node.execute(context: child)
+                try await ExecutionOwner(.boot(boot.id), group: group).run {
+                    try await child.execute(node)
                 }
                 result = .success(())
             } catch {
@@ -131,7 +205,7 @@ struct BootExecutionContext: Sendable {
         }
     }
 
-    private func perform(_ step: Step<any Error>) async -> StepResult {
+    private func perform(_ step: Step) async -> Outcome {
         let span = instrumentation.start(.step(name: step.name, priority: step.priority))
         hajimeLog.hajimeDebug(.stepStarted(name: step.name, priority: step.priority))
         let operation = instrumentation.start(.operation(step: step.name))
@@ -148,7 +222,7 @@ struct BootExecutionContext: Sendable {
             group?.recordFailure()
             let outcome = Task.isCancelled ? CancellationError() : error
             operation?.finish(.init(outcome))
-            if outcome.isHajimeCancellation {
+            if Hajime.isCancellation(outcome) {
                 hajimeLog.hajimeDebug(.stepCancelled(name: step.name))
             } else {
                 hajimeLog.hajimeDebug(.stepFailed(name: step.name, error: outcome))
@@ -158,26 +232,27 @@ struct BootExecutionContext: Sendable {
         }
     }
 
-    private func complete(_ step: Step<any Error>, _ result: StepResult, released: Bool) {
+    private func complete(_ step: Step, _ result: Outcome, released: Bool) {
         switch result {
         case .success:
             report(step, .succeeded)
-        case .failure(let error) where error.isHajimeCancellation:
+        case .failure(let error) where Hajime.isCancellation(error):
             report(step, .cancelled)
         case .failure(let error):
-            let failure = Bootstrap.Failure(error)
+            let failure = Hajime.Failure(error)
             report(step, .failed(failure), nonFatal: released)
-            if released {
+            if released, let boot {
                 hajimeLog.hajimeWarning(.nonFatalFailure(
-                    step: step.name, attempt: attempt, errorType: failure.errorType
+                    step: step.name, attempt: boot.id.attempt, errorType: failure.errorType
                 ))
             }
         }
     }
 
-    private func report(_ step: Step<any Error>, _ phase: BootProgress.Phase, nonFatal: Bool = false) {
-        progress?.publish(.init(
-            id: step.progressID, attempt: attempt, name: step.name, phase: phase,
+    private func report(_ step: Step, _ phase: BootProgress.Phase, nonFatal: Bool = false) {
+        guard let boot else { return }
+        boot.progress.publish(.init(
+            id: step.progressID, attempt: boot.id.attempt, name: step.name, phase: phase,
             isNonFatalFailure: nonFatal
         ))
     }
@@ -211,7 +286,7 @@ final class BackgroundGroup: Sendable {
 
     var isReleased: Bool { lock.withLock { $0.phase == .released } }
 
-    func started(_ step: Step<any Error>) {
+    func started(_ step: Step) {
         lock.withLock {
             if $0.phase == .released { continuing(step.progressID, step.name) }
             else { $0.active[step.progressID] = step.name }
@@ -224,7 +299,7 @@ final class BackgroundGroup: Sendable {
         }
     }
 
-    func ended(_ step: Step<any Error>) -> Bool {
+    func ended(_ step: Step) -> Bool {
         lock.withLock {
             $0.active[step.progressID] = nil
             return $0.phase == .released
@@ -275,11 +350,11 @@ final class BootTasks: Sendable {
         self.attempt = attempt
     }
 
-    func enter(_ step: Step<any Error>) {
+    func enter(_ step: Step) {
         lock.withLock { $0.active[step.progressID] = step.name }
     }
 
-    func leave(_ step: Step<any Error>) {
+    func leave(_ step: Step) {
         lock.withLock { $0.active[step.progressID] = nil }
     }
 

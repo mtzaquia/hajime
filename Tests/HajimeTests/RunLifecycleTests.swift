@@ -101,7 +101,7 @@ struct RunLifecycleTests {
             Step("flags") {
                 do {
                     _ = try await event.value
-                } catch ExecutionError<any Error>.failed(is FixtureFailure) {
+                } catch is FixtureFailure {
                     events.withLock { $0.append("fallback") }
                 }
             }
@@ -124,7 +124,7 @@ struct RunLifecycleTests {
             Step("cancel") { throw CancellationError() }
             Step("unexpected") { Issue.record("Continued after cancellation") }
         }
-        await expectExecutionError(.cancelled(.explicit)) { try await boot.startAndWait() }
+        await #expect(throws: CancellationReason.explicit) { try await boot.startAndWait() }
         #expect(boot.state == .cancelled)
         #expect(boot.nonFatalFailures.isEmpty)
     }
@@ -242,7 +242,7 @@ struct RunLifecycleTests {
         try await plan.run()
         #expect(trace.withLock { $0 } == ["received", "open", "received", "open"])
         await boot.cancel()
-        await expectExecutionError(.cancelled(.explicit)) { try await plan.run() }
+        await #expect(throws: CancellationReason.explicit) { try await plan.run() }
     }
 
     @Test("Direct self-dependencies fail even through a nested plan")
@@ -256,7 +256,7 @@ struct RunLifecycleTests {
             }
         }
         owner.withLock { $0 = boot }
-        await expectExecutionError(.dependencyCycle) { try await boot.startAndWait() }
+        await #expect(throws: Hajime.DependencyCycle.self) { try await boot.startAndWait() }
     }
 
     @Test("Ready previews are independent")
@@ -328,7 +328,7 @@ struct RunLifecycleTests {
             try await boot.waitUntilReady()
             #expect(boot.isReady)
         } else {
-            await expectExecutionError(.cancelled(.explicit)) { try await boot.waitUntilReady() }
+            await #expect(throws: CancellationReason.explicit) { try await boot.waitUntilReady() }
             await boot.cancel()
             #expect(boot.state == .cancelled)
         }
@@ -337,8 +337,8 @@ struct RunLifecycleTests {
     @Test("Concurrent runs of a standalone plan have independent waiters and timing")
     func independentRuns() async throws {
         let event = Resumable<Void>("callback")
-        let roots = OSAllocatedUnfairLock(initialState: [BootInstrumentation.Measurement]())
-        let timing = BootInstrumentation.measurements { measurement in
+        let roots = OSAllocatedUnfairLock(initialState: [Instrumentation.Measurement]())
+        let timing = Instrumentation.measurements { measurement in
             #expect(measurement.scope != .scheduling)
             if measurement.scope == .plan { roots.withLock { $0.append(measurement) } }
         }
@@ -351,7 +351,7 @@ struct RunLifecycleTests {
             await Task.yield()
         }
         first.cancel()
-        await expectExecutionError(.cancelled(.reader)) { try await first.value }
+        await #expect(throws: CancellationReason.reader) { try await first.value }
         #expect(event.pendingWaiterCount == 1)
         event.resume()
         try await second.value
@@ -364,7 +364,7 @@ struct RunLifecycleTests {
     @Test("Overlapping identical intervals return to the exact handler that started them")
     func intervals() async throws {
         let active = OSAllocatedUnfairLock(initialState: Set<UUID>())
-        let finished = OSAllocatedUnfairLock(initialState: [BootInstrumentation.Measurement]())
+        let finished = OSAllocatedUnfairLock(initialState: [Instrumentation.Measurement]())
         let boot = Bootstrap(instrumentation: .intervals { interval in
             let id = UUID()
             _ = active.withLock { $0.insert(id) }

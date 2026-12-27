@@ -20,6 +20,7 @@
 //  SOFTWARE.
 //
 
+import Foundation
 import Testing
 @testable import Hajime
 
@@ -204,7 +205,7 @@ struct BackgroundTests {
             await Task.yield()
         }
         await cleanup.releaseFirst()
-        await expectExecutionError(.failed(BackgroundFailure.self)) { try await boot.waitUntilReady() }
+        await #expect(throws: BackgroundFailure.self) { try await boot.waitUntilReady() }
         #expect(commit.state == .awaitingResume)
     }
 
@@ -212,8 +213,8 @@ struct BackgroundTests {
     func failureBeforeTelemetry() async {
         let feed = BootProgressFeed()
         let group = BackgroundGroup(attempt: 1, progress: feed, budget: .seconds(1))
-        let timing = BootRunInstrumentation(
-            bootstrap: "launch", attempt: 1, configuration: .measurements { measurement in
+        let timing = RunInstrumentation(
+            name: "launch", attempt: 1, configuration: .measurements { measurement in
                 switch measurement.scope {
                 case .operation, .step:
                     // Simulate the timer firing synchronously, without sleeping or blocking.
@@ -222,7 +223,10 @@ struct BackgroundTests {
                 }
             }, stepNames: ["failure"]
         )
-        var context = BootExecutionContext(instrumentation: timing, progress: feed)
+        var context = ExecutionContext(instrumentation: timing, boot: .init(
+            id: BootRunID(ownerID: UUID(), attempt: 1), progress: feed,
+            tasks: BootTasks(name: "launch", attempt: 1), stepCount: 1
+        ))
         context.group = group
         await #expect(throws: BackgroundFailure.self) {
             try await context.execute(Step("failure") { throw BackgroundFailure.expected })
@@ -336,7 +340,7 @@ struct BackgroundTests {
             }
         }
 
-        await expectExecutionError(.failed(BackgroundFailure.self)) {
+        await #expect(throws: BackgroundFailure.self) {
             try await bootstrap.startAndWait()
         }
         var replay = bootstrap.progress.makeAsyncIterator()
@@ -428,7 +432,7 @@ struct BackgroundTests {
         try await Task.sleep(for: .milliseconds(250))
         #expect(boot.state == .booting(attempt: 1))
         await probe.releaseFirst()
-        await expectExecutionError(.failed(BackgroundFailure.self)) { try await boot.waitUntilReady() }
+        await #expect(throws: BackgroundFailure.self) { try await boot.waitUntilReady() }
         #expect(boot.nonFatalFailures.isEmpty)
     }
 

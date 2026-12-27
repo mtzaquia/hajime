@@ -25,6 +25,44 @@ import Testing
 
 @Suite("Execution ownership")
 struct ExecutionOwnerTests {
+    @Test("Tasks launched by timing hooks can wait for the observed boot", arguments: [false, true])
+    func timingObserver(atStart: Bool) async throws {
+        let launched = Resumable<Task<Void, any Error>>("launched")
+        let finished = Resumable<Void>("finished")
+        let hold = Resumable<Void>("hold")
+        let (owners, sender) = AsyncStream.makeStream(of: Bootstrap.self)
+        @Sendable func observe() {
+            launched.resume(returning: Task {
+                defer { finished.resume() }
+                let boot = try #require(await owners.first { _ in true })
+                try await boot.waitUntilReady()
+            })
+        }
+        let boot = Bootstrap(instrumentation: .intervals { interval in
+            guard interval.scope == .operation(step: "observed") else { return nil }
+            if atStart { observe() }
+            return { _ in if !atStart { observe() } }
+        }) {
+            Step("observed") {}
+            hold
+        }
+        boot.start()
+        let observer = try await launched.value
+        let deadline = TestDeadline("missing timing observer")
+        while hold.pendingWaiterCount == 0 {
+            try deadline.check()
+            await Task.yield()
+        }
+        sender.yield(boot)
+        while boot.pendingReadinessCount == 0 && !finished.state.isTerminal {
+            try deadline.check()
+            await Task.yield()
+        }
+        hold.resume()
+        try await observer.value
+        await boot.cancel()
+    }
+
     @Test("An app task can wait after its step ends, including during a replacement",
           arguments: [false, true])
     func waitFromAppTask(restart: Bool) async throws {
@@ -144,7 +182,7 @@ struct ExecutionOwnerTests {
         sender.yield(request)
         if cancel {
             try await launched.value.value
-            await expectExecutionError(.cancelled(.explicit)) { try await reader.value }
+            await #expect(throws: CancellationReason.explicit) { try await reader.value }
         } else {
             while request.pendingWaiterCount != 2 {
                 try deadline.check()
@@ -168,6 +206,6 @@ struct ExecutionOwnerTests {
             }
         }
         sender.yield(boot)
-        await expectExecutionError(.dependencyCycle) { try await boot.startAndWait() }
+        await #expect(throws: Hajime.DependencyCycle.self) { try await boot.startAndWait() }
     }
 }

@@ -38,9 +38,6 @@ struct BootRunID: Equatable, Sendable {
 /// all work owned by the run. The coordinator supports Observation, and
 /// ``stateUpdates`` provides the same lifecycle as an asynchronous stream.
 public final class Bootstrap: Observable, Sendable {
-    /// The original error and diagnostic type of a failed boot.
-    public typealias Failure = Hajime.Failure
-
     /// The lifecycle of a coordinator. Equality includes the boot attempt and
     /// ignores error payloads.
     public enum State: Equatable, Sendable {
@@ -51,7 +48,7 @@ public final class Bootstrap: Observable, Sendable {
         /// Required initialization succeeded. Background work may still be running.
         case ready
         /// The plan ended with an unhandled failure.
-        case failed(Failure)
+        case failed(Hajime.Failure)
         /// Readiness was cancelled. Teardown can still be in progress.
         case cancelled
 
@@ -66,8 +63,8 @@ public final class Bootstrap: Observable, Sendable {
         }
     }
 
-    private typealias Outcome = Result<Void, ExecutionError<any Error>>
-    private typealias Waiter = ExecutionWaiter<Void, any Error>
+    private typealias Outcome = Result<Void, any Error>
+    private typealias Waiter = CheckedContinuation<Void, any Error>
 
     private struct Run: Sendable {
         let id: BootRunID
@@ -96,8 +93,8 @@ public final class Bootstrap: Observable, Sendable {
             result = outcome
             state = switch outcome {
             case .success: .ready
-            case .failure(.cancelled): .cancelled
-            case .failure(let error): .failed(Failure(error))
+            case .failure(is CancellationReason): .cancelled
+            case .failure(let error): .failed(Hajime.Failure(error))
             }
             defer { waiters.removeAll() }
             return Array(waiters.values)
@@ -106,7 +103,7 @@ public final class Bootstrap: Observable, Sendable {
 
     private let plan: PlanNode
     private let stepNames: [String]
-    private let instrumentation: BootInstrumentation
+    private let instrumentation: Instrumentation
     private let ownerID = UUID()
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
     private let feed = BootProgressFeed()
@@ -132,8 +129,8 @@ public final class Bootstrap: Observable, Sendable {
     ///   - content: The declarations to execute on each start.
     public init(
         _ name: String = "application",
-        instrumentation: BootInstrumentation = .automatic,
-        @PlanBuilder<Bootstrap, any Error> _ content: () -> PlanBuilder<Bootstrap, any Error>
+        instrumentation: Instrumentation = .automatic,
+        @PlanBuilder<Bootstrap> _ content: () -> PlanBuilder<Bootstrap>
     ) {
         var names: [String] = []
         plan = PlanNode.sequence(content().nodes).preparedForBootstrap(names: &names)
@@ -204,7 +201,7 @@ public final class Bootstrap: Observable, Sendable {
     ///
     /// This step calls ``waitUntilReady()`` when reached. An independent
     /// owner must call ``start()`` to initiate boot.
-    public var readiness: Step<any Error> {
+    public var readiness: Step {
         Step("readiness") { try await self.waitUntilReady() }
     }
 
@@ -223,27 +220,16 @@ public final class Bootstrap: Observable, Sendable {
             let tasks = BootTasks(name: name, attempt: attempt)
             let task = ExecutionOwner(.boot(id)).task { [weak self, name, instrumentation, plan, stepNames, feed] in
                 defer { tasks.finish() }
-                let timing = BootRunInstrumentation(
-                    bootstrap: name, attempt: attempt, configuration: instrumentation,
+                let timing = RunInstrumentation(
+                    name: name, attempt: attempt, configuration: instrumentation,
                     requestedAt: requestedAt, stepNames: stepNames
                 )
-                let context = BootExecutionContext(
-                    instrumentation: timing, attempt: attempt, progress: feed, tasks: tasks
-                )
+                let context = ExecutionContext(instrumentation: timing, boot: .init(
+                    id: id, progress: feed, tasks: tasks, stepCount: stepNames.count
+                ))
                 await prior?.task.value
                 await withTaskCancellationHandler {
-                    let result: Result<Void, any Error>
-                    do {
-                        try Task.checkCancellation()
-                        timing.executionStarted()
-                        try await Self.execute(plan, context: context, stepCount: stepNames.count)
-                        try Task.checkCancellation()
-                        result = .success(())
-                    } catch {
-                        tasks.cancel()
-                        result = .failure(error)
-                    }
-                    timing.finish(result)
+                    let result = await context.run(plan)
                     self?.finish(id, result: result)
                     await tasks.drain()
                 } onCancel: {
@@ -267,16 +253,18 @@ public final class Bootstrap: Observable, Sendable {
     /// task created inside a required step shares its self-wait guard
     /// until the operation returns.
     ///
-    /// - Throws: An ``ExecutionError`` with the original failure, cancellation
-    ///   reason or a dependency cycle if initialization waits for itself.
-    public func waitUntilReady() async throws(ExecutionError<any Error>) {
+    /// - Throws: The original initialization failure, ``CancellationReason`` or
+    ///   ``Hajime/DependencyCycle`` for a direct self-wait. A cancelled waiter
+    ///   gets ``CancellationReason/reader``. Cancelling the bootstrap reports
+    ///   ``CancellationReason/explicit`` to its waiters.
+    public func waitUntilReady() async throws {
         try await waitForSharedResult { id, waiter in
             lock.withLock { storage in
-                if Task.isCancelled { return .failure(.cancelled(.reader)) }
+                if Task.isCancelled { return .failure(CancellationReason.reader) }
                 if let result = storage.result { return result }
                 if let owner = ExecutionOwner.current, case .boot(let run) = owner.id,
                    run.ownerID == ownerID, owner.group?.isReleased != true {
-                    return .failure(.dependencyCycle)
+                    return .failure(Hajime.DependencyCycle())
                 }
                 storage.waiters[id] = waiter
                 return nil
@@ -306,20 +294,19 @@ public final class Bootstrap: Observable, Sendable {
         if caller == nil { await task?.value }
     }
 
-    private func finish(_ id: BootRunID, result: Result<Void, any Error>) {
-        let outcome = result.mapError(ExecutionError<any Error>.init(catching:))
+    private func finish(_ id: BootRunID, result: Outcome) {
         let waiters: [Waiter]? = lock.withLock { storage in
             guard storage.run?.id == id, case .booting = storage.state else { return nil }
-            return storage.settle(outcome)
+            return storage.settle(result)
         }
         // Live and later readiness readers must see the same cancellation.
         guard let waiters else { return }
         notifyStateChanged()
-        waiters.forEach { $0.resume(returning: outcome) }
+        waiters.forEach { $0.resume(with: result) }
     }
 
     private func requestCancellation(caller: BootRunID? = nil, notify: Bool = true) -> Task<Void, Never>? {
-        let outcome: Outcome = .failure(.cancelled(.explicit))
+        let outcome: Outcome = .failure(CancellationReason.explicit)
         let (run, waiters): (Run?, [Waiter]?) = lock.withLock { storage in
             // A step winding down must not cancel the attempt replacing it.
             if let caller, storage.run?.id != caller { return (nil, nil) }
@@ -331,34 +318,12 @@ public final class Bootstrap: Observable, Sendable {
         if let waiters {
             run?.task.cancel()
             if notify { notifyStateChanged() }
-            waiters.forEach { $0.resume(returning: outcome) }
+            waiters.forEach { $0.resume(with: outcome) }
         }
         return run?.task
     }
 
     private func notifyStateChanged() {
         registrar.withMutation(of: self, keyPath: \.state) {}
-    }
-
-    private static func execute(
-        _ plan: PlanNode,
-        context: BootExecutionContext,
-        stepCount: Int
-    ) async throws {
-        try await HajimeLogTrace.withNewID(context.instrumentation.traceID) {
-            hajimeLog.hajimeDebug(.bootStarted(stepCount: stepCount))
-
-            do {
-                try Task.checkCancellation()
-                try await plan.execute(context: context)
-                hajimeLog.hajimeDebug(.bootSucceeded)
-            } catch where error.isHajimeCancellation {
-                hajimeLog.hajimeDebug(.bootCancelled)
-                throw error
-            } catch {
-                hajimeLog.hajimeDebug(.bootFailed(error: error))
-                throw error
-            }
-        }
     }
 }

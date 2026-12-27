@@ -220,7 +220,7 @@ struct BootstrapReadinessTests {
         }
         waiter.cancel()
 
-        await expectExecutionError(.cancelled(.reader)) {
+        await #expect(throws: CancellationReason.reader) {
             try await waiter.value
         }
         #expect(bootstrap.state == .booting(attempt: 1))
@@ -241,10 +241,10 @@ struct BootstrapReadinessTests {
 
         bootstrap.start()
 
-        await expectExecutionError(.failed(ReadinessFailure.self)) {
+        await #expect(throws: ReadinessFailure.self) {
             try await bootstrap.waitUntilReady()
         }
-        await expectExecutionError(.failed(ReadinessFailure.self)) {
+        await #expect(throws: ReadinessFailure.self) {
             try await bootstrap.waitUntilReady()
         }
         guard case .failed = bootstrap.state else {
@@ -266,7 +266,7 @@ struct BootstrapReadinessTests {
 
         #expect(bootstrap.state == .cancelled)
         #expect(!bootstrap.isReady)
-        await expectExecutionError(.cancelled(.explicit)) { try await bootstrap.waitUntilReady() }
+        await #expect(throws: CancellationReason.explicit) { try await bootstrap.waitUntilReady() }
     }
 
     @Test("Explicit cancellation ends the pipe and its waiters")
@@ -286,7 +286,7 @@ struct BootstrapReadinessTests {
 
         await bootstrap.cancel()
 
-        await expectExecutionError(.cancelled(.explicit)) {
+        await #expect(throws: CancellationReason.explicit) {
             try await waiter.value
         }
         try await probe.waitForCancellations(1)
@@ -301,7 +301,7 @@ struct BootstrapReadinessTests {
         let run = Task { try await plan.run() }
         try await probe.waitForStarts(1)
         run.cancel()
-        await expectExecutionError(.cancelled(.reader)) { try await run.value }
+        await #expect(throws: CancellationReason.reader) { try await run.value }
         try await probe.waitForCancellations(1)
     }
 
@@ -312,7 +312,7 @@ struct BootstrapReadinessTests {
             withUnsafeCurrentTask { $0?.cancel() }
             try await plan.run()
         }
-        await expectExecutionError(.cancelled(.reader)) { try await owner.value }
+        await #expect(throws: CancellationReason.reader) { try await owner.value }
     }
 
     @Test("Cancellation followed by restart still awaits required teardown")
@@ -355,7 +355,7 @@ struct BootstrapReadinessTests {
             withUnsafeCurrentTask { $0?.cancel() }
             try await bootstrap.waitUntilReady()
         }
-        await expectExecutionError(.cancelled(.reader)) {
+        await #expect(throws: CancellationReason.reader) {
             try await waiter.value
         }
     }

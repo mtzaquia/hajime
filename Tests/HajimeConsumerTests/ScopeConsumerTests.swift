@@ -31,11 +31,10 @@ struct ScopeConsumerTests {
     func payment() async throws {
         let session = Scope()
         let opened = Resumable<Void>("opened")
-        let payment = Resumable<Int>("payment") {
+        let payment = session.begin(Resumable<Int>("payment") {
             Step("present") { opened.resume() }
-        }
+        }, policy: .replace)
         #expect(payment.name == "payment")
-        session.begin(payment, policy: .replace)
         try await opened.value
         #expect(!payment.state.isTerminal)
         payment.resume(with: .success(7))
@@ -57,8 +56,7 @@ struct ScopeConsumerTests {
         await #expect {
             try await first.value
         } throws: { error in
-            guard case .failed(is AuthorizationError) = error as? ExecutionError<any Error> else { return false }
-            return true
+            error is AuthorizationError
         }
 
         let retry = session.begin(Resumable<Int>("authorization"), policy: .reuse)
@@ -100,46 +98,77 @@ struct ScopeConsumerTests {
         await boot.cancel()
     }
 
+    @Test("A forwarded cancellation belongs to the work, never to the next reader")
+    func forwardedCancellation() async throws {
+        let source = Resumable<Void>("source")
+        let reader = Task { try await source.value }
+        reader.cancel()
+        let result = await reader.result
+        guard case .failure(let error) = result,
+              error as? CancellationReason == .reader else {
+            Issue.record("Expected reader cancellation")
+            return
+        }
+        #expect(source.state == .awaitingResume)
+        source.resume()
+        try await source.value
+
+        let relay = Resumable<Void>("relay")
+        relay.resume(with: result)
+        #expect(relay.state == .cancelled(.explicit))
+        for _ in 0..<2 {
+            await #expect(throws: CancellationReason.explicit) { try await relay.value }
+        }
+        let initial = Resumable<Void>("initial") {
+            Step("await-child") { try await reader.value }
+        }
+        await #expect(throws: CancellationReason.explicit) { try await initial.value }
+        #expect(initial.state == .cancelled(.explicit))
+
+        let work = Plan("work") {
+            Step("await-child") { try await reader.value }
+        }
+        await #expect(throws: CancellationReason.explicit) { try await work.run() }
+        let scope = Scope()
+        await #expect(throws: CancellationReason.explicit) { try await scope.run(work) }
+        await scope.cancel()
+
+        let boot = Bootstrap { work }
+        boot.start()
+        await #expect(throws: CancellationReason.explicit) { try await boot.waitUntilReady() }
+        #expect(boot.state == .cancelled)
+        await boot.cancel()
+        #expect(!Task.isCancelled)
+    }
+
+    @Test("Forwarding an owner's cancellation preserves its reason",
+          arguments: [CancellationReason.explicit, .replaced, .scopeEnded])
+    func forwardedOwnerCancellation(_ reason: CancellationReason) {
+        let relay = Resumable<Void>("relay")
+        relay.resume(throwing: reason)
+        #expect(relay.state == .cancelled(reason))
+    }
+
     @Test("Consumers can distinguish a cancelled reader, replacement and sign-out")
     func cancellationReason() async throws {
         let session = Scope()
         let first = session.begin(Resumable<Void>("authorize"), policy: .replace)
         let reader = Task { try await first.value }
         reader.cancel()
-        await #expect {
-            try await reader.value
-        } throws: { error in
-            guard case .cancelled(.reader) = error as? ExecutionError<any Error> else { return false }
-            return true
-        }
+        await #expect(throws: CancellationReason.reader) { try await reader.value }
         #expect(first.state == .awaitingResume)
         let second = session.begin(Resumable<Void>("authorize"), policy: .replace)
         await session.cancel()
         await first.cancel()
-        await #expect {
-            try await first.value
-        } throws: { error in
-            guard case .cancelled(.replaced) = error as? ExecutionError<any Error> else { return false }
-            return true
-        }
-        await #expect {
-            try await second.value
-        } throws: { error in
-            guard case .cancelled(.scopeEnded) = error as? ExecutionError<any Error> else { return false }
-            return true
-        }
+        await #expect(throws: CancellationReason.replaced) { try await first.value }
+        await #expect(throws: CancellationReason.scopeEnded) { try await second.value }
         guard case .cancelled(let reason) = first.state else {
             Issue.record("Missing cancellation")
             return
         }
         #expect(reason == .replaced)
         #expect(first.state != second.state)
-        await #expect {
-            try await session.run("foreground", policy: .reuse) {}
-        } throws: { error in
-            guard case .cancelled(.scopeEnded) = error as? ExecutionError<any Error> else { return false }
-            return true
-        }
+        await #expect(throws: CancellationReason.scopeEnded) { try await session.run("foreground", policy: .reuse) {} }
     }
 
     @Test("An independent operation belongs to the session across bootstrap restarts")

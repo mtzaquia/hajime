@@ -41,7 +41,7 @@ struct DiagnosticsTests {
     @Test("Teardown warnings use the retiring attempt and only outstanding occurrences")
     func teardownWarning() throws {
         let tasks = BootTasks(name: "app", attempt: 7)
-        var first = Step<any Error>("sync") {}
+        var first = Step("sync") {}
         first.progressID = BootProgress.ID()
         var second = first
         second.progressID = BootProgress.ID()
@@ -62,27 +62,27 @@ struct DiagnosticsTests {
     @Test("Timing events separate readiness, scheduling, and background work")
     func rendersTimingBreakdown() throws {
         let runID = try #require(UUID(uuidString: "12345678-0000-0000-0000-000000000000"))
-        let measurement = BootInstrumentation.Measurement(
-            bootstrap: "app-launch", runID: runID, attempt: 2, stepNames: ["sync-icloud"],
+        let measurement = Instrumentation.Measurement(
+            name: "app-launch", runID: runID, attempt: 2, stepNames: ["sync-icloud"],
             scope: .readinessBudget(steps: ["sync-icloud"]),
             startOffset: .milliseconds(125), duration: .seconds(2),
             outcome: .releasedReadiness
         )
         #expect(HajimeLogEvent.timing(measurement).message ==
-            "[timing][12345678] • measured | boot=\"app-launch\" attempt=2 scope=readiness_budget steps=[\"sync-icloud\"] start=0.125s elapsed=2.000s outcome=released_readiness")
-        let normal: [BootInstrumentation.Measurement.Scope] = [
+            "[timing][12345678] • measured | name=\"app-launch\" attempt=2 scope=readiness_budget steps=[\"sync-icloud\"] start=0.125s elapsed=2.000s outcome=released_readiness")
+        let normal: [Instrumentation.Measurement.Scope] = [
             .bootstrap, .scheduling, .step(name: "store", priority: .userInitiated),
             .background(steps: ["sync"]), .readinessBudget(steps: ["sync"])
         ]
-        let trace: [BootInstrumentation.Measurement.Scope] = [
+        let trace: [Instrumentation.Measurement.Scope] = [
             .operation(step: "store"), .parallel
         ]
         for scope in normal { #expect(scope.timingLogLevel == .normal) }
         for scope in trace { #expect(scope.timingLogLevel == .trace) }
-        #expect(BootInstrumentation.Measurement.Scope.operation(step: "a\nb").timingDescription ==
+        #expect(Instrumentation.Measurement.Scope.operation(step: "a\nb").timingDescription ==
             "scope=operation step=\"a\\nb\"")
-        let failure = BootInstrumentation.Measurement(
-            bootstrap: "app-launch", runID: runID, attempt: 2, stepNames: ["sync-icloud"],
+        let failure = Instrumentation.Measurement(
+            name: "app-launch", runID: runID, attempt: 2, stepNames: ["sync-icloud"],
             scope: .bootstrap, startOffset: .zero, duration: .zero,
             outcome: .init(SensitiveFailure())
         )
@@ -95,14 +95,14 @@ struct DiagnosticsTests {
         let previous = Hajime.debug
         defer { Hajime.debug = previous }
         Hajime.debug = .normal
-        let automatic = BootRunInstrumentation(bootstrap: "launch", attempt: 1, configuration: .automatic, stepNames: [])
+        let automatic = RunInstrumentation(name: "launch", attempt: 1, configuration: .automatic, stepNames: [])
         #if DEBUG
         #expect(automatic.traceID != nil)
         #expect(automatic.start(.step(name: "store", priority: .userInitiated)) != nil)
         #else
         #expect(automatic.traceID == nil)
         #endif
-        let disabled = BootRunInstrumentation(bootstrap: "launch", attempt: 1, configuration: .disabled, stepNames: [])
+        let disabled = RunInstrumentation(name: "launch", attempt: 1, configuration: .disabled, stepNames: [])
         #expect(disabled.traceID == nil)
         #expect(disabled.start(.bootstrap) == nil)
     }

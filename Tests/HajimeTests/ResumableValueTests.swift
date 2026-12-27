@@ -62,10 +62,10 @@ struct ResumableValueTests {
 
         event.resume(throwing: CallbackFailure.expected)
 
-        await expectExecutionError(.failed(CallbackFailure.self)) {
+        await #expect(throws: CallbackFailure.self) {
             try await event.value
         }
-        await expectExecutionError(.failed(CallbackFailure.self)) {
+        await #expect(throws: CallbackFailure.self) {
             try await event.value
         }
     }
@@ -80,7 +80,7 @@ struct ResumableValueTests {
 
         event.resume(throwing: CallbackFailure.expected)
 
-        await expectExecutionError(.failed(CallbackFailure.self)) {
+        await #expect(throws: CallbackFailure.self) {
             try await waiter.value
         }
     }
@@ -115,7 +115,7 @@ struct ResumableValueTests {
 
         cancelledWaiter.cancel()
 
-        await expectExecutionError(.cancelled(.reader)) {
+        await #expect(throws: CancellationReason.reader) {
             try await cancelledWaiter.value
         }
         try await waitForWaiters(1, on: event)
@@ -145,7 +145,7 @@ struct ResumableValueTests {
         event.resume(returning: 2)
         event.resume(throwing: DuplicateCallbackFailure.ignored)
 
-        await expectExecutionError(.failed(CallbackFailure.self)) {
+        await #expect(throws: CallbackFailure.self) {
             try await event.value
         }
     }

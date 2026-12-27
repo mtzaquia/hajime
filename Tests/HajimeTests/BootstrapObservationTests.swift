@@ -203,10 +203,10 @@ struct BootstrapObservationTests {
 
         event.resume()
 
-        await expectExecutionError(.failed(ObservedBootFailure.self)) {
+        await #expect(throws: ObservedBootFailure.self) {
             try await firstWaiter.value
         }
-        await expectExecutionError(.failed(ObservedBootFailure.self)) {
+        await #expect(throws: ObservedBootFailure.self) {
             try await secondWaiter.value
         }
         #expect(invalidated.withLock { $0 })
@@ -249,7 +249,7 @@ struct BootstrapObservationTests {
         #expect(await states.next() == .idle)
 
         bootstrap.start()
-        await expectExecutionError(.failed(ObservedBootFailure.self)) {
+        await #expect(throws: ObservedBootFailure.self) {
             try await bootstrap.waitUntilReady()
         }
         #expect(await states.next() == .booting(attempt: 1))
@@ -268,10 +268,10 @@ struct BootstrapObservationTests {
     @Test("Failure payloads do not change state equality")
     func comparesFailureStatesByPhase() {
         let first = Bootstrap.State.failed(
-            Bootstrap.Failure(ObservedBootFailure.expected(code: 17))
+            Hajime.Failure(ObservedBootFailure.expected(code: 17))
         )
         let second = Bootstrap.State.failed(
-            Bootstrap.Failure(ObservedBootFailure.expected(code: 42))
+            Hajime.Failure(ObservedBootFailure.expected(code: 42))
         )
 
         #expect(first == second)
@@ -298,7 +298,7 @@ struct BootstrapObservationTests {
         await bootstrap.cancel()
 
         #expect(await states.next() == .cancelled)
-        await expectExecutionError(.cancelled(.explicit)) {
+        await #expect(throws: CancellationReason.explicit) {
             try await waiter.value
         }
         guard case .cancelled = bootstrap.state else {
@@ -409,7 +409,7 @@ struct BootstrapObservationTests {
         failure = nil
 
         bootstrap.start()
-        await expectExecutionError(.failed(ObservedReferenceFailure.self)) {
+        await #expect(throws: ObservedReferenceFailure.self) {
             try await bootstrap.waitUntilReady()
         }
         #expect(weakFailure != nil)
@@ -435,7 +435,7 @@ struct BootstrapObservationTests {
         #expect(bootstrap.stateUpdateSubscriberCount == 0)
     }
 
-    private func assertExpectedFailure(_ failure: Bootstrap.Failure) {
+    private func assertExpectedFailure(_ failure: Hajime.Failure) {
         #expect(failure.errorType == "ObservedBootFailure")
         #expect(
             failure.error as? ObservedBootFailure == .expected(code: 17)

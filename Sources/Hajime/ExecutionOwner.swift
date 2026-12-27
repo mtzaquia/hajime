@@ -24,8 +24,9 @@ import Foundation
 import os
 
 /// Why execution or an individual wait ended early.
-public enum CancellationReason: Equatable, Sendable {
-    /// The caller cancelled its own task. Shared work can still be active.
+public enum CancellationReason: Error, Equatable, Sendable {
+    /// The current caller's task was cancelled. Shared work can still be active.
+    /// Forwarding this outcome through a step or callback reports ``explicit``.
     case reader
     /// The owner cancelled the operation or the work reported cancellation.
     case explicit
@@ -33,6 +34,27 @@ public enum CancellationReason: Equatable, Sendable {
     case replaced
     /// The owning scope closed or rejected work after closure.
     case scopeEnded
+}
+
+extension Hajime {
+    /// An execution tried to wait for itself, including by reusing its own scoped plan.
+    public struct DependencyCycle: Error, Sendable {}
+
+    /// Recognizes both Swift task cancellation and every Hajime cancellation reason.
+    public static func isCancellation(_ error: any Error) -> Bool {
+        error is CancellationError || error is CancellationReason
+    }
+}
+
+extension Error {
+    // Only the caller whose task was cancelled gets .reader. Reporting that
+    // cancellation through another operation ends the receiving work.
+    var operationError: any Error {
+        if self is CancellationError || self as? CancellationReason == .reader {
+            return CancellationReason.explicit
+        }
+        return self
+    }
 }
 
 // A new owner replaces the caller's identity. Inline plans inherit it.
@@ -61,6 +83,12 @@ struct ExecutionOwner: Sendable {
     static var current: ExecutionOwner? {
         guard let scope, scope.isActive else { return nil }
         return scope.owner
+    }
+
+    // A synchronous observer can schedule its own tasks. Those tasks never
+    // participate in the work that the observer is measuring.
+    static func observing<T>(_ body: () -> T) -> T {
+        $scope.withValue(nil, operation: body)
     }
 
     static func scoped<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
@@ -102,20 +130,17 @@ struct ExecutionOwner: Sendable {
 
 // Registration and removal must use the same owner lock. Check cancellation
 // again inside registration to cover cancellation just before insertion.
-func waitForSharedResult<Value: Sendable, Failure: Error>(
-    register: @Sendable (UUID, ExecutionWaiter<Value, Failure>) -> Result<Value, ExecutionError<Failure>>?,
-    remove: @Sendable (UUID) -> ExecutionWaiter<Value, Failure>?
-) async throws(ExecutionError<Failure>) -> Value {
-    if Task.isCancelled { throw .cancelled(.reader) }
+func waitForSharedResult<Value: Sendable>(
+    register: @Sendable (UUID, CheckedContinuation<Value, any Error>) -> Result<Value, any Error>?,
+    remove: @Sendable (UUID) -> CheckedContinuation<Value, any Error>?
+) async throws -> Value {
+    if Task.isCancelled { throw CancellationReason.reader }
     let id = UUID()
-    let result = await withTaskCancellationHandler {
-        await withCheckedContinuation { waiter in
-            if let result = register(id, waiter) { waiter.resume(returning: result) }
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { waiter in
+            if let result = register(id, waiter) { waiter.resume(with: result) }
         }
     } onCancel: {
-        remove(id)?.resume(returning: .failure(.cancelled(.reader)))
+        remove(id)?.resume(throwing: CancellationReason.reader)
     }
-    return try result.get()
 }
-
-typealias ExecutionWaiter<Value, Failure: Error> = CheckedContinuation<Result<Value, ExecutionError<Failure>>, Never>

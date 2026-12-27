@@ -55,7 +55,7 @@ public struct BootProgress: Identifiable, Sendable {
         case succeeded
 
         /// The step ended with its retained failure.
-        case failed(Bootstrap.Failure)
+        case failed(Hajime.Failure)
 
         /// The step returned after cancellation or reported Swift or Hajime cancellation.
         case cancelled
@@ -115,7 +115,7 @@ extension Bootstrap {
         /// The diagnostic step name.
         public let name: String
         /// The original error and its diagnostic type.
-        public let failure: Failure
+        public let failure: Hajime.Failure
     }
 }
 

@@ -25,6 +25,29 @@ import Testing
 
 @Suite("Public Hajime examples")
 struct ConsumerTests {
+    @Test("Intervals and measurements name the same owner across plans and bootstraps")
+    func instrumentationNames() async throws {
+        let (names, sink) = AsyncStream.makeStream(of: String.self)
+        let timing = Instrumentation.intervals { interval in
+            guard interval.scope == .plan || interval.scope == .bootstrap else { return nil }
+            return { measurement in
+                #expect(measurement.name == interval.name)
+                #expect(measurement.runID == interval.runID)
+                sink.yield(measurement.name)
+            }
+        }
+        let plan = Plan("refresh") { Step("load") {} }
+        try await plan.run(instrumentation: timing)
+        let boot = Bootstrap("launch", instrumentation: timing) { plan }
+        boot.start()
+        try await boot.waitUntilReady()
+        await boot.cancel()
+        sink.finish()
+        var received: [String] = []
+        for await name in names { received.append(name) }
+        #expect(received == ["refresh", "launch"])
+    }
+
     private func prepare() -> Plan {
         Plan {
             Parallel {
@@ -141,8 +164,7 @@ struct ConsumerTests {
         await #expect {
             try await operation.value
         } throws: { error in
-            guard case .dependencyCycle = error as? ExecutionError<any Error> else { return false }
-            return true
+            error is Hajime.DependencyCycle
         }
         guard case .failed(let failure) = operation.state else {
             Issue.record("Expected a dependency error")

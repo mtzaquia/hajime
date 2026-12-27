@@ -93,7 +93,7 @@ struct BootProgressTests {
     @Test("Only final step phases are terminal")
     func identifiesTerminalPhases() {
         typealias Phase = BootProgress.Phase
-        let failure = Bootstrap.Failure(ProgressFailure.expected(code: 17))
+        let failure = Hajime.Failure(ProgressFailure.expected(code: 17))
 
         #expect(!Phase.running.isTerminal)
         #expect(!Phase.continuing.isTerminal)
@@ -140,7 +140,7 @@ struct BootProgressTests {
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
-        await expectExecutionError(.failed(ProgressFailure.self)) {
+        await #expect(throws: ProgressFailure.self) {
             try await bootstrap.startAndWait()
         }
 
