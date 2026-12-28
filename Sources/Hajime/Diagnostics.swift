@@ -178,7 +178,9 @@ enum HajimeLogEvent {
 enum HajimeWarning {
     case queuedEvents(count: Int)
     case eventFailure(errorType: String)
+    case planFailure(name: String, errorType: String)
     case slowCycleStop
+    case slowReadiness(name: String, missing: Bool)
     case nonFatalFailure(step: String, attempt: UInt64, errorType: String)
     case slowTeardown(boot: String, attempt: UInt64, elapsed: Duration, steps: [String])
 
@@ -188,6 +190,11 @@ enum HajimeWarning {
             "[cycle] waiting for readiness | queued=\(count)"
         case .eventFailure(let errorType):
             "[cycle] event plan failed | error=\(errorType)"
+        case let .planFailure(name, errorType):
+            "[cycle] submitted plan failed | name=\(name.debugDescription) error=\(errorType)"
+        case let .slowReadiness(name, missing):
+            "[cycle] readiness pending after five seconds | name=\(name.debugDescription) "
+                + "phase=\(missing ? "missing" : "initializing")"
         case .slowCycleStop:
             "[cycle] teardown pending after five seconds"
         case let .slowTeardown(boot, attempt, elapsed, steps):

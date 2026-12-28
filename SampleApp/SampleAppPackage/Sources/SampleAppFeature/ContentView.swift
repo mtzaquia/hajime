@@ -210,20 +210,17 @@ public struct ContentView: View {
     }
 }
 
-enum AppEvent: Sendable {
-    case openAccount
-    case unlock
-}
+private struct OpenAccount: Sendable {}
 
 @Observable
 @MainActor
 final class AccountAccess {
-    private var gate: Hajime.Cycle<AppEvent>.Pending<Void>?
-    let application: Hajime.Cycle<AppEvent>
+    private var gate: Hajime.Ephemeral<Void>?
+    let application: Hajime.Cycle
     var isLocked: Bool { gate != nil }
 
     init(instrumentation: Instrumentation) {
-        application = Hajime.start("app", events: AppEvent.self, instrumentation: instrumentation)
+        application = Hajime.start("app", instrumentation: instrumentation)
     }
 
     var unlocked: Step {
@@ -235,13 +232,10 @@ final class AccountAccess {
     func setLocked(_ locked: Bool) {
         if locked {
             guard gate == nil else { return }
-            gate = application.spawn(.ephemeral("unlock"), onEvent: { event in
-                if case .unlock = event { return .finish {} }
-                return .pass
-            })
+            gate = application.spawn(.ephemeral("unlock"))
         } else {
+            gate?.finish()
             gate = nil
-            application.send(.unlock)
         }
     }
 }
@@ -291,7 +285,7 @@ final class BootLab {
     private var startedAt: ContinuousClock.Instant?
     private var runTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
-    private var services: Hajime.Cycle<AppEvent>?
+    private var services: Hajime.Cycle?
     private var launchNumber = 0
     // Old background intervals may end after the next launch has cleared the lab.
     nonisolated private static let measuringLaunch = TaskLocal<UUID?>(wrappedValue: nil)
@@ -332,12 +326,12 @@ final class BootLab {
             append("Account unavailable", kind: .failure)
             return
         }
-        access.application.send(.openAccount)
+        access.application.send(OpenAccount())
     }
 
-    private func navigate() async throws {
+    private func navigate() {
         guard let services else { return }
-        try await services.run("account-link", policy: .replace) {
+        services.submit("account-link", policy: .replace) {
             access.unlocked
             Step("open-account") { @MainActor [weak self, weak services] in
                 try Task.checkCancellation()
@@ -419,8 +413,8 @@ final class BootLab {
         })
     }
 
-    private func startServices() -> Hajime.Cycle<AppEvent> {
-        access.application.spawn(.resident("app-launch"), policy: .replace) {
+    private func startServices() -> Hajime.Cycle {
+        access.application.spawn(.resident("app-launch"), policy: .replace) { _ in
             Step("configure-foundation") {
                 try await Task.sleep(for: .milliseconds(600))
             }
@@ -446,10 +440,10 @@ final class BootLab {
             Step("prepare-routing") {
                 try await Task.sleep(for: .milliseconds(500))
             }
-        } onEvent: { [weak self] event in
-            guard case .openAccount = event else { return .pass }
-            return .handled {
-                Step("route") { @MainActor [weak self] in try await self?.navigate() }
+        } events: {
+            .on(OpenAccount.self) { [weak self] _ in
+                self?.navigate()
+                return .handled
             }
         }
     }

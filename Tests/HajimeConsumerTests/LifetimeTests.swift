@@ -31,17 +31,21 @@ struct LifetimeTests {
     func authentication() async throws {
         var arrivals: [Int] = []
         var delivered: [Int] = []
-        let app = Hajime.start("app", events: Int.self)
-        let login = app.spawn(.ephemeral("login", Int.self), onEvent: { code in
-            arrivals.append(code)
-            guard code == 42 else { return .pass }
-            return .finish { code }
+        let app = Hajime.start("app")
+        let login = app.spawn(.ephemeral("login", Int.self), events: {
+            .on(Int.self) { code in
+                arrivals.append(code)
+                guard code == 42 else { return .pass }
+                return .finish { code }
+            }
         })
-        let session = app.spawn(.resident("session")) {
+        let session = app.spawn(.resident("session")) { _ in
             Step("authenticate") { _ = try await login.value }
-        } onEvent: { event in
-            delivered.append(event)
-            return .handled
+        } events: {
+            .on(Int.self) { event in
+                delivered.append(event)
+                return .handled
+            }
         }
         app.send(1)
         app.send(42)
@@ -60,20 +64,24 @@ struct LifetimeTests {
         let release = Gate()
         var calls = 0
         var fallback: [Int] = []
-        let app = Hajime.start("checkout", events: Int.self, onEvent: { number in
-            fallback.append(number)
-            return .handled
-        })
-        let payment = app.spawn(.ephemeral("payment"), onEvent: { number in
-            if number == 10 {
-                return .finish {
-                    calls += 1
-                    started.open()
-                    await release.wait()
-                    return number
-                }
+        let app = Hajime.start("checkout", events: {
+            .on(Int.self) { number in
+                fallback.append(number)
+                return .handled
             }
-            return .pass
+        })
+        let payment = app.spawn(.ephemeral("payment"), events: {
+            .on(Int.self) { number in
+                if number == 10 {
+                    return .finish {
+                        calls += 1
+                        started.open()
+                        await release.wait()
+                        return number
+                    }
+                }
+                return .pass
+            }
         })
         app.send(10)
         app.send(10)
@@ -91,9 +99,9 @@ struct LifetimeTests {
 
     @Test("Releasing the root stops retained descendants including a pending reader")
     func release() async {
-        var app: Hajime.Cycle<Int>? = Hajime.start("app", events: Int.self)
+        var app: Hajime.Cycle? = Hajime.start("app")
         let session = app!.spawn(.resident("session"))
-        let request = session.spawn(.ephemeral("request"), onEvent: { _ in .finish {} })
+        let request = session.spawn(.ephemeral("request"), events: { .on(Int.self) { _ in .finish {} } })
         app = nil
         #expect(!session.isReady)
         await #expect(throws: CancellationReason.scopeEnded) { try await request.value }
@@ -108,8 +116,8 @@ struct LifetimeTests {
         let returned = Gate()
         let cleanup = Task { await release.wait() }
         var cleaned = false
-        let app = Hajime.start("app", events: Int.self)
-        let child = app.spawn(.resident("child")) {
+        let app = Hajime.start("app")
+        let child = app.spawn(.resident("child")) { _ in
             Step("schedule") { @MainActor in
                 Task { @MainActor in
                     await start.wait()
@@ -138,7 +146,7 @@ struct LifetimeTests {
 
     @Test("Replacing a resident signals cancellation to startup and owned plans before returning")
     func synchronousReplacement() async throws {
-        let app = Hajime.start("app", events: Never.self)
+        let app = Hajime.start("app")
         let starting = Gate()
         let running = Gate()
         let cancellations = OSAllocatedUnfairLock(initialState: 0)
@@ -153,8 +161,8 @@ struct LifetimeTests {
                 }
             }
         }
-        let session = app.spawn(.resident("session"), policy: .replace) { suspended(starting) }
-        let plan = Task { try await session.run("refresh") { suspended(running) } }
+        let session = app.spawn(.resident("session"), policy: .replace) { _ in suspended(starting) }
+        let plan = session.submit("refresh") { suspended(running) }
         await starting.wait()
         await running.wait()
         let next = app.spawn(.resident("session"), policy: .replace)
@@ -166,13 +174,13 @@ struct LifetimeTests {
 
     @Test("A rapid replacement joins both predecessors and buffers early completion")
     func replacement() async throws {
-        let app = Hajime.start("app", events: Int.self)
+        let app = Hajime.start("app")
         let started = Gate()
         let cancelled = Gate()
         let unlock = Gate()
         let cleanup = Task { await unlock.wait() }
         var order: [String] = []
-        let first = app.spawn(.ephemeral("request"), policy: .replace) {
+        let first = app.spawn(.ephemeral("request"), policy: .replace) { _ in
             Step("start") { @MainActor in
                 started.open()
                 await withTaskCancellationHandler {
@@ -180,14 +188,17 @@ struct LifetimeTests {
                 } onCancel: { cancelled.open() }
                 order.append("cleaned")
             }
-        } onEvent: { input in .finish { input } }
+        } events: { .on(Int.self) { input in .finish { input } } }
         await started.wait()
-        let second = app.spawn(.ephemeral("request"), policy: .replace) {
+        let second = app.spawn(.ephemeral("request"), policy: .replace) { _ in
             Step("unused") { Issue.record("Intermediate child started") }
-        } onEvent: { input in .finish { input } }
-        let third = app.spawn(.ephemeral("request"), policy: .replace) {
-            Step("new") { @MainActor in order.append("new") }
-        } onEvent: { input in .finish { input } }
+        } events: { .on(Int.self) { input in .finish { input } } }
+        let third = app.spawn(.ephemeral("request"), policy: .replace) { request in
+            Step("new") { @MainActor in
+                #expect(!request.isPending)
+                order.append("new")
+            }
+        } events: { .on(Int.self) { input in .finish { input } } }
         app.send(42)
         await cancelled.wait()
         #expect(order.isEmpty)
@@ -201,11 +212,11 @@ struct LifetimeTests {
 
     @Test("A resident, two output types and a plan share a name without colliding")
     func isolation() async throws {
-        let app = Hajime.start("app", events: Int.self)
+        let app = Hajime.start("app")
         let resident = app.spawn(.resident("shared"), policy: .reuse)
-        let count = app.spawn(.ephemeral("shared"), policy: .reuse, onEvent: { value in .finish { value } })
-        let text = app.spawn(.ephemeral("shared"), policy: .reuse, onEvent: { value in .finish { String(value) } })
-        try await app.run("shared", policy: .replace) {}
+        let count = app.spawn(.ephemeral("shared"), policy: .reuse, events: { .on(Int.self) { value in .finish { value } } })
+        let text = app.spawn(.ephemeral("shared"), policy: .reuse, events: { .on(Int.self) { value in .finish { String(value) } } })
+        try await app.submit("shared", policy: .replace) {}.value
         #expect(resident.isReady && count.isReady && text.isReady)
         app.send(2)
         #expect(try await text.value == "2")
@@ -218,11 +229,13 @@ struct LifetimeTests {
     func backlog() async throws {
         let release = Gate()
         var received: [Int] = []
-        let root = Hajime.start("app", events: Int.self) {
+        let root = Hajime.start("app") { _ in
             Step("wait") { await release.wait() }
-        } onEvent: { event in
-            received.append(event)
-            return .handled
+        } events: {
+            .on(Int.self) { event in
+                received.append(event)
+                return .handled
+            }
         }
         let updates = root.stateUpdates
         for i in 0..<260 { root.send(i) }
@@ -239,7 +252,7 @@ struct LifetimeTests {
     func progressEnds() async throws {
         let started = Gate()
         let pending = Gate()
-        let app = Hajime.start("app", events: Never.self) {
+        let app = Hajime.start("app") { _ in
             Background {
                 Step("listen") {
                     started.open()
@@ -262,10 +275,10 @@ struct LifetimeTests {
 
     @Test("Readiness preserves the owner cancellation reason for live and late readers")
     func readinessCancellation() async throws {
-        let app = Hajime.start("app", events: Never.self)
+        let app = Hajime.start("app")
         let entered = Gate()
         let pending = Gate()
-        let first = app.spawn(.resident("session"), policy: .replace) {
+        let first = app.spawn(.resident("session"), policy: .replace) { _ in
             Step("restore") {
                 entered.open()
                 await pending.wait()
@@ -284,9 +297,9 @@ struct LifetimeTests {
 
     @Test("A plan can request its owner's stop without waiting for itself")
     func memberStop() async {
-        let app = Hajime.start("app", events: Never.self)
+        let app = Hajime.start("app")
         do {
-            try await app.run("logout") { Step("stop") { await app.stop() } }
+            try await app.submit("logout") { Step("stop") { await app.stop() } }.value
         } catch { #expect(Hajime.isCancellation(error)) }
         await app.stop()
         #expect(app.state == .cancelled(.explicit))

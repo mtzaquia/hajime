@@ -39,7 +39,7 @@ struct ConsumerTests {
         }
         let plan = Plan("refresh") { Step("load") {} }
         try await plan.run(instrumentation: timing)
-        let boot = Hajime.start("launch", events: Never.self, instrumentation: timing) { plan }
+        let boot = Hajime.start("launch", instrumentation: timing) { _ in plan }
         try await boot.ready()
         await boot.stop()
         sink.finish()
@@ -60,7 +60,7 @@ struct ConsumerTests {
 
     @Test("An extracted sequence exposes declarations and replays final progress")
     func progress() async throws {
-        let boot = Hajime.start("app", events: Never.self) { prepare() }
+        let boot = Hajime.start("app") { _ in prepare() }
         #expect(boot.stepCount == 3)
         try await boot.ready()
 
@@ -86,7 +86,7 @@ struct ConsumerTests {
     @Test("A late observer can identify a contained failure with no phase history")
     func containedFailure() async throws {
         struct Offline: Error {}
-        let boot = Hajime.start("app", events: Never.self) {
+        let boot = Hajime.start("app") { _ in
             Background { Step("refresh") { throw Offline() } }
         }
         let live = boot.progress
@@ -108,8 +108,8 @@ struct ConsumerTests {
 
     @Test("A single plan looks up each new lock")
     func navigation() async throws {
-        let app = Hajime.start("app", events: Bool.self) { prepare() }
-        var gate: Hajime.Cycle<Bool>.Pending<Void>?
+        let app = Hajime.start("app") { _ in prepare() }
+        var gate: Hajime.Ephemeral<Void>?
         var visits = 0
         let plan = Plan {
             app.ready
@@ -117,7 +117,7 @@ struct ConsumerTests {
             Step("navigate") { @MainActor in visits += 1 }
         }
         for _ in 0..<2 {
-            gate = app.spawn(.ephemeral("unlock"), onEvent: { _ in .finish {} })
+            gate = app.spawn(.ephemeral("unlock"), events: { .on(Bool.self) { _ in .finish {} } })
             let link = Task { try await plan.run() }
             app.send(true)
             try await link.value
@@ -128,14 +128,16 @@ struct ConsumerTests {
 
     @Test("New and restored callbacks share completion", arguments: [false, true])
     func linking(restoring: Bool) async throws {
-        let app = Hajime.start("app", events: Int.self) { prepare() }
+        let app = Hajime.start("app") { _ in prepare() }
         var opened = false
-        let linking = app.spawn(.ephemeral("link")) {
+        let linking = app.spawn(.ephemeral("link")) { _ in
             if !restoring { Step("open") { @MainActor in opened = true } }
-        } onEvent: { input in
-            .finish {
-                try await app.ready()
-                return input
+        } events: {
+            .on(Int.self) { input in
+                .finish {
+                    try await app.ready()
+                    return input
+                }
             }
         }
         app.send(42)
@@ -146,16 +148,18 @@ struct ConsumerTests {
 
     @Test("Direct and structured self-waits report DependencyCycle", arguments: [false, true])
     func cycleDiagnostics(structured: Bool) async throws {
-        let app = Hajime.start("app", events: Int.self)
-        var operation: Hajime.Cycle<Int>.Pending<Int>!
-        operation = app.spawn(.ephemeral("operation", Int.self), onEvent: { _ in
-            .finish {
-                let current = try #require(operation)
-                if structured {
-                    async let value = current.value
-                    return try await value
+        let app = Hajime.start("app")
+        var operation: Hajime.Ephemeral<Int>!
+        operation = app.spawn(.ephemeral("operation", Int.self), events: {
+            .on(Int.self) { _ in
+                .finish {
+                    let current = try #require(operation)
+                    if structured {
+                        async let value = current.value
+                        return try await value
+                    }
+                    return try await current.value
                 }
-                return try await current.value
             }
         })
         app.send(1)
@@ -170,8 +174,8 @@ struct ConsumerTests {
 
     @Test("A registration shares a typed input across readers")
     func registration() async throws {
-        let app = Hajime.start("app", events: Int.self)
-        let registration = app.spawn(.ephemeral("token"), onEvent: { token in .finish { token } })
+        let app = Hajime.start("app")
+        let registration = app.spawn(.ephemeral("token"), events: { .on(Int.self) { token in .finish { token } } })
         let first = Task { try await registration.value }
         app.send(123)
         #expect(try await first.value == 123)

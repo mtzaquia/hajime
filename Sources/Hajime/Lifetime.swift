@@ -23,7 +23,10 @@
 import Foundation
 
 extension Hajime {
-    /// How to handle a matching plan or child within the same owner.
+    /// A readiness wait reached its deadline. The cycle continues running.
+    public struct Timeout: Error, Sendable {}
+
+    /// How to handle a matching plan or ephemeral within the same owner.
     public enum Policy: Sendable {
         /// Run separately. Independent operations never participate in matching.
         case independent
@@ -38,20 +41,18 @@ extension Hajime {
 
     /// A child that stays alive until its owner ends or explicitly stops it.
     public struct Resident: Sendable {
+        /// How to establish a named resident under one parent.
+        public enum Policy: Sendable {
+            /// Return the active child, keeping its startup and handlers.
+            case reuse
+            /// Cancel the previous child and join its work before starting the next.
+            case replace
+        }
+
         let name: String
 
         /// Declares a long-lived child using a stable diagnostic name.
         public static func resident(_ name: String) -> Self { Self(name: name) }
-    }
-
-    /// A child that ends when an event supplies its final operation.
-    public struct Ephemeral<Output: Sendable>: Sendable {
-        let name: String
-
-        /// Declare the result type here if the handler returns `.pass` before its first `.finish`.
-        public static func ephemeral(_ name: String, _ output: Output.Type = Output.self) -> Self {
-            Self(name: name)
-        }
     }
 
     /// The observable state of a single lifetime.
@@ -62,12 +63,15 @@ extension Hajime {
         case ready
         /// An ephemeral accepted its callback and reserved its outcome.
         case finishing
-        /// Completion succeeded and teardown has returned.
+        /// Successful completion. The onStop closure receives this outcome
+        /// before cleanup. Observers see it once cleanup has returned.
         case finished
         /// Required startup or completion failed.
         case failed(Failure)
         /// Cancellation was requested. Await stop to join cleanup.
         case cancelled(CancellationReason)
+
+        var acceptsCompletion: Bool { self == .initializing || self == .ready }
 
         /// Whether the outcome is fixed, including cancellation during cleanup.
         public var isTerminal: Bool {

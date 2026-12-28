@@ -27,7 +27,7 @@ import Testing
 @Suite("Push token availability", .timeLimit(.minutes(1)))
 @MainActor
 struct PushRegistrationTests {
-    enum Event: Sendable { case registrationFailed, retryRegistration, tokenAvailable, tokenChanged }
+    enum Event: Sendable { case registrationFailed, retryRegistration, tokenChanged }
 
     @Test("Only success releases current and future sessions", arguments: [false, true])
     func recoverableFailure(restart: Bool) async throws {
@@ -37,49 +37,51 @@ struct PushRegistrationTests {
         var failures = 0
         let rotated = Gate()
         let retried = Gate()
-        let app = Hajime.start("app", events: Event.self)
+        let app = Hajime.start("app")
         let register = Step("register") { @MainActor in
             requests += 1
             if requests == 2 { retried.open() }
         }
-        let push = app.spawn(.resident("push"), onEvent: { event in
-            switch event {
-            case .retryRegistration: return .handled { register }
-            case .registrationFailed:
-                failures += 1
-                return .handled
-            default: return .pass
+        let push = app.spawn(.resident("push"), events: {
+            .on(Event.self) { event in
+                switch event {
+                case .retryRegistration: return .handled { register }
+                case .registrationFailed:
+                    failures += 1
+                    return .handled
+                default: return .pass
+                }
             }
         })
-        let available = push.spawn(.ephemeral("push-available")) {
+        let available = push.spawn(.ephemeral("push-available")) { _ in
             register
-        } onEvent: { event in
-            if case .tokenAvailable = event { return .finish {} }
-            return .pass
         }
         func didRegister(_ newToken: Data) {
             guard token != newToken else { return }
             let first = token == nil
             token = newToken
-            app.send(first ? .tokenAvailable : .tokenChanged)
+            if first { available.finish() }
+            else { app.send(Event.tokenChanged) }
         }
-        func session() -> Hajime.Cycle<Event> {
+        func session() -> Hajime.Cycle {
             let associate = Step("associate-device") { @MainActor in
                 associated.append(try #require(token))
                 if associated.count == 2 { rotated.open() }
             }
-            return app.spawn(.resident("session"), policy: .replace) {
+            return app.spawn(.resident("session"), policy: .replace) { _ in
                 app.ready
                 Background {
-                    available
+                    available.wait
                     associate
                 }
-            } onEvent: { event in
-                guard case .tokenChanged = event else { return .pass }
-                return .handled { associate }
+            } events: {
+                .on(Event.self) { event in
+                    guard case .tokenChanged = event else { return .pass }
+                    return .handled { associate }
+                }
             }
         }
-        func expectAssociation(_ session: Hajime.Cycle<Event>) async {
+        func expectAssociation(_ session: Hajime.Cycle) async {
             for await step in session.progress where step.name == "associate-device" && step.phase.isTerminal {
                 guard case .succeeded = step.phase else { Issue.record("Association failed"); return }
                 return
@@ -89,16 +91,16 @@ struct PushRegistrationTests {
         var current = session()
         try await current.ready()
         try await available.ready()
-        app.send(.registrationFailed)
-        #expect(failures == 1 && requests == 1 && !available.state.isTerminal && associated.isEmpty)
+        app.send(Event.registrationFailed)
+        #expect(failures == 1 && requests == 1 && available.isPending && associated.isEmpty)
         if restart {
             let previous = current
             current = session()
             try await current.ready()
             #expect(previous.state == .cancelled(.replaced))
-            #expect(!available.state.isTerminal && associated.isEmpty)
+            #expect(available.isPending && associated.isEmpty)
         }
-        app.send(.retryRegistration)
+        app.send(Event.retryRegistration)
         await retried.wait()
         didRegister(Data([1]))
         await expectAssociation(current)

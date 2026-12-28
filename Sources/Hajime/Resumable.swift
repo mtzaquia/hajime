@@ -80,7 +80,7 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
 
     private struct Binding: Sendable {
         let instrumentation: Instrumentation
-        let onFinish: @Sendable () -> Void
+        let onFinish: @Sendable (State) -> Void
     }
 
     private struct Storage {
@@ -126,6 +126,14 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
             state: initial == nil ? .awaitingResume : .idle,
             initial: initial, continuation: continuation, response: response
         ))
+    }
+
+    // A rejection is the caller's cancellation, not a failure forwarded by
+    // another operation. Preserve .reader and never retain the rejected plan.
+    static func rejected(_ name: String, reason: CancellationReason) -> Resumable {
+        let result = Resumable(name)
+        result.prepareCancellation(reason).deliver()
+        return result
     }
 
     // A plain scoped plan has no external dependency. Its only prerequisite
@@ -260,7 +268,7 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
     // claimed once. Notifications and cancellation handlers may reenter it.
     func bind(
         replacing previous: Resumable?, instrumentation: Instrumentation,
-        onFinish: @escaping @Sendable () -> Void
+        onFinish: @escaping @Sendable (State) -> Void
     ) -> (@Sendable () -> Void)? {
         lock.withLock { storage in
             guard storage.canBind else { return nil }
@@ -366,7 +374,7 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
     private func prepareUpdate<T: Sendable>(
         _ change: @Sendable (inout Storage) -> T
     ) -> (T, @Sendable () -> Void) {
-        let (result, changed, outcome, waiters, retained, finish) = lock.withLock { storage in
+        let (result, changed, outcome, waiters, retained, finish, state) = lock.withLock { storage in
             let previous = storage.state
             let result = change(&storage)
             let changed = storage.state != previous
@@ -382,11 +390,11 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
             }
             let finish = storage.state.isTerminal && storage.task == nil ? storage.binding : nil
             if finish != nil { storage.binding = nil }
-            return (result, changed, outcome, waiters, retained, finish)
+            return (result, changed, outcome, waiters, retained, finish, storage.state)
         }
         return (result, { [self] in
             defer { withExtendedLifetime(retained) {} }
-            finish?.onFinish()
+            finish?.onFinish(state)
             if changed { notifyStateChanged() }
             if let outcome {
                 for waiter in waiters.values { waiter.resume(with: outcome) }

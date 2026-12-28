@@ -48,58 +48,28 @@ final class Scope: Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
 
     private let instrumentation: Instrumentation
+    private let warn: @Sendable (HajimeWarning) -> Void
 
     /// Creates an open scope with one timing configuration for its work.
     ///
-    /// - Parameter instrumentation: Applied to each selected plan and each
-    ///   resumable phase. Reusing an operation shares its existing intervals.
-    init(instrumentation: Instrumentation = .automatic) {
+    /// - Parameters:
+    ///   - instrumentation: Shared by each selected operation and its phases.
+    ///   - warn: Reports a submitted plan's failure once, regardless of readers.
+    init(
+        instrumentation: Instrumentation = .automatic,
+        warn: @escaping @Sendable (HajimeWarning) -> Void = { hajimeLog.hajimeWarning($0) }
+    ) {
         self.instrumentation = instrumentation
+        self.warn = warn
     }
 
     deinit { _ = close() }
 
-    /// Runs a plan owned by this scope and waits for its outcome.
-    ///
-    /// The builder declares work on the caller's actor. Put side effects in
-    /// steps because reuse may select an existing plan. Cancellation of one
-    /// caller only ends its wait. Replacement cancels the previous plan and
-    /// waits for its work to return before starting the new plan.
-    ///
-    /// - Parameters:
-    ///   - name: A stable name without user data, used for matching and timing.
-    ///   - policy: Whether to run independently, replace a match or reuse one.
-    ///   - content: Steps or an existing plan to execute.
-    /// - Throws: The original plan failure, ``CancellationReason`` or
-    ///   ``Hajime/DependencyCycle`` if a plan tries to reuse itself. A caller
-    ///   cancelling its own wait gets ``CancellationReason/reader``.
-    nonisolated(nonsending) func run(
-        _ name: String, policy: Policy = .independent,
-        @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
-    ) async throws {
-        if Task.isCancelled { throw CancellationReason.reader }
-        try await run(Plan(name, content), policy: policy)
-    }
-
-    /// Submits an existing plan to this scope and waits for the selected execution.
-    ///
-    /// An explicit name matches other plans with that name, including inline
-    /// declarations. An unnamed plan matches only copies of itself. Cancelling
-    /// a caller ends its wait while the scope continues to own the work.
-    ///
-    /// - Parameters:
-    ///   - plan: The plan to run without rebuilding its declarations.
-    ///   - policy: Whether to run independently, replace a match or reuse one.
-    /// - Throws: The original plan failure, ``CancellationReason`` or
-    ///   ``Hajime/DependencyCycle`` if a plan tries to reuse itself. A caller
-    ///   cancelling its own wait gets ``CancellationReason/reader``.
-    nonisolated(nonsending) func run(
-        _ plan: Plan, policy: Policy = .independent
-    ) async throws {
-        if Task.isCancelled { throw CancellationReason.reader }
-        let operation = Resumable<Void>(plan: plan)
-        let selected = select(operation, policy: policy, matching: .plan(plan.identity))
-        try await selected.value
+    /// Make the selection synchronously. A stale caller must never replace
+    /// a newer submission after the caller has already been cancelled.
+    func submit(_ plan: Plan, policy: Policy = .independent) -> Resumable<Void> {
+        if Task.isCancelled { return .rejected(plan.name, reason: .reader) }
+        return select(Resumable<Void>(plan: plan), policy: policy, matching: .plan(plan.identity))
     }
 
     /// Binds an operation to this scope and schedules its initial plan.
@@ -138,8 +108,12 @@ final class Scope: Sendable {
             if policy == .reuse, let previous, previous.isPending {
                 return (previous, nil)
             }
-            let publish = operation.bind(replacing: previous, instrumentation: instrumentation) { [weak self] in
+            let publish = operation.bind(replacing: previous, instrumentation: instrumentation) {
+                [weak self, warn, name = operation.name] state in
                 self?.remove(id, key: key)
+                if case .plan = match, case .failed(let failure) = state {
+                    warn(.planFailure(name: name, errorType: failure.errorType))
+                }
             }
             if publish != nil {
                 storage.members[id] = operation

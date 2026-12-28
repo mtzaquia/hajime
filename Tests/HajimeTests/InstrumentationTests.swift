@@ -208,18 +208,18 @@ struct InstrumentationTests {
         let entered = Resumable<Void>("entered")
         let hold = Resumable<Void>("hold")
         let first = Task {
-            try await session.run("sync", policy: .replace) {
+            try await session.submit(Plan("sync") {
                 Step("first") {
                     entered.resume()
                     try await hold.value
                 }
-            }
+            }, policy: .replace).value
         }
         try await entered.value
-        try await session.run(Plan("sync") { Step("second") {} }, policy: .replace)
+        try await session.submit(Plan("sync") { Step("second") {} }, policy: .replace).value
         await #expect(throws: CancellationReason.replaced) { try await first.value }
         await session.cancel()
-        await #expect(throws: CancellationReason.scopeEnded) { try await session.run("closed") {} }
+        await #expect(throws: CancellationReason.scopeEnded) { try await session.submit(Plan("closed") {}).value }
         let roots = recorder.measurements.filter { $0.scope == .plan }
         #expect(roots.map(\.name) == ["sync", "sync"])
         #expect(roots.map(\.outcome) == [.cancelled, .succeeded])

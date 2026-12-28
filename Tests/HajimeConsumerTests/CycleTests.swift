@@ -48,72 +48,78 @@ struct CycleTests {
         let refreshed = Gate()
         let navigated = Gate()
 
-        let app = Hajime.start("application", events: AppEvent.self) {
+        let app = Hajime.start("application") { _ in
             Step("configure") { @MainActor in history.append("configured") }
             Background {
                 Step("analytics") {}
             }
-        } onEvent: { event in
-            switch event {
-            case .foreground:
-                history.append("foreground")
-                refreshed.open()
-                return .handled
-            case .openAccount:
-                return .handled {
-                    Step("navigate") { @MainActor in
-                        history.append("account")
-                        navigated.open()
+        } events: {
+            .on(AppEvent.self) { event in
+                switch event {
+                case .foreground:
+                    history.append("foreground")
+                    refreshed.open()
+                    return .handled
+                case .openAccount:
+                    return .handled {
+                        Step("navigate") { @MainActor in
+                            history.append("account")
+                            navigated.open()
+                        }
                     }
+                default:
+                    return .pass
                 }
-            default:
-                return .pass
             }
         }
 
-        let session = app.spawn(.resident("session")) {
+        let session = app.spawn(.resident("session")) { _ in
             app.ready
             Step("load-account") { @MainActor in history.append("loaded") }
-        } onEvent: { event in
-            switch event {
-            case .foreground:
-                return .pass {
-                    Parallel {
-                        Step("refresh-account") { @MainActor in history.append("refreshed") }
-                        Step("refresh-notifications") {}
+        } events: {
+            .on(AppEvent.self) { event in
+                switch event {
+                case .foreground:
+                    return .pass {
+                        Parallel {
+                            Step("refresh-account") { @MainActor in history.append("refreshed") }
+                            Step("refresh-notifications") {}
+                        }
                     }
+                default:
+                    return .pass
                 }
-            default:
-                return .pass
             }
         }
 
         try await session.ready()
-        let payment = session.spawn(.ephemeral("payment")) {
+        let payment = session.spawn(.ephemeral("payment")) { _ in
             session.ready
             Step("open-provider") { @MainActor in history.append("opened") }
-        } onEvent: { event in
-            switch event {
-            case .payments(.confirmed(id: 42, let code)):
-                return .finish {
-                    history.append("captured")
-                    return "receipt-\(code)"
+        } events: {
+            .on(Payments.Event.self) { event in
+                if case .confirmed(id: 42, let code) = event {
+                    return .finish {
+                        history.append("captured")
+                        return "receipt-\(code)"
+                    }
                 }
-            case .foreground:
+                return .pass
+            }
+            .on(AppEvent.self) { event in
+                guard case .foreground = event else { return .pass }
                 return .pass {
                     Step("check-status") { @MainActor in history.append("checked") }
                 }
-            default:
-                return .pass
             }
         }
 
         try await payment.ready()
-        app.send(.foreground)
+        app.send(AppEvent.foreground)
         await refreshed.wait()
-        app.send(.openAccount)
+        app.send(AppEvent.openAccount)
         await navigated.wait()
-        app.send(.payments(.confirmed(id: 42, code: "ok")))
+        app.send(Payments.Event.confirmed(id: 42, code: "ok"))
         let receipt = try await payment.value
 
         #expect(receipt == "receipt-ok")
@@ -129,35 +135,41 @@ struct CycleTests {
         var order: [String] = []
         let waiting = Gate()
         let forwarded = Gate()
-        let app = Hajime.start("app", events: AppEvent.self, onEvent: { _ in
-            order.append("app")
-            forwarded.open()
-            return .handled
-        })
-        let login = app.spawn(.ephemeral("login"), onEvent: { event in
-            switch event {
-            case .signedIn(let account):
-                return .finish { account }
-            default:
-                return .pass
+        let app = Hajime.start("app", events: {
+            .on(AppEvent.self) { _ in
+                order.append("app")
+                forwarded.open()
+                return .handled
             }
         })
-        let session = app.spawn(.resident("session"), onEvent: { event in
-            guard case .foreground = event else { return .pass }
-            return .pass {
-                Step("fetch-credentials") { @MainActor in
-                    order.append("waiting")
-                    waiting.open()
-                    let account = try await login.value
-                    order.append(account)
+        let login = app.spawn(.ephemeral("login"), events: {
+            .on(AppEvent.self) { event in
+                switch event {
+                case .signedIn(let account):
+                    return .finish { account }
+                default:
+                    return .pass
+                }
+            }
+        })
+        let session = app.spawn(.resident("session"), events: {
+            .on(AppEvent.self) { event in
+                guard case .foreground = event else { return .pass }
+                return .pass {
+                    Step("fetch-credentials") { @MainActor in
+                        order.append("waiting")
+                        waiting.open()
+                        let account = try await login.value
+                        order.append(account)
+                    }
                 }
             }
         })
 
-        app.send(.foreground)
+        app.send(AppEvent.foreground)
         await waiting.wait()
         #expect(order == ["waiting"])
-        app.send(.signedIn("authenticated"))
+        app.send(AppEvent.signedIn("authenticated"))
         await forwarded.wait()
         #expect(order == ["waiting", "authenticated", "app"])
         #expect(session.isReady)
@@ -168,24 +180,26 @@ struct CycleTests {
     func earlyCallback() async throws {
         let release = Gate()
         var captures: [String] = []
-        let app = Hajime.start("app", events: AppEvent.self) {
+        let app = Hajime.start("app") { _ in
             Step("configure") { await release.wait() }
         }
-        let session = app.spawn(.resident("session")) { app.ready }
-        let payment = session.spawn(.ephemeral("payment", String.self)) {
+        let session = app.spawn(.resident("session")) { _ in app.ready }
+        let payment = session.spawn(.ephemeral("payment", String.self)) { _ in
             session.ready
-        } onEvent: { event in
-            guard case .payments(.confirmed(id: 42, let code)) = event else { return .pass }
-            return .finish {
-                #expect(session.isReady)
-                captures.append(code)
-                return code
+        } events: {
+            .on(AppEvent.self) { event in
+                guard case .payments(.confirmed(id: 42, let code)) = event else { return .pass }
+                return .finish {
+                    #expect(session.isReady)
+                    captures.append(code)
+                    return code
+                }
             }
         }
 
-        app.send(.payments(.confirmed(id: 99, code: "unrelated")))
-        app.send(.payments(.confirmed(id: 42, code: "first")))
-        app.send(.payments(.confirmed(id: 42, code: "duplicate")))
+        app.send(AppEvent.payments(.confirmed(id: 99, code: "unrelated")))
+        app.send(AppEvent.payments(.confirmed(id: 42, code: "first")))
+        app.send(AppEvent.payments(.confirmed(id: 42, code: "duplicate")))
         #expect(!app.isReady && !session.isReady && captures.isEmpty)
         release.open()
         #expect(try await payment.value == "first")
@@ -199,14 +213,16 @@ struct CycleTests {
     func inferredOutput() async throws {
         struct Receipt: Equatable { let code: String }
         func capture(_ code: String) async throws -> Receipt { Receipt(code: code) }
-        let app = Hajime.start("app", events: AppEvent.self)
-        let payment = app.spawn(.ephemeral("payment"), onEvent: { event in
-            if case .payments(.confirmed(id: 42, let code)) = event {
-                return .finish { try await capture(code) }
+        let app = Hajime.start("app")
+        let payment = app.spawn(.ephemeral("payment"), events: {
+            .on(AppEvent.self) { event in
+                if case .payments(.confirmed(id: 42, let code)) = event {
+                    return .finish { try await capture(code) }
+                }
+                return .pass
             }
-            return .pass
         })
-        app.send(.payments(.confirmed(id: 42, code: "approved")))
+        app.send(AppEvent.payments(.confirmed(id: 42, code: "approved")))
         let receipt: Receipt = try await payment.value
         #expect(receipt.code == "approved")
         await app.stop()
@@ -216,11 +232,13 @@ struct CycleTests {
     func coldAndWarmLinks() async throws {
         let release = Gate()
         var opened: [URL] = []
-        let app = Hajime.start("application", events: URL.self) {
+        let app = Hajime.start("application") { _ in
             Step("configure-navigation") { await release.wait() }
-        } onEvent: { url in
-            opened.append(url)
-            return .handled
+        } events: {
+            .on(URL.self) { url in
+                opened.append(url)
+                return .handled
+            }
         }
         let account = try #require(URL(string: "example://account"))
         let settings = try #require(URL(string: "example://settings"))
@@ -241,40 +259,48 @@ struct CycleTests {
         let releaseSession = Gate()
         let received = Gate()
         var deliveries: [String] = []
-        let app = Hajime.start("app", events: AppEvent.self) {
+        let app = Hajime.start("app") { _ in
             Step("configure") { await releaseApp.wait() }
-        } onEvent: { _ in
-            deliveries.append("app")
-            return .handled
-        }
-        let session = app.spawn(.resident("session")) {
-            Step("authenticate") { await releaseSession.wait() }
-        } onEvent: { _ in
-            deliveries.append("session")
-            received.open()
-            return .pass
-        }
-        let login = session.spawn(.ephemeral("login"), onEvent: { event in
-            if case .signedIn(let user) = event {
-                return .finish {
-                    releaseSession.open()
-                    return user
-                }
+        } events: {
+            .on(AppEvent.self) { _ in
+                deliveries.append("app")
+                return .handled
             }
-            deliveries.append("login")
-            return .pass
+        }
+        let session = app.spawn(.resident("session")) { _ in
+            Step("authenticate") { await releaseSession.wait() }
+        } events: {
+            .on(AppEvent.self) { _ in
+                deliveries.append("session")
+                received.open()
+                return .pass
+            }
+        }
+        let login = session.spawn(.ephemeral("login"), events: {
+            .on(AppEvent.self) { event in
+                if case .signedIn(let user) = event {
+                    return .finish {
+                        releaseSession.open()
+                        return user
+                    }
+                }
+                deliveries.append("login")
+                return .pass
+            }
         })
 
-        app.send(.openAccount)
+        app.send(AppEvent.openAccount)
         #expect(deliveries == ["login"])
-        app.send(.signedIn("alice"))
+        app.send(AppEvent.signedIn("alice"))
         #expect(try await login.value == "alice")
         // No explicit readiness wait drives this delivery.
         await received.wait()
         #expect(deliveries == ["login", "session"])
-        _ = session.spawn(.resident("new-feature"), onEvent: { _ in
-            Issue.record("A later child received an older event")
-            return .handled
+        _ = session.spawn(.resident("new-feature"), events: {
+            .on(AppEvent.self) { _ in
+                Issue.record("A later child received an older event")
+                return .handled
+            }
         })
         releaseApp.open()
         try await app.ready()
@@ -289,22 +315,26 @@ struct CycleTests {
         let forwarded = Gate()
         var sessionOrder: [Int] = []
         var appOrder: [Int] = []
-        let app = Hajime.start("app", events: Int.self, onEvent: { number in
-            appOrder.append(number)
-            if number == 1 { forwarded.open() }
-            return .handled
-        })
-        let session = app.spawn(.resident("session")) {
-            Step("start") { await release.wait() }
-        } onEvent: { number in
-            sessionOrder.append(number)
-            if number == 1 {
-                app.send(3)
-                return .pass {
-                    Step("refresh") { await finishPlan.wait() }
-                }
+        let app = Hajime.start("app", events: {
+            .on(Int.self) { number in
+                appOrder.append(number)
+                if number == 1 { forwarded.open() }
+                return .handled
             }
-            return .pass
+        })
+        let session = app.spawn(.resident("session")) { _ in
+            Step("start") { await release.wait() }
+        } events: {
+            .on(Int.self) { number in
+                sessionOrder.append(number)
+                if number == 1 {
+                    app.send(3)
+                    return .pass {
+                        Step("refresh") { await finishPlan.wait() }
+                    }
+                }
+                return .pass
+            }
         }
         app.send(1)
         app.send(2)
@@ -318,38 +348,179 @@ struct CycleTests {
         await app.stop()
     }
 
-    @Test("A failed or stopped resident discards pending routes, including their parent delivery")
-    func discardPending() async {
+    @Test("Startup failure and explicit stop release queued events to the parent")
+    func forwardPending() async {
         let fail = Gate()
         let pending = Gate()
         var deliveries: [Int] = []
-        let app = Hajime.start("app", events: Int.self, onEvent: { number in
-            deliveries.append(number)
-            return .handled
+        let app = Hajime.start("app", events: {
+            .on(Int.self) { number in
+                deliveries.append(number)
+                return .handled
+            }
         })
-        let failed = app.spawn(.resident("failed")) {
+        let failed = app.spawn(.resident("failed")) { _ in
             Step("load") {
                 await fail.wait()
                 throw Failure.offline
             }
-        } onEvent: { _ in
-            Issue.record("Delivered after startup failure")
-            return .pass
+        } events: {
+            .on(Int.self) { _ in
+                Issue.record("Delivered after startup failure")
+                return .pass
+            }
         }
         app.send(1)
+        #expect(deliveries.isEmpty)
         fail.open()
         await #expect(throws: Failure.offline) { try await failed.ready() }
         await failed.stop()
-        let stopped = app.spawn(.resident("stopped")) {
+        #expect(deliveries == [1])
+        let stopped = app.spawn(.resident("stopped")) { _ in
             Step("load") { await pending.wait() }
-        } onEvent: { _ in
-            Issue.record("Delivered to a stopped resident")
-            return .pass
+        } events: {
+            .on(Int.self) { _ in
+                Issue.record("Delivered to a stopped resident")
+                return .pass
+            }
         }
         app.send(2)
+        #expect(deliveries == [1])
         await stopped.stop()
         app.send(3)
-        #expect(deliveries == [3])
+        #expect(deliveries == [1, 2, 3])
+        await app.stop()
+    }
+
+    @Test("Rapid replacement continues only the original route and respects the next readiness queue")
+    func replacePending() async throws {
+        let release = Gate()
+        var visited: [Int] = []
+        var received: [Int] = []
+        var fallback: [Int] = []
+        let app = Hajime.start("app", events: {
+            .on(Int.self) { fallback.append($0); return .handled }
+        })
+        let older = app.spawn(.resident("router")) { _ in
+            Step("prepare") { await release.wait() }
+        } events: {
+            .on(Int.self) { number in
+                received.append(number)
+                return number == 2 ? .handled : .pass
+            }
+        }
+        func replace() -> Hajime.Cycle {
+            let gate = Gate()
+            return app.spawn(.resident("session"), policy: .replace) { _ in
+                Step("wait") { await gate.wait() }
+            } events: {
+                .on(Int.self) { _ in
+                    Issue.record("An old event reached a new session")
+                    return .handled
+                }
+            }
+        }
+        _ = replace()
+        let observer = app.spawn(.ephemeral("observe"), events: {
+            .on(Int.self) { visited.append($0); return .pass }
+        })
+        app.send(1)
+        app.send(2)
+        _ = replace()
+        app.send(3)
+        let latest = replace()
+        #expect(visited == [1, 2, 3])
+        #expect(received.isEmpty && fallback.isEmpty)
+        release.open()
+        try await older.ready()
+        #expect(received == [1, 2, 3])
+        #expect(fallback == [1, 3])
+        #expect(visited == [1, 2, 3])
+        await latest.stop()
+        await observer.stop()
+        #expect(fallback == [1, 3])
+        await app.stop()
+    }
+
+    @Test("Replacing a resident from a draining handler forwards only the remaining events")
+    func replaceDuringDrain() async throws {
+        let release = Gate()
+        var local: [Int] = []
+        var fallback: [Int] = []
+        let app = Hajime.start("app", events: {
+            .on(Int.self) { fallback.append($0); return .handled }
+        })
+        let session = app.spawn(.resident("session")) { _ in
+            Step("startup") { await release.wait() }
+        } events: {
+            .on(Int.self) { [weak app] number in
+                local.append(number)
+                if number == 2 {
+                    app?.send(4)
+                    _ = app?.spawn(.resident("session"), policy: .replace)
+                    return .pass
+                }
+                return .handled
+            }
+        }
+        app.send(1)
+        app.send(2)
+        app.send(3)
+        release.open()
+        await #expect(throws: CancellationReason.replaced) { try await session.ready() }
+        await session.stop()
+        #expect(local == [1, 2])
+        #expect(fallback == [2, 3, 4])
+        await app.stop()
+    }
+
+    @Test("The fallback can reuse the replacement without delivering the old link to it")
+    func replacementVisibleToFallback() async throws {
+        weak var owner: Hajime.Cycle?
+        var observed: Hajime.Cycle?
+        let app = Hajime.start("app", events: {
+            .on(AppEvent.self) { _ in
+                observed = owner?.spawn(.resident("session"))
+                return .handled
+            }
+        })
+        owner = app
+        let gate = Gate()
+        _ = app.spawn(.resident("session")) { _ in
+            Step("wait") { await gate.wait() }
+        } events: {
+            .on(AppEvent.self) { _ in .handled }
+        }
+        app.send(AppEvent.openAccount)
+        #expect(observed == nil)
+        let next = app.spawn(.resident("session"), policy: .replace, events: {
+            .on(AppEvent.self) { _ in Issue.record("Replacement inherited the link"); return .handled }
+        })
+        try await next.ready()
+        #expect(observed === next)
+        await app.stop()
+    }
+
+    @Test("Closing a subtree skips retiring siblings and never widens a local send", arguments: [false, true])
+    func closeSubtree(stopRoot: Bool) async {
+        var fallback: [Int] = []
+        let app = Hajime.start("app", events: {
+            .on(Int.self) { fallback.append($0); return .handled }
+        })
+        let session = app.spawn(.resident("session"))
+        _ = session.spawn(.resident("other"), events: {
+            .on(Int.self) { _ in Issue.record("Delivered to retiring sibling"); return .pass }
+        })
+        let gate = Gate()
+        _ = session.spawn(.resident("waiting")) { _ in
+            Step("wait") { await gate.wait() }
+        } events: {
+            .on(Int.self) { _ in Issue.record("Delivered to stopped child"); return .pass }
+        }
+        app.send(1)
+        session.send(2)
+        await (stopRoot ? app : session).stop()
+        #expect(fallback == (stopRoot ? [] : [1]))
         await app.stop()
     }
 
@@ -357,20 +528,24 @@ struct CycleTests {
     func links() async throws {
         let gate = Gate()
         var ordinary: [URL] = []
-        let app = Hajime.start("app", events: URL.self) {
+        let app = Hajime.start("app") { _ in
             Step("prepare-router") { await gate.wait() }
-        } onEvent: { url in
-            ordinary.append(url)
-            return .handled
-        }
-        let login = app.spawn(.ephemeral("login"), onEvent: { url in
-            if url.host == "callback" {
-                return .finish {
-                    try await app.ready()
-                    return url
-                }
+        } events: {
+            .on(URL.self) { url in
+                ordinary.append(url)
+                return .handled
             }
-            return .pass
+        }
+        let login = app.spawn(.ephemeral("login"), events: {
+            .on(URL.self) { url in
+                if url.host == "callback" {
+                    return .finish {
+                        try await app.ready()
+                        return url
+                    }
+                }
+                return .pass
+            }
         })
         let callback = try #require(URL(string: "example://callback"))
         let account = try #require(URL(string: "example://account"))
@@ -387,16 +562,18 @@ struct CycleTests {
 
     @Test("A callback from inside startup cannot override a startup failure")
     func failedStart() async {
-        let app = Hajime.start("app", events: AppEvent.self)
+        let app = Hajime.start("app")
         var received = false
-        let login = app.spawn(.ephemeral("login")) {
+        let login = app.spawn(.ephemeral("login")) { _ in
             Step("open") { @MainActor in
-                app.send(.signedIn("early"))
+                app.send(AppEvent.signedIn("early"))
                 throw Failure.offline
             }
-        } onEvent: { _ in
-            received = true
-            return .finish { Issue.record("Captured after startup failed") }
+        } events: {
+            .on(AppEvent.self) { _ in
+                received = true
+                return .finish { Issue.record("Captured after startup failed") }
+            }
         }
         await #expect(throws: Failure.offline) { _ = try await login.value }
         await #expect(throws: Failure.offline) { try await login.ready() }
@@ -406,10 +583,10 @@ struct CycleTests {
 
     @Test("Readiness failures settle pending values without waiting for an event")
     func startupFailure() async {
-        let app = Hajime.start("app", events: AppEvent.self)
+        let app = Hajime.start("app")
         let fail = Plan { Step("load") { throw Failure.offline } }
-        let session = app.spawn(.resident("session")) { fail }
-        let payment = app.spawn(.ephemeral("payment")) { fail } onEvent: { _ in .finish { 42 } }
+        let session = app.spawn(.resident("session")) { _ in fail }
+        let payment = app.spawn(.ephemeral("payment")) { _ in fail } events: { .on(AppEvent.self) { _ in .finish { 42 } } }
         await #expect(throws: Failure.offline) { try await session.ready() }
         await #expect(throws: Failure.offline) { _ = try await payment.value }
         #expect(app.isReady)
@@ -422,51 +599,65 @@ struct CycleTests {
         let release = Gate()
         let done = Gate()
         var order: [String] = []
-        let app = Hajime.start("app", events: AppEvent.self, onEvent: { _ in
-            order.append("app")
-            done.open()
-            return .handled
+        let app = Hajime.start("app", events: {
+            .on(AppEvent.self) { _ in
+                order.append("app")
+                done.open()
+                return .handled
+            }
         })
-        let oldest = app.spawn(.resident("oldest"), onEvent: { _ in
-            order.append("oldest")
-            return .pass
+        let oldest = app.spawn(.resident("oldest"), events: {
+            .on(AppEvent.self) { _ in
+                order.append("oldest")
+                return .pass
+            }
         })
-        let removed = app.spawn(.resident("removed"), onEvent: { _ in
-            Issue.record("A stopped child received the event")
-            return .handled
+        let removed = app.spawn(.resident("removed"), events: {
+            .on(AppEvent.self) { _ in
+                Issue.record("A stopped child received the event")
+                return .handled
+            }
         })
-        let payment = app.spawn(.ephemeral("payment"), onEvent: { event in
-            if case .payments(.receiptUpdated) = event { return .finish { 42 } }
-            order.append("payment")
-            return .pass
+        let payment = app.spawn(.ephemeral("payment"), events: {
+            .on(AppEvent.self) { event in
+                if case .payments(.receiptUpdated) = event { return .finish { 42 } }
+                order.append("payment")
+                return .pass
+            }
         })
-        let login = payment.spawn(.resident("login"), onEvent: { event in
-            guard case .foreground = event else { return .pass }
-            order.append("login")
-            return .pass {
-                Step("refresh") {
-                    suspended.open()
-                    await release.wait()
+        let login = payment.spawn(.resident("login"), events: {
+            .on(AppEvent.self) { event in
+                guard case .foreground = event else { return .pass }
+                order.append("login")
+                return .pass {
+                    Step("refresh") {
+                        suspended.open()
+                        await release.wait()
+                    }
                 }
             }
         })
-        _ = app.spawn(.resident("newest"), onEvent: { _ in
-            order.append("newest")
-            return .pass
+        _ = app.spawn(.resident("newest"), events: {
+            .on(AppEvent.self) { _ in
+                order.append("newest")
+                return .pass
+            }
         })
 
-        app.send(.foreground)
+        app.send(AppEvent.foreground)
         await suspended.wait()
         #expect(order == ["newest", "login"])
         await removed.stop()
-        _ = oldest.spawn(.resident("late"), onEvent: { _ in
-            Issue.record("A new child received an earlier event")
-            return .handled
+        _ = oldest.spawn(.resident("late"), events: {
+            .on(AppEvent.self) { _ in
+                Issue.record("A new child received an earlier event")
+                return .handled
+            }
         })
         release.open()
         await done.wait()
         #expect(order == ["newest", "login", "payment", "oldest", "app"])
-        app.send(.payments(.receiptUpdated))
+        app.send(AppEvent.payments(.receiptUpdated))
         #expect(try await payment.value == 42)
         #expect(!login.isReady)
         await app.stop()
@@ -476,22 +667,26 @@ struct CycleTests {
     func failedPlans() async {
         let delivery = Gate()
         var events: [String] = []
-        let app = Hajime.start("app", events: AppEvent.self, onEvent: { event in
-            if case .foreground = event { events.append("foreground") }
-            else { Issue.record("Consumed event reached the root") }
-            delivery.open()
-            return .handled
+        let app = Hajime.start("app", events: {
+            .on(AppEvent.self) { event in
+                if case .foreground = event { events.append("foreground") }
+                else { Issue.record("Consumed event reached the root") }
+                delivery.open()
+                return .handled
+            }
         })
         let consumed = Gate()
         let fail = Plan { Step("offline") { throw Failure.offline } }
-        let session = app.spawn(.resident("session"), onEvent: { event in
-            switch event {
-            case .background: return .handled { Step("consume") { consumed.open() }; fail }
-            default: return .pass { fail }
+        let session = app.spawn(.resident("session"), events: {
+            .on(AppEvent.self) { event in
+                switch event {
+                case .background: return .handled { Step("consume") { consumed.open() }; fail }
+                default: return .pass { fail }
+                }
             }
         })
-        app.send(.background)
-        app.send(.foreground)
+        app.send(AppEvent.background)
+        app.send(AppEvent.foreground)
         await delivery.wait()
         await consumed.wait()
         #expect(events == ["foreground"])
@@ -501,8 +696,8 @@ struct CycleTests {
 
     @Test("Cancelling one reader leaves the payment and its other reader alive")
     func readers() async throws {
-        let app = Hajime.start("app", events: AppEvent.self)
-        let payment = app.spawn(.ephemeral("payment"), onEvent: { _ in .finish { 42 } })
+        let app = Hajime.start("app")
+        let payment = app.spawn(.ephemeral("payment"), events: { .on(AppEvent.self) { _ in .finish { 42 } } })
         let started = Gate()
         let reader = Task {
             started.open()
@@ -512,7 +707,7 @@ struct CycleTests {
         await started.wait()
         reader.cancel()
         await #expect(throws: CancellationReason.reader) { _ = try await reader.value }
-        app.send(.payments(.receiptUpdated))
+        app.send(AppEvent.payments(.receiptUpdated))
         #expect(try await survivor.value == 42)
         #expect(try await payment.value == 42)
         await app.stop()
@@ -527,41 +722,45 @@ struct CycleTests {
         let cleaning = Gate()
         let release = Gate()
         let cleanup = Task { await release.wait() }
-        let app = Hajime.start("app", events: AppEvent.self, onEvent: { _ in
-            deliveries += 1
-            return .handled
+        let app = Hajime.start("app", events: {
+            .on(AppEvent.self) { _ in
+                deliveries += 1
+                return .handled
+            }
         })
         let session = app.spawn(.resident("session"))
-        let payment = session.spawn(.ephemeral("payment"), onEvent: { _ in .finish { 42 } })
-        let login = payment.spawn(.ephemeral("login"), onEvent: { event in
-            switch event {
-            case .signedIn(let account): return .finish { account }
-            default:
-                return .pass {
-                    Step("pending") { @MainActor in
-                        defer { cleaned = true }
-                        entered.open()
-                        await pending.wait()
-                        cleaning.open()
-                        await cleanup.value
+        let payment = session.spawn(.ephemeral("payment"), events: { .on(AppEvent.self) { _ in .finish { 42 } } })
+        let login = payment.spawn(.ephemeral("login"), events: {
+            .on(AppEvent.self) { event in
+                switch event {
+                case .signedIn(let account): return .finish { account }
+                default:
+                    return .pass {
+                        Step("pending") { @MainActor in
+                            defer { cleaned = true }
+                            entered.open()
+                            await pending.wait()
+                            cleaning.open()
+                            await cleanup.value
+                        }
                     }
                 }
             }
         })
 
-        app.send(.foreground)
+        app.send(AppEvent.foreground)
         await entered.wait()
         let stop = Task { await session.stop() }
         await cleaning.wait()
         #expect(!cleaned && !session.isReady && !login.isReady)
-        app.send(.signedIn("late"))
+        app.send(AppEvent.signedIn("late"))
         #expect(deliveries == 1)
         release.open()
         await stop.value
         #expect(cleaned && deliveries == 1)
         await #expect(throws: CancellationReason.scopeEnded) { _ = try await payment.value }
         await #expect(throws: CancellationReason.scopeEnded) { _ = try await login.value }
-        let rejected = session.spawn(.ephemeral("late"), onEvent: { _ in .finish { 1 } })
+        let rejected = session.spawn(.ephemeral("late"), events: { .on(AppEvent.self) { _ in .finish { 1 } } })
         await #expect(throws: CancellationReason.scopeEnded) { _ = try await rejected.value }
         #expect(app.isReady)
         await app.stop()
@@ -572,9 +771,9 @@ struct CycleTests {
         let started = Gate()
         let pending = Gate()
         var cleaned = false
-        let app = Hajime.start("app", events: AppEvent.self)
-        let payment = app.spawn(.ephemeral("payment"), onEvent: { _ in .finish { 42 } })
-        let provider = payment.spawn(.resident("provider")) {
+        let app = Hajime.start("app")
+        let payment = app.spawn(.ephemeral("payment"), events: { .on(AppEvent.self) { _ in .finish { 42 } } })
+        let provider = payment.spawn(.resident("provider")) { _ in
             Background {
                 Step("listen") { @MainActor in
                     defer { cleaned = true }
@@ -584,7 +783,7 @@ struct CycleTests {
             }
         }
         await started.wait()
-        app.send(.payments(.receiptUpdated))
+        app.send(AppEvent.payments(.receiptUpdated))
         #expect(try await payment.value == 42)
         #expect(cleaned && !provider.isReady && app.isReady)
         await app.stop()
@@ -592,12 +791,14 @@ struct CycleTests {
 
     @Test("A finishing child can request sign-out without joining itself")
     func signOutFromChild() async {
-        let app = Hajime.start("app", events: AppEvent.self)
+        let app = Hajime.start("app")
         let session = app.spawn(.resident("session"))
-        let invalidation = session.spawn(.ephemeral("invalidate"), onEvent: { _ in
-            .finish { await session.stop() }
+        let invalidation = session.spawn(.ephemeral("invalidate"), events: {
+            .on(AppEvent.self) { _ in
+                .finish { await session.stop() }
+            }
         })
-        app.send(.background)
+        app.send(AppEvent.background)
         await #expect(throws: CancellationReason.scopeEnded) { try await invalidation.value }
         await session.stop()
         #expect(!session.isReady && app.isReady)
@@ -608,15 +809,17 @@ struct CycleTests {
     func interruptCompletion() async {
         let started = Gate()
         let pending = Gate()
-        let app = Hajime.start("app", events: AppEvent.self)
-        let payment = app.spawn(.ephemeral("payment"), onEvent: { _ in
-            .finish {
-                started.open()
-                await pending.wait()
-                return 42
+        let app = Hajime.start("app")
+        let payment = app.spawn(.ephemeral("payment"), events: {
+            .on(AppEvent.self) { _ in
+                .finish {
+                    started.open()
+                    await pending.wait()
+                    return 42
+                }
             }
         })
-        app.send(.payments(.receiptUpdated))
+        app.send(AppEvent.payments(.receiptUpdated))
         await started.wait()
         await payment.stop()
         await #expect(throws: CancellationReason.explicit) { _ = try await payment.value }

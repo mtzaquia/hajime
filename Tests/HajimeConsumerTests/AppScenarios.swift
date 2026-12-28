@@ -27,12 +27,11 @@ import Testing
 @Suite("Application scenarios", .timeLimit(.minutes(1)))
 @MainActor
 struct AppScenarios {
-    private enum Event: Sendable {
-        case openURL(URL)
+    private enum SceneEvent: Sendable {
         case foreground
         case background
-        case unlocked
     }
+    private struct Unlocked: Sendable {}
 
     // Local fixtures only. A real app delegates validation, correlation and
     // exchanging the callback to the provider for the current request.
@@ -42,14 +41,14 @@ struct AppScenarios {
     @Test("Only the current profile configures the SDK before session readiness")
     func profileSetup() async throws {
         enum LoadError: Error { case offline }
-        let app = Hajime.start("app", events: Event.self)
+        let app = Hajime.start("app")
         let loading = Gate()
         let release = Gate()
         // This request can return a stale result even after caller cancellation.
         let outstanding = Task { await release.wait(); return Account(id: 1) }
         var configured: [Int] = []
-        func signIn(_ load: @escaping @MainActor @Sendable () async throws -> Account) -> Hajime.Cycle<Event> {
-            app.spawn(.resident("session"), policy: .replace) {
+        func signIn(_ load: @escaping @MainActor @Sendable () async throws -> Account) -> Hajime.Cycle {
+            app.spawn(.resident("session"), policy: .replace) { _ in
                 app.ready
                 Step("configure-sdk") { @MainActor in
                     let profile = try await load()
@@ -87,51 +86,56 @@ struct AppScenarios {
         var signInPresented = false
         var exchanges = 0
         var captures = 0
-        let app = Hajime.start("app", events: Event.self, onEvent: { event in
-            guard case .openURL(let url) = event else { return .pass }
-            // A return link for an expired or already completed request is never navigation.
-            if url.host == "pay" || url.host == "sso" { return .handled }
-            routed.append(url)
-            return .handled
+        let app = Hajime.start("app", events: {
+            .on(URL.self) { url in
+                // A return link for an expired or already completed request is never navigation.
+                if url.host == "pay" || url.host == "sso" { return .handled }
+                routed.append(url)
+                return .handled
+            }
         })
         let session = app.spawn(.resident("session"))
-        let login = session.spawn(.ephemeral("sso")) {
+        let login = session.spawn(.ephemeral("sso")) { _ in
             Step("present-sign-in") { @MainActor in signInPresented = true }
-        } onEvent: { event in
-            if case .openURL(ssoReturn) = event {
-                return .finish {
-                    exchanges += 1
-                    return Account(id: 1)
+        } events: {
+            .on(URL.self) { url in
+                if url == ssoReturn {
+                    return .finish {
+                        exchanges += 1
+                        return Account(id: 1)
+                    }
                 }
+                return .pass
             }
-            return .pass
         }
-        let payment = session.spawn(.ephemeral("payment")) {
+        let payment = session.spawn(.ephemeral("payment")) { _ in
             Step("open-browser") { @MainActor in browser.append(checkout) }
-        } onEvent: { event in
-            if case .openURL(paymentReturn) = event {
-                return .finish {
-                    captures += 1
-                    return Receipt(id: 2)
+        } events: {
+            .on(URL.self) { url in
+                if url == paymentReturn {
+                    return .finish {
+                        captures += 1
+                        return Receipt(id: 2)
+                    }
                 }
+                return .pass
             }
-            return .pass
         }
         try await login.ready()
         try await payment.ready()
         #expect(signInPresented && browser == [checkout])
-        app.send(.openURL(stale))
-        app.send(.openURL(ordinary))
+        app.send(stale)
+        app.send(ordinary)
         #expect(login.state == .ready && payment.state == .ready)
         let first = paymentFirst ? paymentReturn : ssoReturn
-        app.send(.openURL(first))
-        app.send(.openURL(first))
+        app.send(first)
+        app.send(first)
         #expect(paymentFirst ? login.state == .ready : payment.state == .ready)
-        app.send(.openURL(paymentFirst ? ssoReturn : paymentReturn))
+        app.send(paymentFirst ? ssoReturn : paymentReturn)
         #expect(try await login.value == Account(id: 1))
         #expect(try await payment.value == Receipt(id: 2))
-        app.send(.openURL(ssoReturn))
-        app.send(.openURL(paymentReturn))
+        app.send(ssoReturn)
+        app.send(paymentReturn)
         #expect(exchanges == 1 && captures == 1 && routed == [ordinary])
         await app.stop()
     }
@@ -141,31 +145,32 @@ struct AppScenarios {
         var recorded: [String] = []
         let foreground = Gate()
         let background = Gate()
-        let app = Hajime.start("app", events: Event.self, onEvent: { event in
-            switch event {
-            case .foreground:
-                recorded.append("app active")
-                foreground.open()
-            case .background:
-                recorded.append("app inactive")
-                background.open()
-            default: break
-            }
-            return .handled
-        })
-        _ = app.spawn(.resident("analytics"), onEvent: { event in
-            switch event {
-            case .foreground:
-                return .pass { Step("track-active") { @MainActor in recorded.append("track active") } }
-            case .background:
-                return .pass { Step("flush") { @MainActor in recorded.append("flush") } }
-            default:
-                return .pass
+        let app = Hajime.start("app", events: {
+            .on(SceneEvent.self) { event in
+                switch event {
+                case .foreground:
+                    recorded.append("app active")
+                    foreground.open()
+                case .background:
+                    recorded.append("app inactive")
+                    background.open()
+                }
+                return .handled
             }
         })
-        app.send(.foreground)
+        _ = app.spawn(.resident("analytics"), events: {
+            .on(SceneEvent.self) { event in
+                switch event {
+                case .foreground:
+                    return .pass { Step("track-active") { @MainActor in recorded.append("track active") } }
+                case .background:
+                    return .pass { Step("flush") { @MainActor in recorded.append("flush") } }
+                }
+            }
+        })
+        app.send(SceneEvent.foreground)
         await foreground.wait()
-        app.send(.background)
+        app.send(SceneEvent.background)
         await background.wait()
         #expect(recorded == ["track active", "app active", "flush", "app inactive"])
         await app.stop()
@@ -176,38 +181,37 @@ struct AppScenarios {
         let account = try #require(URL(string: "sample://account"))
         let settings = try #require(URL(string: "sample://settings"))
         var timeline: [String] = []
-        var unlock: Hajime.Cycle<Event>.Pending<Void>?
         let presented = Gate()
-        let app = Hajime.start("app", events: Event.self) {
+        let app = Hajime.start("app") { app in
             Step("unlock") { @MainActor in
-                let gate = try #require(unlock)
+                let gate = app.spawn(.ephemeral("lock"), events: {
+                    .on(Unlocked.self) { _ in .finish {} }
+                })
                 presented.open()
                 try await gate.value
             }
             Step("prepare-router") { @MainActor in timeline.append("ready") }
-        } onEvent: { event in
-            switch event {
-            case .openURL(let url): timeline.append(url.absoluteString)
-            case .foreground: timeline.append("track foreground")
-            default: return .pass
+        } events: {
+            .on(URL.self) { url in
+                timeline.append(url.absoluteString)
+                return .handled
             }
-            return .handled
+            .on(SceneEvent.self) { event in
+                guard case .foreground = event else { return .pass }
+                timeline.append("track foreground")
+                return .handled
+            }
         }
-        // Install on the same main-actor turn as start, before the first suspension.
-        unlock = app.spawn(.ephemeral("lock"), onEvent: { event in
-            if case .unlocked = event { return .finish {} }
-            return .pass
-        })
-        let dependent = app.spawn(.resident("session")) { app.ready }
+        let dependent = app.spawn(.resident("session")) { _ in app.ready }
         await presented.wait()
-        app.send(.openURL(account))
-        app.send(.foreground)
+        app.send(account)
+        app.send(SceneEvent.foreground)
         #expect(!app.isReady && !dependent.isReady && timeline.isEmpty)
-        app.send(.unlocked)
+        app.send(Unlocked())
         try await dependent.ready()
         #expect(app.isReady)
         #expect(timeline == ["ready", account.absoluteString, "track foreground"])
-        app.send(.openURL(settings))
+        app.send(settings)
         #expect(timeline.last == settings.absoluteString)
         await app.stop()
     }

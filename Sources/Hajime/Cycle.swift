@@ -24,19 +24,30 @@ import Foundation
 import Observation
 
 extension Hajime {
-    /// Register the root handler and start initialization immediately on the main actor.
+    /// Installs the root’s event handlers and starts initialization immediately on the main actor.
     ///
     /// Keep the returned owner alive. Use stable diagnostic names without personal data.
     /// Its instrumentation applies to startup, descendant cycles and their plans.
+    /// Omit `events` for an owner that only coordinates work. A cycle queues
+    /// matching events during startup and lets unrelated events pass through.
+    /// Hajime calls `onStop` once on the main actor after work and children
+    /// have returned. Handle cleanup errors inside this async closure.
+    /// Its argument is the outcome that triggered teardown.
+    ///
+    /// Startup receives a handle to the root's state and children. Capturing
+    /// it in a step does not keep the returned owner alive. Use `_ in` when
+    /// a closure doesn't need its argument.
     @MainActor
-    public static func start<Event: Sendable>(
-        _ name: String, events: Event.Type, instrumentation: Instrumentation = .automatic,
-        @PlanBuilder<Startup> _ startup: () -> PlanBuilder<Startup>? = { nil },
-        onEvent: @escaping @MainActor (Event) -> Response<Never> = { _ in .pass }
-    ) -> Cycle<Event> {
-        let node = CycleNode<Event>(name, instrumentation: instrumentation, startup: startup())
+    public static func start(
+        _ name: String, instrumentation: Instrumentation = .automatic,
+        @PlanBuilder<Startup> _ startup: @MainActor (Cycle) -> PlanBuilder<Startup>? = { _ in nil },
+        events: @MainActor () -> Events<Never>? = { nil },
+        onStop: (@MainActor (State) async -> Void)? = nil
+    ) -> Cycle {
+        let node = CycleNode(name, instrumentation: instrumentation)
         let root = Cycle(node)
-        node.activate(onEvent)
+        node.onStop = onStop
+        node.activate(startup(Cycle(node, ownsLifetime: false)), events: events())
         return root
     }
 
@@ -45,13 +56,20 @@ extension Hajime {
     /// Keep the root alive until shutdown. A parent retains its children through teardown.
     /// Dropping the root requests cancellation. Call `await stop()` to wait for cleanup.
     @MainActor
-    public class Cycle<Event: Sendable>: Observable {
-        let node: CycleNode<Event>
-        init(_ node: CycleNode<Event>) { self.node = node }
+    public class Cycle: Observable {
+        let node: CycleNode
+        private let ownsLifetime: Bool
 
-        // Work around swiftlang/swift#90385 when optimizing generic deinitializers.
+        init(_ node: CycleNode, ownsLifetime: Bool = true) {
+            self.node = node
+            self.ownsLifetime = ownsLifetime
+        }
+
+        // Keep the Swift 6.3 optimizer workaround on both deinitializers (swiftlang/swift#90385).
         @_optimize(none)
-        isolated deinit { node.close(CancellationReason.scopeEnded) }
+        isolated deinit {
+            if ownsLifetime { node.close(CancellationReason.scopeEnded) }
+        }
 
         /// The diagnostic name used for startup and matching child lifetimes.
         public nonisolated var name: String { node.name }
@@ -65,9 +83,37 @@ extension Hajime {
         /// Whether initialization succeeded and the cycle is still active.
         public var isReady: Bool { node.isReady }
 
-        /// A reusable dependency. Use `cycle.ready` in a plan or `try await cycle.ready()` directly.
-        public nonisolated var ready: Step {
-            Step("readiness") { [node] in try await node.waitUntilReady() }
+        /// Wait for this specific lifetime. Use `cycle.ready` in a plan or
+        /// `try await cycle.ready()` directly. Replacement throws `.replaced`.
+        public nonisolated var ready: Step { ready(timeout: nil) }
+
+        /// Wait for this lifetime only. Expiry throws ``Hajime/Timeout`` and leaves startup running.
+        public func ready(timeout: Duration?) async throws {
+            try await node.waitUntilReady(timeout: timeout)
+        }
+
+        /// Build a readiness step whose timeout starts each time it runs.
+        public nonisolated func ready(timeout: Duration?) -> Step {
+            Step("readiness") { [node] in try await node.waitUntilReady(timeout: timeout) }
+        }
+
+        /// Return this parent’s ready resident, waiting for creation if needed.
+        /// Use `let session = try await app.ready(.resident("session"))`.
+        ///
+        /// Follows replacements under this parent. One optional timeout covers creation,
+        /// startup and all replacements. Explicit stop or startup failure ends the wait.
+        /// Cancelling this caller or reaching the timeout leaves the resident running.
+        @discardableResult
+        public func ready(_ resident: Resident, timeout: Duration? = nil) async throws -> Cycle {
+            try await node.waitUntilReady(resident, timeout: timeout)
+        }
+
+        /// Build a step that resolves a direct resident on each run, following replacements.
+        /// For example, `app.ready(.resident("session"))` waits for the session child.
+        public nonisolated func ready(_ resident: Resident, timeout: Duration? = nil) -> Step {
+            Step("readiness") { [node] in
+                _ = try await node.waitUntilReady(resident, timeout: timeout)
+            }
         }
 
         /// The total declared startup steps, including conditional steps.
@@ -80,103 +126,115 @@ extension Hajime {
         /// Failures contained after startup released background work.
         public nonisolated var nonFatalFailures: [StepFailure] { node.boot.nonFatalFailures }
 
-        /// Start a resident. Matching is local to this parent and lifetime kind.
+        /// Immediately creates or reuses a resident under this parent.
+        /// To start it after earlier work, call `spawn` inside a main-actor step
+        /// and await `child.ready()` if the next step depends on initialization.
+        /// Reusing a live child keeps its original handlers and cleanup.
+        /// Choose `.replace` to change the startup work or switch accounts.
+        ///
+        /// Startup receives the resident. Its `onStop` closure receives the
+        /// terminal outcome after work and child cleanup have returned.
+        /// A replacement waits for cleanup before starting its own steps.
         public func spawn(
-            _ kind: Resident, policy: Policy = .independent,
-            @PlanBuilder<Startup> _ startup: () -> PlanBuilder<Startup>? = { nil },
-            onEvent: @escaping @MainActor (Event) -> Response<Never> = { _ in .pass }
+            _ kind: Resident, policy: Resident.Policy = .reuse,
+            @PlanBuilder<Startup> _ startup: @MainActor (Cycle) -> PlanBuilder<Startup>? = { _ in nil },
+            events: @MainActor () -> Events<Never>? = { nil },
+            onStop: (@MainActor (State) async -> Void)? = nil
         ) -> Cycle {
-            node.spawn(kind.name, policy: policy, startup: startup, make: Cycle.init) { child in
-                child.node.activate(onEvent)
+            let matching: Policy = policy == .reuse ? .reuse : .replace
+            return node.spawn(kind.name, policy: matching, make: { Cycle($0) }) { child in
+                child.node.onStop = onStop
+                child.node.activate(startup(child), events: events())
             }
         }
 
-        /// Start an ephemeral. Its first finish response reserves the result.
+        /// Registers an ephemeral immediately. Omit handlers to finish it directly through its handle.
+        /// The first direct finish or event response reserves the result.
+        /// Reusing a live child keeps its original handlers and cleanup.
         ///
         /// Matching includes the output type. Keep the handler free of side effects.
         /// While finishing it still classifies duplicates but never reruns completion.
+        ///
+        /// Startup receives the pending child. It can accept an early answer
+        /// and completes only after successful startup. The `onStop` closure
+        /// receives the outcome before `value` is published. Handle cleanup errors
+        /// in the closure. Cancelling a reader alone never triggers cleanup.
         public func spawn<Output: Sendable>(
-            _ kind: Ephemeral<Output>, policy: Policy = .independent,
-            @PlanBuilder<Startup> _ startup: () -> PlanBuilder<Startup>? = { nil },
-            onEvent: @escaping @MainActor (Event) -> Reply<Output>
-        ) -> Pending<Output> {
-            node.spawn(kind.name, policy: policy, startup: startup, make: Pending<Output>.init) { child in
-                child.node.activate(onEvent) { [weak child] action in child?.complete(action) }
+            _ kind: Ephemeral<Output>.Kind, policy: Policy = .independent,
+            @PlanBuilder<Startup> _ startup: @MainActor (Ephemeral<Output>) -> PlanBuilder<Startup>? = { _ in nil },
+            events: @MainActor () -> Events<@MainActor () async throws -> Output>? = { nil },
+            onStop: (@MainActor (State) async -> Void)? = nil
+        ) -> Ephemeral<Output> {
+            node.spawn(kind.name, policy: policy, make: Ephemeral<Output>.init) { child in
+                child.node.onStop = onStop
+                child.node.activate(startup(child), events: events()) { [weak child] action in
+                    child?.finish(action)
+                }
             }
         }
 
-        /// Run a named plan under this owner. Cancelling the caller ends only its wait.
-        public func run(
+        /// Submits a named plan immediately and returns its shared outcome.
+        ///
+        /// The builder runs synchronously, including on reuse. Put effects in
+        /// steps. Use a stable name without personal data for matching and logs.
+        /// Read `value` to wait for the outcome or use `wait` in another plan.
+        @discardableResult
+        public func submit(
             _ name: String, policy: Policy = .independent,
             @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
-        ) async throws {
-            try await run(Plan(name, content), policy: policy)
+        ) -> some Pending<Void> {
+            submit(Plan(name, content), policy: policy)
         }
 
-        /// Run a reusable plan, matching explicit names or copies of an unnamed plan.
-        public func run(_ plan: Plan, policy: Policy = .independent) async throws {
-            guard !node.stopped else { throw CancellationReason.scopeEnded }
-            try await node.scope.run(plan, policy: policy)
+        /// Selects a cycle-owned execution before returning. An explicit name
+        /// matches across submissions. An unnamed plan matches only its copies.
+        ///
+        /// Replacement requests cancellation immediately and waits for cleanup
+        /// before executing the next plan. Discarding this result or cancelling
+        /// one reader leaves the plan running. An already cancelled task receives
+        /// `.reader` without replacing work. A stopped cycle rejects submissions
+        /// with `.scopeEnded`. Each failed execution
+        /// logs its name and error type, even when a reader handles the error.
+        @discardableResult
+        public func submit(_ plan: Plan, policy: Policy = .independent) -> some Pending<Void> {
+            guard !node.stopped else {
+                return Resumable<Void>.rejected(plan.name, reason: .scopeEnded)
+            }
+            return node.scope.submit(plan, policy: policy)
         }
 
-        /// Offer an event to this subtree. Each send snapshots recipients and returns
-        /// without waiting for asynchronous response plans or resident readiness.
-        public func send(_ event: Event) { node.send(event) }
+        /// Offers an event to handlers for its exact runtime type in this subtree.
+        ///
+        /// Each send snapshots matching recipients, newest children first. Cycles
+        /// without a match never delay delivery. The call returns without waiting
+        /// for asynchronous response plans or resident readiness.
+        ///
+        /// If a resident stops, fails startup or is replaced before delivery,
+        /// queued events continue to the remaining original recipients. A
+        /// replacement never inherits them. Stopping a running response plan
+        /// ends that delivery, including a pending pass.
+        public func send(_ event: any Sendable) { node.send(event) }
 
-        /// Revoke delivery and join the subtree. A member only requests cancellation
-        /// because joining its own operation would suspend it forever.
+        /// Detach this subtree and join its work. Events still queued for readiness
+        /// can reach surviving handlers outside the subtree. A member only requests
+        /// cancellation because joining its own operation would suspend it forever.
         public func stop() async { await node.stop() }
-
-        /// A child with a shared, typed result that remains readable after teardown.
-        public final class Pending<Output: Sendable>: Cycle {
-            private let result: Resumable<Output>
-
-            // The synthesized subclass deinitializer also triggers swiftlang/swift#90385.
-            @_optimize(none)
-            isolated deinit {}
-
-            override init(_ node: CycleNode<Event>) {
-                let result = Resumable<Output>(node.name)
-                self.result = result
-                super.init(node)
-                node.publish = { error in
-                    if let error { result.resume(throwing: error) }
-                }
-            }
-
-            /// Await the original outcome. Cancelling this task removes only this reader.
-            /// A member cannot wait for its own enclosing lifetime to finish.
-            public var value: Output {
-                get async throws {
-                    if node.containsCaller { throw DependencyCycle() }
-                    return try await result.value
-                }
-            }
-
-            fileprivate func complete(_ action: @escaping @MainActor () async throws -> Output) {
-                let node = self.node
-                guard !node.stopped, node.status.state != .finishing else { return }
-                node.status.state = .finishing
-                node.perform { [result] in
-                    do {
-                        try await node.waitUntilReady()
-                        try Task.checkCancellation()
-                        let output = try await action()
-                        guard !node.stopped else { return }
-                        node.publish = { _ in result.resume(returning: output) }
-                        node.close(nil)
-                    } catch {
-                        node.close(error)
-                    }
-                }
-            }
-        }
     }
 }
 
 extension PlanBuilder {
-    /// Await a specific void callback. For repeated locks, look up the current child inside a step.
-    public static func buildExpression<Event>(_ operation: Hajime.Cycle<Event>.Pending<Void>) -> Self {
-        buildExpression(Step(operation.name) { try await operation.value })
+    @available(*, unavailable, message: "Use child.ready for an existing cycle or call spawn inside a Step")
+    public static func buildExpression<Child: Hajime.Cycle>(_ child: Child) -> Self {
+        fatalError("Unavailable")
+    }
+
+    @available(*, unavailable, message: "Use pending.wait for an existing void child or call spawn inside a Step and await its value")
+    public static func buildExpression(_ child: Hajime.Ephemeral<Void>) -> Self {
+        fatalError("Unavailable")
+    }
+
+    @available(*, unavailable, message: "Read the child's value explicitly inside a Step")
+    public static func buildExpression<Output>(_ child: Hajime.Ephemeral<Output>) -> Self {
+        fatalError("Unavailable")
     }
 }

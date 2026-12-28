@@ -22,25 +22,65 @@
 
 import Foundation
 import Observation
+import os
 
-@MainActor @Observable
-final class CycleStatus {
-    var state = Hajime.State.initializing {
-        didSet {
-            for observer in observers.values {
-                observer.yield(state)
-                if state.isTerminal { observer.finish() }
-            }
-            if state.isTerminal { observers.removeAll() }
+// Only the reservation can happen off the main actor. Keep it atomic with
+// startup and cancellation, and deliver observation outside the lock.
+final class CycleStatus: Observable, Sendable {
+    private let phase = OSAllocatedUnfairLock(initialState: Hajime.State.initializing)
+    private let registrar = ObservationRegistrar()
+
+    var state: Hajime.State {
+        registrar.access(self, keyPath: \.state)
+        return phase.withLock { $0 }
+    }
+
+    func reserve() -> Bool {
+        phase.withLock {
+            guard $0.acceptsCompletion else { return false }
+            $0 = .finishing
+            return true
         }
     }
 
-    @ObservationIgnored private var observers: [UUID: AsyncStream<Hajime.State>.Continuation] = [:]
+    @MainActor private var reported = Hajime.State.initializing
+    @MainActor private var observers: [UUID: AsyncStream<Hajime.State>.Continuation] = [:]
 
-    var updates: AsyncStream<Hajime.State> {
+    @MainActor func markReady() {
+        let current = phase.withLock {
+            if $0 == .initializing { $0 = .ready }
+            return $0
+        }
+        report(current)
+    }
+
+    @MainActor func end(_ terminal: Hajime.State) {
+        let previous = phase.withLock {
+            let previous = $0
+            $0 = terminal
+            return previous
+        }
+        // A stop can overtake the main-actor task for a successful reservation.
+        report(previous)
+        report(terminal)
+    }
+
+    @MainActor func report(_ current: Hajime.State) {
+        guard reported != current else { return }
+        reported = current
+        for observer in observers.values {
+            observer.yield(current)
+            if current.isTerminal { observer.finish() }
+        }
+        if current.isTerminal { observers.removeAll() }
+        registrar.withMutation(of: self, keyPath: \.state) {}
+    }
+
+    @MainActor var updates: AsyncStream<Hajime.State> {
+        report(state)
         let (stream, sink) = AsyncStream.makeStream(of: Hajime.State.self)
-        sink.yield(state)
-        if state.isTerminal { sink.finish() }
+        sink.yield(reported)
+        if reported.isTerminal { sink.finish() }
         else {
             let id = UUID()
             observers[id] = sink
@@ -54,8 +94,8 @@ final class CycleStatus {
 
 // Tasks hold the node. Only the public handle owns its lifetime.
 @MainActor
-final class CycleNode<Event: Sendable> {
-    typealias Handle = Hajime.Cycle<Event>
+final class CycleNode {
+    typealias Handle = Hajime.Cycle
     private struct Recipient { weak var node: CycleNode? }
     private typealias Route = ArraySlice<Recipient>
     private enum Decision { case pass(Plan?), handled(Plan?) }
@@ -65,45 +105,52 @@ final class CycleNode<Event: Sendable> {
     let scope: Scope
     let status = CycleStatus()
     var publish: ((Error?) -> Void)?
+    var onStop: (@MainActor (Hajime.State) async -> Void)?
     private let id = UUID()
     private let instrumentation: Instrumentation
     private weak var parent: CycleNode?
     private var children: [Handle] = []
+    private let readiness = Readiness<Void>()
+    private let residents = Readiness<Handle>()
     private var matches = false
     private var predecessor: Task<Void, Never>?
-    private var handler: ((Event) -> Decision)?
-    private var inbox: [(event: Event, remaining: Route)] = []
+    private var handlers: [ObjectIdentifier: (any Sendable) -> Decision] = [:]
+    private var inbox: [(event: any Sendable, remaining: Route)] = []
+    private var isDraining = false
     private var work: [UUID: Task<Void, Never>] = [:]
     private var teardown: Task<Void, Never>?
     private(set) var stopped = false
 
-    init(_ name: String, instrumentation: Instrumentation, startup: PlanBuilder<Hajime.Startup>?,
-         after predecessor: Task<Void, Never>? = nil) {
+    init(_ name: String, instrumentation: Instrumentation, after predecessor: Task<Void, Never>? = nil) {
         self.name = name
         self.instrumentation = instrumentation
         self.predecessor = predecessor
         scope = Scope(instrumentation: instrumentation)
-        if let startup {
-            boot = Bootstrap(name, instrumentation: instrumentation) { return startup }
-        } else if predecessor != nil {
-            boot = Bootstrap(name, instrumentation: instrumentation) {}
-        } else {
-            boot = .ready
-        }
+        boot = Bootstrap(name, instrumentation: instrumentation) {}
+    }
+
+    private func matching(_ name: String, kind: Handle.Type) -> Handle? {
+        children.last { $0.node.matches && $0.name == name && type(of: $0) == kind }
+    }
+
+    private func activeResident(_ name: String) -> Handle? {
+        guard let child = matching(name, kind: Handle.self), !child.node.stopped else { return nil }
+        return child
     }
 
     func spawn<Child: Handle>(
-        _ name: String, policy: Hajime.Policy, startup: () -> PlanBuilder<Hajime.Startup>?,
-        make: (CycleNode) -> Child, activate: (Child) -> Void
+        _ name: String, policy: Hajime.Policy, make: (CycleNode) -> Child, activate: (Child) -> Void
     ) -> Child {
-        let previous = policy == .independent ? nil : children.last {
-            $0.node.matches && $0.name == name && type(of: $0) == Child.self
-        }
+        let previous = policy == .independent ? nil : matching(name, kind: Child.self)
         if policy == .reuse, let existing = previous as? Child, !existing.node.stopped {
             return existing
         }
-        previous?.node.close(CancellationReason.replaced)
-        let next = CycleNode(name, instrumentation: instrumentation, startup: startup(), after: previous?.node.teardown)
+        // A fallback handler can synchronously look up or replace this child.
+        // Finish installing the successor before invoking any such handler.
+        var pending: [CycleNode] = []
+        previous?.node.detach(CancellationReason.replaced, replacing: true, pending: &pending)
+        defer { for node in pending { node.drainInbox() } }
+        let next = CycleNode(name, instrumentation: instrumentation, after: previous?.node.teardown)
         let child = make(next)
         guard !stopped else {
             next.close(CancellationReason.scopeEnded)
@@ -116,31 +163,51 @@ final class CycleNode<Event: Sendable> {
         return child
     }
 
-    func activate<End>(_ onEvent: @escaping @MainActor (Event) -> Hajime.Response<End>,
-                       finish: ((End) -> Void)? = nil) {
-        handler = { [weak self] event in
-            let response = onEvent(event)
-            // During completion only matching duplicates are still consumed.
-            if self?.status.state == .finishing {
-                if case .finish = response.action { return .handled(nil) }
-                return .pass(nil)
+    func activate<End>(
+        _ startup: PlanBuilder<Hajime.Startup>?, events: Hajime.Events<End>?, finish: ((End) -> Void)? = nil
+    ) {
+        guard !stopped else { return }
+        handlers = events?.handlers.mapValues { handler in
+            { [weak self] event in
+                let response = handler(event)
+                // During completion only matching duplicates are still consumed.
+                if self?.status.state == .finishing {
+                    if case .finish = response.action { return .handled(nil) }
+                    return .pass(nil)
+                }
+                switch response.action {
+                case .pass(let plan): return .pass(plan)
+                case .handled(let plan): return .handled(plan)
+                case .finish(let action):
+                    finish?(action)
+                    return .handled(nil)
+                }
             }
-            switch response.action {
-            case .pass(let plan): return .pass(plan)
-            case .handled(let plan): return .handled(plan)
-            case .finish(let action):
-                finish?(action)
-                return .handled(nil)
-            }
-        }
-        guard !boot.isReady else {
-            status.state = .ready
+        } ?? [:]
+        if startup == nil && predecessor == nil {
+            boot.skipStartup()
+            becameReady()
             return
         }
-        boot.start(after: predecessor)
+        boot.start(startup, after: predecessor)
         perform {
-            do { try await self.waitUntilReady() }
-            catch { self.close(error) }
+            do {
+                try await self.boot.waitUntilReady()
+                self.becameReady()
+            } catch {
+                self.close(error)
+            }
+        }
+    }
+
+    private func becameReady() {
+        guard !stopped else { return }
+        status.markReady()
+        drainInbox()
+        guard !stopped else { return }
+        readiness.resolve(name, with: .success(()))
+        if let parent, let child = parent.activeResident(name), child.node === self {
+            parent.residents.resolve(name, with: .success(child))
         }
     }
 
@@ -161,42 +228,46 @@ final class CycleNode<Event: Sendable> {
         }
     }
 
-    func waitUntilReady() async throws {
+    func waitUntilReady(timeout: Duration? = nil) async throws {
+        if Task.isCancelled { throw CancellationReason.reader }
         try checkActive()
-        do {
-            try await boot.waitUntilReady()
-        } catch {
-            if Task.isCancelled { throw CancellationReason.reader }
-            try checkActive()
-            // A public reader can resume before the startup observer. A rejected
-            // self-wait, on the other hand, leaves initialization in progress.
-            switch boot.state {
-            case .failed, .cancelled: close(error)
-            default: break
-            }
-            throw error
+        if isReady { return }
+        if boot.wouldWaitForSelf { throw Hajime.DependencyCycle() }
+        try await readiness.wait(for: name, timeout: timeout)
+        try checkActive()
+    }
+
+    func waitUntilReady(_ resident: Hajime.Resident, timeout: Duration?) async throws -> Handle {
+        if Task.isCancelled { throw CancellationReason.reader }
+        guard !stopped else { throw CancellationReason.scopeEnded }
+        if let child = activeResident(resident.name) {
+            if child.isReady { return child }
+            if child.node.boot.wouldWaitForSelf { throw Hajime.DependencyCycle() }
         }
-        try checkActive()
-        if status.state == .initializing {
-            status.state = .ready
-            drainInbox()
+        return try await residents.wait(for: resident.name, timeout: timeout) {
+            self.activeResident(resident.name) == nil
         }
     }
 
-    func send(_ event: Event) {
+    func send(_ event: any Sendable) {
+        var route: [Recipient] = []
+        collectHandlers(for: ObjectIdentifier(type(of: event)), into: &route)
         Self.deliver(event, to: route[...])
     }
 
-    private var route: [Recipient] {
-        guard !stopped else { return [] }
-        return children.reversed().flatMap(\.node.route) + [Recipient(node: self)]
+    private func collectHandlers(for key: ObjectIdentifier, into route: inout [Recipient]) {
+        guard !stopped else { return }
+        for child in children.reversed() {
+            child.node.collectHandlers(for: key, into: &route)
+        }
+        if handlers[key] != nil { route.append(Recipient(node: self)) }
     }
 
     private var mustQueue: Bool {
         publish == nil && (status.state == .initializing || !inbox.isEmpty)
     }
 
-    private static func deliver(_ event: Event, to route: Route) {
+    private static func deliver(_ event: any Sendable, to route: Route) {
         var remaining = route
         while let recipient = remaining.popFirst() {
             guard let node = recipient.node else { continue }
@@ -222,20 +293,27 @@ final class CycleNode<Event: Sendable> {
     }
 
     private func drainInbox() {
+        guard !inbox.isEmpty else { return }
+        isDraining = true
+        defer {
+            inbox.removeAll()
+            isDraining = false
+        }
         // A reentrant send joins the tail until the last handler has returned.
+        // A handler can also replace this resident. Keep the cursor and skip
+        // its handler for the tail, preserving the original routes in order.
         var index = 0
         while index < inbox.count {
             let (event, remaining) = inbox[index]
             index += 1
-            if passImmediately(event, remaining: remaining) {
+            if stopped || passImmediately(event, remaining: remaining) {
                 Self.deliver(event, to: remaining)
             }
         }
-        inbox.removeAll()
     }
 
-    private func passImmediately(_ event: Event, remaining: Route) -> Bool {
-        guard let decision = handler?(event) else { return true }
+    private func passImmediately(_ event: any Sendable, remaining: Route) -> Bool {
+        guard let decision = handlers[ObjectIdentifier(type(of: event))]?(event) else { return true }
         let plan: Plan
         let pass: Bool
         switch decision {
@@ -288,13 +366,32 @@ final class CycleNode<Event: Sendable> {
     }
 
     func close(_ reason: (any Error)?) {
+        var pending: [CycleNode] = []
+        detach(reason, pending: &pending)
+        for node in pending { node.drainInbox() }
+    }
+
+    // Detach the entire subtree before resuming any queued delivery. No
+    // closing sibling should be able to claim a route during teardown.
+    private func detach(_ reason: (any Error)?, replacing: Bool = false, pending: inout [CycleNode]) {
         guard !stopped else { return }
         stopped = true
-        handler = nil
-        inbox.removeAll()
         let error = reason?.operationError
+        let outcome: Hajime.State
+        if let cause = error as? CancellationReason { outcome = .cancelled(cause) }
+        else if let error { outcome = .failed(Hajime.Failure(error)) }
+        else { outcome = .finished }
+        if error != nil { status.end(outcome) }
+        let failure = error ?? CancellationReason.scopeEnded
+        readiness.resolve(name, with: .failure(failure))
+        residents.close()
+        if !replacing, publish == nil {
+            parent?.residents.resolve(name, with: .failure(failure))
+        }
+        handlers.removeAll()
+        if !inbox.isEmpty && !isDraining { pending.append(self) }
         let descendants = children
-        for child in descendants { child.node.close(CancellationReason.scopeEnded) }
+        for child in descendants { child.node.detach(CancellationReason.scopeEnded, pending: &pending) }
         let jobs = Array(work.values)
         for job in jobs { job.cancel() }
         // A replaced step may resume as soon as spawn returns. Signal all
@@ -314,14 +411,18 @@ final class CycleNode<Event: Sendable> {
                 for member in members { await member.value }
                 await prior?.value
                 for child in descendants { await child.node.teardown?.value }
+                if let onStop {
+                    self.onStop = nil
+                    // A hook can call stop on its own cycle or an ancestor.
+                    // Treat it as owned work so it never joins itself.
+                    await ExecutionOwner(.operation(id)).run { await onStop(outcome) }
+                }
                 boot.finishProgress()
                 parent?.children.removeAll { $0.node === self }
-                if error == nil { status.state = .finished }
+                if error == nil { status.end(.finished) }
                 publish?(error)
                 publish = nil
             }
         }
-        if let cause = error as? CancellationReason { status.state = .cancelled(cause) }
-        else if let error { status.state = .failed(Hajime.Failure(error)) }
     }
 }

@@ -38,6 +38,14 @@ private actor TraceIdentifierProbe {
 
 @Suite("Hajime diagnostics", .serialized)
 struct DiagnosticsTests {
+    @Test("Readiness warnings distinguish creation from startup")
+    func readinessWarning() {
+        let missing = HajimeWarning.slowReadiness(name: "session", missing: true)
+        let starting = HajimeWarning.slowReadiness(name: "session", missing: false)
+        #expect(missing.message == #"[cycle] readiness pending after five seconds | name="session" phase=missing"#)
+        #expect(starting.message == #"[cycle] readiness pending after five seconds | name="session" phase=initializing"#)
+    }
+
     @Test("Teardown warnings use the retiring attempt and only outstanding occurrences")
     func teardownWarning() throws {
         let tasks = BootTasks(name: "app", attempt: 7)

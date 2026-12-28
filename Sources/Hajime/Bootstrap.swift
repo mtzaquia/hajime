@@ -68,6 +68,7 @@ final class Bootstrap: Observable, Sendable {
 
     private struct Run: Sendable {
         let id: BootRunID
+        let stepCount: Int
         let tasks: BootTasks
         let task: Task<Void, Never>
     }
@@ -101,8 +102,18 @@ final class Bootstrap: Observable, Sendable {
         }
     }
 
-    private let plan: PlanNode
-    private let stepNames: [String]
+    private struct Startup: Sendable {
+        let plan: PlanNode
+        let stepNames: [String]
+
+        init(_ content: PlanBuilder<Hajime.Startup>) {
+            var names: [String] = []
+            plan = PlanNode.sequence(content.nodes).preparedForBootstrap(names: &names)
+            stepNames = names
+        }
+    }
+
+    private let reusable: Startup
     private let instrumentation: Instrumentation
     let ownerID = UUID()
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
@@ -117,7 +128,7 @@ final class Bootstrap: Observable, Sendable {
     /// Each access creates an independent empty plan with no start request.
     static var ready: Bootstrap {
         let boot = Bootstrap(instrumentation: .disabled) {}
-        _ = boot.lock.withLock { $0.settle(.success(())) }
+        boot.skipStartup()
         return boot
     }
 
@@ -132,9 +143,7 @@ final class Bootstrap: Observable, Sendable {
         instrumentation: Instrumentation = .automatic,
         @PlanBuilder<Hajime.Startup> _ content: () -> PlanBuilder<Hajime.Startup>
     ) {
-        var names: [String] = []
-        plan = PlanNode.sequence(content().nodes).preparedForBootstrap(names: &names)
-        stepNames = names
+        reusable = Startup(content())
         self.name = name
         self.instrumentation = instrumentation
     }
@@ -159,7 +168,7 @@ final class Bootstrap: Observable, Sendable {
     /// The count stays fixed across attempts. It includes repeated declarations,
     /// steps skipped by conditions and work inside ``Background``. An attempt
     /// can end before every step appears in ``progress``.
-    var stepCount: Int { stepNames.count }
+    var stepCount: Int { lock.withLock { $0.run?.stepCount ?? reusable.stepNames.count } }
 
     /// A current snapshot followed by every lifecycle transition in order.
     ///
@@ -207,11 +216,16 @@ final class Bootstrap: Observable, Sendable {
         Step("readiness") { try await self.waitUntilReady() }
     }
 
-    /// Schedules a new attempt and requests cancellation of its predecessor.
-    ///
-    /// Existing waiters follow the replacement. Its plan waits for all prior
-    /// steps, including background work, to return before the new plan begins.
-    func start(after predecessor: Task<Void, Never>? = nil) {
+    // Only used on a fresh coordinator, before it has any waiters.
+    func skipStartup() {
+        _ = lock.withLock { $0.settle(.success(())) }
+    }
+
+    /// Schedules a new attempt. Existing waiters follow the replacement.
+    /// A cycle supplies its declarations once its handle exists. Only the task
+    /// retains those steps, since they can capture that very handle.
+    func start(_ content: PlanBuilder<Hajime.Startup>? = nil, after predecessor: Task<Void, Never>? = nil) {
+        let startup = content.map(Startup.init) ?? reusable
         let requestedAt = ContinuousClock.now
         let (prior, previous) = lock.withLock { storage in
             let prior = storage.run
@@ -220,32 +234,37 @@ final class Bootstrap: Observable, Sendable {
             let previous = (storage.state, feed.reset(attempt: attempt))
             storage.begin(attempt: attempt)
             let tasks = BootTasks(name: name, attempt: attempt)
-            let task = ExecutionOwner(.boot(id)).task { [weak self, name, instrumentation, plan, stepNames, feed] in
+            let task = ExecutionOwner(.boot(id)).task { [weak self, name, instrumentation, feed] in
                 defer { tasks.finish() }
                 let timing = RunInstrumentation(
                     name: name, attempt: attempt, configuration: instrumentation,
-                    requestedAt: requestedAt, stepNames: stepNames
+                    requestedAt: requestedAt, stepNames: startup.stepNames
                 )
                 let context = ExecutionContext(instrumentation: timing, boot: .init(
-                    id: id, progress: feed, tasks: tasks, stepCount: stepNames.count
+                    id: id, progress: feed, tasks: tasks, stepCount: startup.stepNames.count
                 ))
                 await predecessor?.value
                 await prior?.task.value
                 await withTaskCancellationHandler {
-                    let result = await context.run(plan)
+                    let result = await context.run(startup.plan)
                     self?.finish(id, result: result)
                     await tasks.drain()
                 } onCancel: {
                     tasks.cancel()
                 }
             }
-            storage.run = Run(id: id, tasks: tasks, task: task)
+            storage.run = Run(id: id, stepCount: startup.stepNames.count, tasks: tasks, task: task)
             return (prior, previous)
         }
         // An app error's deinit may synchronously read or change the coordinator.
         defer { withExtendedLifetime(previous) {} }
         prior?.task.cancel()
         notifyStateChanged()
+    }
+
+    var wouldWaitForSelf: Bool {
+        guard let owner = ExecutionOwner.current, case .boot(let run) = owner.id else { return false }
+        return run.ownerID == ownerID && owner.group?.isReleased != true
     }
 
     /// Suspends until required initialization succeeds.
@@ -265,8 +284,7 @@ final class Bootstrap: Observable, Sendable {
             lock.withLock { storage in
                 if Task.isCancelled { return .failure(CancellationReason.reader) }
                 if let result = storage.result { return result }
-                if let owner = ExecutionOwner.current, case .boot(let run) = owner.id,
-                   run.ownerID == ownerID, owner.group?.isReleased != true {
+                if wouldWaitForSelf {
                     return .failure(Hajime.DependencyCycle())
                 }
                 storage.waiters[id] = waiter

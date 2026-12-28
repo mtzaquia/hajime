@@ -28,6 +28,42 @@ import Testing
 struct ScopePlanTests {
     private enum Problem: Error { case unavailable }
 
+    @Test("Each failed submission warns once, including discarded results, without exposing error contents",
+          arguments: [false, true])
+    func submissionWarnings(observed: Bool) async throws {
+        struct PrivateError: Error { let payload: String }
+        let messages = OSAllocatedUnfairLock(initialState: [String]())
+        let warned = Resumable<Void>("warned")
+        let scope = Scope(instrumentation: .disabled) { warning in
+            messages.withLock { $0.append(warning.message) }
+            warned.resume()
+        }
+        let release = Resumable<Void>("release")
+        let plan = Plan("refresh") {
+            Step("fetch") {
+                try await release.value
+                throw PrivateError(payload: "do not log")
+            }
+        }
+        if observed {
+            let first = scope.submit(plan, policy: .reuse)
+            let second = scope.submit(plan, policy: .reuse)
+            release.resume()
+            await #expect(throws: PrivateError.self) { try await first.value }
+            await #expect(throws: PrivateError.self) { try await second.value }
+            await #expect(throws: PrivateError.self) { try await second.value }
+        } else {
+            _ = scope.submit(plan)
+            release.resume()
+        }
+        try await warned.value
+        let cancelled = scope.submit(Plan("cancel") { Step("abort") { throw CancellationError() } })
+        await #expect(throws: CancellationReason.explicit) { try await cancelled.value }
+        try await scope.submit(Plan("success") {}).value
+        await scope.cancel()
+        #expect(messages.withLock { $0 } == [#"[cycle] submitted plan failed | name="refresh" error=PrivateError"#])
+    }
+
     @Test("Reuse preserves one plan across a cancelled caller and a surviving caller")
     func reuse() async throws {
         let runs = OSAllocatedUnfairLock(initialState: [Instrumentation.Measurement]())
@@ -37,13 +73,13 @@ struct ScopePlanTests {
         let started = Resumable<Void>("started")
         let finish = Resumable<Void>("finish")
         let launch = Task {
-            try await scope.run("launch", policy: .reuse) {
+            try await scope.submit(Plan("launch") {
                 Step("restore") {
                     started.resume()
                     try await finish.value
                 }
                 Step("authorize") { throw Problem.unavailable }
-            }
+            }, policy: .reuse).value
         }
         try await started.value
         launch.cancel()
@@ -51,7 +87,7 @@ struct ScopePlanTests {
         let candidate = Plan("launch") {
             Step("unexpected") { Issue.record("Reused work started again") }
         }
-        let survivor = Task { try await scope.run(candidate, policy: .reuse) }
+        let survivor = Task { try await scope.submit(candidate, policy: .reuse).value }
         // The reused caller must have selected the plan before we release it.
         let deadline = TestDeadline("missing survivor")
         while scope.waiterCount(forPlan: "launch") != 1 {
@@ -62,7 +98,7 @@ struct ScopePlanTests {
         await #expect(throws: Problem.unavailable) { try await survivor.value }
         let results = runs.withLock { $0 }
         #expect(results.map(\.outcome) == [.failed(errorType: "Problem")])
-        try await scope.run("launch", policy: .reuse) {}
+        try await scope.submit(Plan("launch") {}, policy: .reuse).value
         await scope.cancel()
     }
 
@@ -77,17 +113,17 @@ struct ScopePlanTests {
                 try await finish.value
             }
         }
-        let first = Task { try await scope.run(plan, policy: .reuse) }
+        let first = Task { try await scope.submit(plan, policy: .reuse).value }
         try await started.value
         let deadline = TestDeadline("missing unnamed plan")
         while finish.pendingWaiterCount != 1 {
             try deadline.check()
             await Task.yield()
         }
-        try await scope.run(Plan {}, policy: .replace)
-        try await scope.run("plan", policy: .replace) {}
+        try await scope.submit(Plan {}, policy: .replace).value
+        try await scope.submit(Plan("plan") {}, policy: .replace).value
         #expect(finish.pendingWaiterCount == 1)
-        try await scope.run(plan.when { false }, policy: .replace)
+        try await scope.submit(plan.when { false }, policy: .replace).value
         finish.resume()
         await #expect(throws: CancellationReason.replaced) { try await first.value }
         await scope.cancel()
@@ -100,12 +136,12 @@ struct ScopePlanTests {
         let release = Resumable<Void>("release")
         let readers = (0..<32).map { _ in
             Task {
-                try await scope.run("foreground", policy: .reuse) {
+                try await scope.submit(Plan("foreground") {
                     Step("synchronize") {
                         starts.withLock { $0 += 1 }
                         try await release.value
                     }
-                }
+                }, policy: .reuse).value
             }
         }
         let deadline = TestDeadline("missing foreground callers")
@@ -125,9 +161,9 @@ struct ScopePlanTests {
     func stepCancellation() async throws {
         let scope = Scope()
         await #expect(throws: CancellationReason.explicit) {
-            try await scope.run("cancel") {
+            try await scope.submit(Plan("cancel") {
                 Step("abort") { throw CancellationError() }
-            }
+            }).value
         }
         let request = Resumable<Void>("chain") {
             Step("nested") { throw CancellationReason.replaced }
@@ -143,25 +179,25 @@ struct ScopePlanTests {
         let entered = Resumable<CheckedContinuation<Void, Never>>("entered")
         let returned = Resumable<Void>("returned")
         let first = Task {
-            try await scope.run("sync", policy: .reuse) {
+            try await scope.submit(Plan("sync") {
                 Step("hold") {
                     await withCheckedContinuation { entered.resume(returning: $0) }
                     #expect(Task.isCancelled)
                     returned.resume()
                 }
-            }
+            }, policy: .reuse).value
         }
         let release = try await entered.value
         let middle = Task {
-            try await scope.run("sync", policy: .replace) {
+            try await scope.submit(Plan("sync") {
                 Step("unexpected") { Issue.record("Superseded work ran") }
-            }
+            }, policy: .replace).value
         }
         await #expect(throws: CancellationReason.replaced) { try await first.value }
         let sync = Plan("sync") {
             Step("finish") { #expect(returned.state == .completed) }
         }
-        let last = Task { try await scope.run(sync, policy: .replace) }
+        let last = Task { try await scope.submit(sync, policy: .replace).value }
         await #expect(throws: CancellationReason.replaced) { try await middle.value }
         release.resume()
         try await last.value
@@ -174,12 +210,12 @@ struct ScopePlanTests {
         let entered = Resumable<CheckedContinuation<Void, Never>>("entered")
         let returned = Resumable<Void>("returned")
         let reader = Task {
-            try await scope.run("sync") {
+            try await scope.submit(Plan("sync") {
                 Step("hold") {
                     await withCheckedContinuation { entered.resume(returning: $0) }
                     returned.resume()
                 }
-            }
+            }).value
         }
         let release = try await entered.value
         let closing = Task {
@@ -188,9 +224,9 @@ struct ScopePlanTests {
         }
         await #expect(throws: CancellationReason.scopeEnded) { try await reader.value }
         await #expect(throws: CancellationReason.scopeEnded) {
-            try await scope.run("after") {
+            try await scope.submit(Plan("after") {
                 Step("unexpected") { Issue.record("Closed scope executed a step") }
-            }
+            }).value
         }
         release.resume()
         await closing.value
@@ -204,17 +240,17 @@ struct ScopePlanTests {
         let started = Resumable<Void>("started")
         let release = Resumable<Void>("release")
         let reader = Task {
-            try await scope.run("work", policy: .replace) {
+            try await scope.submit(Plan("work") {
                 Step("held") {
                     started.resume()
                     try await release.value
                 }
-            }
+            }, policy: .replace).value
         }
         try await started.value
-        try await scope.run("work") {}
-        try await other.run("work", policy: .replace) {}
-        try await scope.run("other", policy: .reuse) {}
+        try await scope.submit(Plan("work") {}).value
+        try await other.submit(Plan("work") {}, policy: .replace).value
+        try await scope.submit(Plan("other") {}, policy: .reuse).value
         #expect(callback.state == .awaitingResume)
         release.resume()
         try await reader.value
@@ -228,19 +264,19 @@ struct ScopePlanTests {
         let started = Resumable<Void>("started")
         let finish = Resumable<Void>("finish")
         let first = Task {
-            try await scope.run("sync", policy: .replace) {
+            try await scope.submit(Plan("sync") {
                 Step("wait") {
                     started.resume()
                     try await finish.value
                 }
-            }
+            }, policy: .replace).value
         }
         try await started.value
         let reader = Task {
             withUnsafeCurrentTask { $0?.cancel() }
-            try await scope.run("sync", policy: .replace) {
+            try await scope.submit(Plan("sync") {
                 Step("unexpected") { Issue.record("Cancelled caller submitted work") }
-            }
+            }, policy: .replace).value
         }
         await #expect(throws: CancellationReason.reader) { try await reader.value }
         finish.resume()
@@ -252,14 +288,14 @@ struct ScopePlanTests {
     func selfWait() async {
         let scope = Scope()
         await #expect(throws: Hajime.DependencyCycle.self) {
-            try await scope.run("open", policy: .reuse) {
-                Step("again") { try await scope.run("open", policy: .reuse) {} }
-            }
+            try await scope.submit(Plan("open") {
+                Step("again") { try await scope.submit(Plan("open") {}, policy: .reuse).value }
+            }, policy: .reuse).value
         }
         await #expect(throws: CancellationReason.scopeEnded) {
-            try await scope.run("close") {
+            try await scope.submit(Plan("close") {
                 Step("end") { await scope.cancel() }
-            }
+            }).value
         }
         await scope.cancel()
     }
@@ -272,7 +308,7 @@ struct ScopePlanTests {
         let measurements = OSAllocatedUnfairLock(initialState: [Instrumentation.Measurement]())
         let plan = Plan {
             Parallel {
-                Step("refresh") { try await scope.run("closed") {} }
+                Step("refresh") { try await scope.submit(Plan("closed") {}).value }
             }
         }
         await #expect(throws: CancellationReason.scopeEnded) { try await plan.run() }
