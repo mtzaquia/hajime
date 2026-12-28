@@ -7,108 +7,87 @@
 
 <a href="https://www.buymeacoffee.com/mtzaquia" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" style="height: 30px !important;" ></a>
 
-Hajime coordinates asynchronous work in Swift. A `Step` names one operation.
-A `Plan` describes how those operations run. Choose who owns the execution.
-
-| Owner | Start or join | When the caller cancels |
-| --- | --- | --- |
-| The calling task | [`try await plan.run()`](docs/plans.md) | Cancels the work and waits for it to return. |
-| The application | [`boot.start()` and `try await boot.waitUntilReady()`](docs/bootstrap.md) | Stops that wait. Initialization and released background work belong to the bootstrap. |
-| A session or feature | [`try await session.run(plan)`](docs/scope.md) | Stops that wait. The scope owns the work until it ends. |
-
-For a callback, create one [`Resumable`](docs/resumable.md) per request.
-Readers share the result. The first read starts any initial work, or
-[`session.begin`](docs/scope.md#replace-a-pending-payment) can start it and
-tie its lifetime to a scope.
-
-For example, the same deep link can wait for a cold launch or open immediately
-in a running app. Start the bootstrap once from the app and run this plan
-from the [URL handler](docs/bootstrap.md#connect-a-deep-link).
-
-```swift
-let openAccount = Plan {
-  bootstrap.readiness
-  Step("navigate") { @MainActor in try await router.openAccount() }
-}
-
-try await openAccount.run()
-```
+Hajime coordinates asynchronous work in Swift. Use a **plan** for work you
+await directly. Start a **cycle** when an application or feature needs to own
+work, receive events and tear down its children.
 
 ## Install
 
-Hajime requires Swift 6.3 or later and supports iOS 17+ and macOS 14+.
-It has no package dependencies. These guides cover **2.0.0-beta.7**.
-Read the [release notes](CHANGELOG.md#200-beta7) or follow the migration
-guide from [1.1](docs/migration.md#upgrade-from-11) or an
-[earlier beta](docs/migration.md#upgrade-from-an-earlier-beta).
-For apps staying on 1.1, use the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme).
+Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
-Pin the beta in your Swift Package Manager manifest.
+**The lifecycle API on this branch is unreleased.** To try the examples, add
+this checkout as a local Swift package and link the `Hajime` product. For a
+sibling checkout use `.package(path: "../Hajime")` and
+`.product(name: "Hajime", package: "Hajime")`.
 
-```swift
-dependencies: [
-  .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.7"),
-]
-```
-
-Add the product to your target.
-
-```swift
-.target(
-  name: "YourApp",
-  dependencies: [.product(name: "Hajime", package: "hajime")]
-)
-```
+The [published beta.7 documentation](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.7#readme)
+covers `.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.7")`.
+See [migration](docs/migration.md) before switching an existing app.
 
 ## Five-minute start
 
-Keep one coordinator for the services it prepares. Here two steps update the
-same actor, so their writes are serialized. `Parallel` lets either step go
-first. Routing starts only after both return.
+Keep the root alive in your app. Startup runs immediately. A URL arriving
+before navigation is ready queues automatically at the resident handler.
 
 ```swift
+import Foundation
 import Hajime
 
-actor AppServices {
-  private var sessionRestored = false
-  private var settingsLoaded = false
-  private(set) var canRoute = false
-
-  func restoreSession() { sessionRestored = true }
-  func loadSettings() { settingsLoaded = true }
-  func prepareRouting() { canRoute = sessionRestored && settingsLoaded }
-}
-
-let services = AppServices()
-let boot = Bootstrap("app-launch") {
-  Parallel {
-    Step("restore-session") { await services.restoreSession() }
-    Step("load-settings") { await services.loadSettings() }
+@MainActor
+func makeApplication(
+  prepare: @escaping @MainActor @Sendable () async throws -> Void,
+  open: @escaping @MainActor @Sendable (URL) -> Void
+) -> Hajime.Cycle<URL> {
+  Hajime.start("app", events: URL.self) {
+    Step("prepare", prepare)
+  } onEvent: { url in
+    .handled {
+      Step("navigate") { @MainActor in open(url) }
+    }
   }
-  Step("prepare-routing") { await services.prepareRouting() }
 }
-
-boot.start()
-try await boot.waitUntilReady()
-print(await services.canRoute) // true
 ```
 
-The bootstrap owns initialization. Cancelling one waiter ends only that wait.
-Call `start()` again to replace the run. Pending waiters follow the new attempt.
-Its first step waits for the previous run's work to return, including any
-background work. Use `await boot.cancel()` to stop and join the current attempt.
+Call `app.send(url)` from the scene URL handler on both cold and warm launch.
+Use a central event enum instead of `URL` when the app needs more event types.
+
+A resident session stays alive until sign-out. A payment can intercept its own
+callback, complete once and share its result. Other URLs continue to the app.
+The app supplies the provider and validates each callback against the request.
+
+```swift
+let session = app.spawn(.resident("session")) {
+  app.ready
+  loadAccount
+}
+
+let payment = session.spawn(.ephemeral("payment")) {
+  session.ready
+  openProvider
+} onEvent: { url in
+  if let confirmation = provider.confirmation(for: url) {
+    return .finish { try await provider.capture(confirmation) }
+  }
+  return .pass
+}
+
+let receipt = try await payment.value
+```
+
+At sign-out, `await session.stop()` revokes delivery and joins the whole
+session subtree. The app remains available for the next session.
 
 ## Documentation
 
-- [Compose plans](docs/plans.md) with sequential steps, parallel branches, runtime conditions and [service errors](docs/plans.md#compose-work-that-can-fail).
-- [Coordinate initialization](docs/bootstrap.md), route deep links and give background work a readiness budget.
-- [Resume from a callback](docs/resumable.md) for [push token availability](docs/resumable.md#start-a-request-on-first-use), bank linking or repeated unlocks.
-- [Own work for a session](docs/scope.md) to coordinate launch, replace a refresh or share a pending authorization prompt.
-- [Handle execution errors](docs/errors.md), distinguish cancellation causes and pass the original failure to an app handler.
-- [Observe progress](docs/progress.md) across attempts and [show a weighted progress bar](docs/progress.md#show-a-progress-bar).
-- [Diagnose slow work](docs/diagnostics.md) with Instruments, live traces and debug logs.
-- [LLM guidance](llms.txt) for integrating Hajime into an app.
-- [Changelog](CHANGELOG.md) and [migration guide](docs/migration.md).
+- [App scenarios](docs/scenarios.md) cover SSO, browser payments, analytics, launch locks and deep links.
+- [Initialize and observe a cycle](docs/bootstrap.md), give background work a readiness budget and retry startup.
+- [Route events and callbacks](docs/events.md), including concurrent payments, cold returns, unlocks and token availability.
+- [Choose an owner](docs/ownership.md) for plans and children, and decide when to reuse or replace pending work.
+- [Compose plans](docs/plans.md) with conditions, sequential steps, parallel branches and service errors.
+- [Handle failures and cancellation](docs/errors.md) using the original application error.
+- [Observe progress](docs/progress.md) and [show a weighted progress bar](docs/progress.md#show-a-progress-bar).
+- [Diagnose slow work](docs/diagnostics.md) with Instruments, live traces and release warnings.
+- [LLM guidance](llms.txt) · [Changelog](CHANGELOG.md) · [Migration](docs/migration.md)
 
 ## Sample app
 

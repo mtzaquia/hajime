@@ -1,6 +1,6 @@
 # Observe boot progress
 
-`Bootstrap.progress` emits the execution phases of individual boot steps. Use
+`cycle.progress` emits the execution phases of individual boot steps. Use
 it when a loading screen, developer tool, or timeline needs more detail than the
 overall lifecycle exposed by `state` and `stateUpdates`.
 
@@ -28,7 +28,7 @@ for await step in boot.progress {
 | `.cancelled` | The step returned after cancellation or reported Swift or Hajime cancellation. |
 
 Cancellation can leave a step running or continuing during cooperative
-cleanup. The lifecycle changes immediately. Use `await boot.cancel()`
+cleanup. The lifecycle changes immediately. Use `await boot.stop()`
 to wait for all work to return.
 
 `name` is the stable developer-authored diagnostic name supplied to `Step`.
@@ -36,13 +36,10 @@ Map it to localized copy before showing it to the user.
 
 ## Build a local list
 
-For a timeline, keep the latest phase for each step ID. The list below
-keeps the previous attempt visible through teardown until the first event of
-the new attempt arrives. For a list that resets immediately, use the same
-attempt filtering and view identity as the [weighted bar](#show-a-progress-bar).
+Keep one list per cycle, keyed by step ID. Give the containing view the
+cycle’s identity as shown in the [weighted bar](#show-a-progress-bar).
 
 ```swift
-@State private var attempt: UInt64?
 @State private var steps: [BootProgress] = []
 
 var body: some View {
@@ -54,11 +51,6 @@ var body: some View {
   }
   .task {
     for await step in boot.progress {
-      if attempt != step.attempt {
-        attempt = step.attempt
-        steps.removeAll()
-      }
-
       if let index = steps.firstIndex(where: { $0.id == step.id }) {
         steps[index] = step
       } else {
@@ -69,10 +61,8 @@ var body: some View {
 }
 ```
 
-IDs remain stable across attempts of one `Bootstrap`, including when the same
-diagnostic name appears more than once. `attempt` increments whenever `start()`
-begins a replacement execution, allowing presentation to reset without
-reconstructing the bootstrap or its plan.
+A step ID is stable for a declaration within one startup, even with
+duplicate names. A new lifetime has fresh IDs and starts at attempt 1.
 
 ## Understand subscription behavior
 
@@ -85,15 +75,14 @@ emit placeholder values.
 Progress transitions are semantic events, so active subscriptions retain
 unconsumed values in order. Cancel a subscription when its consumer disappears.
 Cancelling iteration removes only that subscriber and does not cancel boot.
-On replacement, existing subscribers see final events for the retiring run
-before new step events. A fresh subscription replays only the latest attempt.
-Releasing the `Bootstrap` requests cancellation. Progress ends after the last
-step returns.
+The stream ends once teardown joins all work, including background steps.
+Later subscribers receive the final phases and then finish. On replacement,
+subscribe to the new cycle and cancel the old UI subscription.
 
 The stream is nonthrowing. A step failure appears as
 `BootProgress.Phase.failed`, carrying a `Hajime.Failure`. A contained
 failure leaves the overall state alone. For dependent work, await
-`boot.waitUntilReady()`. A failed attempt [throws its original error](errors.md).
+`boot.ready()`. A failed attempt [throws its original error](errors.md).
 Inspect `failure.error` on the step for the application error.
 
 ## Report non-fatal failures
@@ -150,9 +139,8 @@ failure or cancellation. Background work has no weight in this example.
 import Hajime
 import SwiftUI
 
-struct BootProgressBar: View {
-  let boot: Bootstrap
-  let attempt: UInt64
+struct BootProgressBar<Event: Sendable>: View {
+  let boot: Hajime.Cycle<Event>
 
   private let weights: [String: Double] = [
     "configuration": 5,
@@ -167,7 +155,7 @@ struct BootProgressBar: View {
     let earned = completed.compactMap { weights[$0] }.reduce(0, +)
     ProgressView(value: earned, total: weights.values.reduce(0, +))
       .task {
-        for await step in boot.progress where step.attempt == attempt {
+        for await step in boot.progress {
           switch step.phase {
           case .succeeded, .skipped:
             completed.insert(step.name)
@@ -180,14 +168,12 @@ struct BootProgressBar: View {
 }
 ```
 
-Show the bar while booting. Give each attempt its own view identity so a
-restart clears the previous result immediately. Filtering by attempt ignores
-late events from the previous run.
+Use one view identity per startup so replacing the handle resets the bar.
 
 ```swift
-if case .booting(let attempt) = boot.state {
-  BootProgressBar(boot: boot, attempt: attempt)
-    .id(attempt)
+if case .initializing = boot.state {
+  BootProgressBar(boot: boot)
+    .id(ObjectIdentifier(boot))
 }
 ```
 
@@ -197,5 +183,5 @@ a name, the first success or skip would earn all its points. For a list of
 individual occurrences, [key by step ID](#build-a-local-list).
 
 Treat the bar as an estimate. Use [bootstrap state](bootstrap.md#observe-initialization)
-to present success, failure or cancellation. Use `waitUntilReady()` to decide
+to present success, failure or cancellation. Use `ready()` to decide
 when dependent work can start.

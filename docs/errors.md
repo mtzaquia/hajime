@@ -1,6 +1,6 @@
 # Handle execution errors
 
-`plan.run()`, `session.run(…)`, `operation.value` and `boot.waitUntilReady()`
+`plan.run()`, `session.run(…)`, `operation.value` and `boot.ready()`
 all use ordinary Swift `throws`. An application error reaches the caller
 unchanged. Hajime reports cancellation as `CancellationReason` and a direct
 self-wait as `Hajime.DependencyCycle`.
@@ -14,12 +14,12 @@ on first launch and after sign-in or sign-out.
 ```swift
 import Hajime
 
-func awaitLaunch(
-  _ boot: Bootstrap,
+func awaitLaunch<Event: Sendable>(
+  _ boot: Hajime.Cycle<Event>,
   handle: (any Error) -> Void
 ) async {
   do {
-    try await boot.waitUntilReady()
+    try await boot.ready()
   } catch is Hajime.DependencyCycle {
     assertionFailure("Initialization waited for itself")
   } catch {
@@ -42,7 +42,7 @@ request remains available for another screen.
 ```swift
 import Hajime
 
-func readPayment(_ payment: Resumable<Int>) async throws {
+func readPayment<Event: Sendable>(_ payment: Hajime.Cycle<Event>.Pending<Int>) async throws {
   do {
     print(try await payment.value)
   } catch CancellationReason.reader {
@@ -58,8 +58,8 @@ even if a second cancellation follows.
 | --- | --- |
 | `.reader` | The calling task was cancelled. A shared operation can continue for other readers. |
 | `.explicit` | Someone cancelled the operation, or its work or callback reported cancellation. |
-| `.replaced` | A newer matching scope member replaced the operation. |
-| `.scopeEnded` | The scope closed or rejected work submitted after closure. |
+| `.replaced` | A newer matching plan or child replaced the operation. |
+| `.scopeEnded` | The parent stopped or rejected work submitted after closure. |
 
 `Hajime.isCancellation(error)` recognizes both Swift's `CancellationError` and
 all four Hajime reasons. A `catch is CancellationError` alone misses Hajime
@@ -71,11 +71,11 @@ reader's `.reader` ends the receiving operation with `.explicit`. Forwarding
 
 A cancelled caller running `plan.run()` waits for its work to return.
 For shared work, readers can receive cancellation while cleanup is still
-running. Await the owner's `cancel()` from outside the operation before
-disposing of resources. [Bootstrap replacement](bootstrap.md#start-wait-and-stop)
-moves pending readiness waiters to the next attempt.
+running. Await the owner's `stop()` from outside the operation before
+disposing of resources. A replacement starts a fresh lifetime.
+Existing waiters keep the original outcome.
 
 A direct self-wait, including a scoped plan reusing itself, throws
 `Hajime.DependencyCycle`. Keep indirect dependencies acyclic. For example,
-deliver [a callback](resumable.md#run-a-continuation-after-confirmation)
+deliver [a callback](events.md)
 before waiting for readiness if initialization needs that callback.

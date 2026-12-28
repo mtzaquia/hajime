@@ -4,7 +4,7 @@ A `Step` names one asynchronous operation. A `Plan` groups declarations into a
 reusable sequence. The builder evaluates once at construction. Every `run()` executes the plan
 again, with its own cancellation and timing.
 
-Name a plan once for timing and [scope matching](scope.md#choose-a-policy).
+Name a plan once for timing and [policy matching](ownership.md#choose-a-policy).
 Use a stable name without user data.
 
 ```swift
@@ -25,7 +25,7 @@ cancel, waits for it to return and throws the original error. Cancelling the cal
 also cancels its execution and throws `CancellationReason.reader`. This guarantee covers work awaited by the steps.
 An unstructured `Task` that a step creates and leaves running belongs to the app.
 
-When work should continue across callers, [run it in a scope](scope.md#run-a-plan).
+When work should continue across callers, [run it on a cycle](ownership.md#run-a-plan).
 `try await session.run(synchronize, policy: .reuse)`
 lets multiple callers await the same pending execution. A fresh call after
 completion starts a new execution.
@@ -33,7 +33,7 @@ completion starts a new execution.
 ## Compose work that can fail
 
 Services can use typed throws and result callbacks. A `Step` can call them,
-await a [resumable](resumable.md) or run a nested plan without converting
+await a [pending child](events.md) or run a nested plan without converting
 errors. Catch specific application errors at the calling site.
 
 ```swift
@@ -45,28 +45,17 @@ func capture(_ receipt: Int) async throws(PaymentError) {
   guard receipt > 0 else { throw .expired }
 }
 
-let confirmation = Resumable<Int>("confirmation")
-let reply: @Sendable (Result<Int, PaymentError>) -> Void = confirmation.resume(with:)
-let checkout = Plan("checkout") {
-  Step("capture") {
-    let receipt = try await confirmation.value
-    try await capture(receipt)
-  }
-}
-
-reply(.success(42))
-do {
-  try await checkout.run()
-} catch PaymentError.declined {
-  print("Choose another payment method")
-} catch PaymentError.expired {
-  print("Request a new authorization")
-}
+let app = Hajime.start("app", events: Int.self)
+let payment = app.spawn(.ephemeral("payment"), onEvent: { receipt in
+  .finish { try await capture(receipt) }
+})
+app.send(42)
+try await payment.value
 ```
 
-Each run calls `capture` with the shared result. To capture once for all
-readers, put that step in the resumable's [continuation](resumable.md#run-a-continuation-after-confirmation).
-A `Resumable<Void>` can appear directly in the builder as a named wait.
+Capture runs once across readers. A pending child with a `Void` result can
+appear directly in the builder as a named wait. Call a step independently
+with `try await step()`. It executes as a one-step plan and honors `.when`.
 For a reusable step, return `Step` from a helper. See
 [execution errors](errors.md) for cancellation and direct self-waits.
 
@@ -84,14 +73,14 @@ let refresh = Plan {
   Step("render") { @MainActor in viewModel.render() }
 }
 
-let boot = Bootstrap {
+let boot = Hajime.start("app", events: Never.self) {
   Step("restore-session") { try await session.restore() }
   refresh.when { await session.isSignedIn }
 }
 ```
 
 Use `Plan { Parallel { … } }` to store a reusable concurrent group. A single
-`PlanBuilder` infers the context from `Plan` or `Bootstrap`. Only bootstrap
+`PlanBuilder` infers the context from `Plan` or cycle startup. Only startup
 declarations accept [Background](bootstrap.md#give-work-a-readiness-budget), including in parallel
 branches. A standalone plan always waits for its work to return.
 
@@ -102,11 +91,11 @@ at construction. Use `.when` on a plan or step to check current state when
 execution reaches it. The example above checks the session after restoration
 on every start. Chained conditions run in order until the first false result.
 
-When a bootstrap skips a plan, it reports `.skipped` for every nested step in declaration order.
+When a cycle skips a plan, it reports `.skipped` for every nested step in declaration order.
 Checks finish before `.running` and step timing begin. Put slow or fallible
 prerequisites in a named step so they appear in progress and diagnostics.
 The skipped plan runs no operations and emits no step timings. Skipping a
-[resumable](resumable.md) declaration leaves its shared operation alone.
+[pending child](events.md) declaration leaves its shared operation alone.
 
 ## Priorities and failure
 

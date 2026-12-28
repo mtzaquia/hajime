@@ -1,60 +1,34 @@
 # Hajime
 
-> Swift orchestration for caller-owned plans, application initialization and shared callbacks. Use `import Hajime`. Swift tools 6.3, Swift 6 language mode, iOS 17+ and macOS 14+. No other package dependencies.
+> Swift orchestration for caller-owned plans and event-driven lifetimes.
+> This checkout is unreleased. The published 2.0.0-beta.7 has a different API.
+> Swift 6.3+, iOS 17+, macOS 14+, no dependencies. Use `import Hajime`.
 
-These examples target [2.0.0-beta.7](README.md#install). Check `Package.resolved` or the local checkout first. Compile consumer examples with plain `import Hajime`. For older versions, use the [beta table](docs/migration.md#earlier-beta-versions) or [1.1 reference](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme).
+Check Package.resolved or the local source. Use the [checkout guide](README.md#install),
+[migration](docs/migration.md), or the [beta.7 reference](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/llms.txt)
+for apps still on that tag. Bootstrap, Scope and Resumable are internal here.
 
-## Choose the owner first
+## Choose an owner
 
-| Need | Use | When a caller cancels |
-| --- | --- | --- |
-| Run a sequence once | [`try await plan.run()`](docs/plans.md) | Cancels and joins its work. |
-| Share application readiness | [`boot.start()` and `try await boot.waitUntilReady()`](docs/bootstrap.md#start-wait-and-stop) | Only that wait ends. |
-| Share a session or feature task | [`try await session.run(plan, policy: .reuse)`](docs/scope.md#run-a-plan) | The scope keeps running the plan. |
-| Await an external result | [`try await operation.value`](docs/resumable.md) | Other readers and the operation continue. |
+- [Plan](docs/plans.md) for caller-owned work. `try await plan.run()` joins everything. A step can run via `try await step()`. Builder conditions run once. Use `.when` for runtime checks. Keep side effects in operations.
+- [Root](docs/bootstrap.md) on the main actor. Retain `let app = Hajime.start("app", events: AppEvent.self) { … } onEvent: { event in … }`. Startup is immediate. Omit it for a ready owner. Use `Never.self` without events.
+- [Resident](docs/ownership.md) via `app.spawn(.resident("session")) { app.ready; loadAccount }`. A child starts independently. Use `app.ready` inside the builder or `try await app.ready()` elsewhere. Replacing a child creates a new handle.
+- [Ephemeral](docs/events.md) via `session.spawn(.ephemeral("payment")) { openProvider } onEvent: { event in … }`. Return `.finish { try await capture(reply) }` on a match and `.pass` otherwise. If a guard returns first, specify `.ephemeral("payment", Receipt.self)`. Read `try await payment.value`. A void child works as a named wait in the builder.
+- Run owned plans with `try await session.run(plan, policy: .reuse)`. The default is independent. Reuse shares pending work. Replacement cancels and joins its predecessor. Match by parent, kind and name, plus output type for ephemerals. Copies of an unnamed plan share identity.
+- Use `await session.stop()` to end the subtree and join cleanup. Inside a member this only requests stop. One cancelled reader leaves shared work active. Keep the root alive and avoid strong captures in stored handlers.
 
-- Keep one `Bootstrap` at the app boundary. Waiting before first start suspends. A new `start()` revokes readiness, cancels and joins the old work before executing new steps, and carries pending waiters forward. Use `Bootstrap.ready` in previews.
-- A [`Scope`](docs/scope.md) owns plans and resumables independently of bootstrap attempts. For synchronous start, pass a fresh candidate to `let selected = session.begin(candidate, policy: .reuse)`. Read and resume **the returned instance**. Keep side effects inside steps.
-- [Policies](docs/scope.md#choose-a-policy) default to `.independent`. `.reuse` shares pending work. `.replace` waits for old work to return. Named plans match inline submissions by name. Unnamed plans match their copies. Resumables match separately by name and input type. Failure types never separate matches.
-- At sign-out, `await session.cancel()` closes the scope permanently. Create a fresh scope for the next session. Restore a session before boot if it determines whether to sign in.
+## Deliver events
 
-## Compose work
+- One sendable app enum or URL. Use `app.send(event)` synchronously. No broadcast. Newest subtrees first, descendants before parents. Before an unready resident queues delivery, remaining ephemeral handlers get a chance to intercept. Each event snapshots the tree once.
+- Resident queues drain in arrival order after startup. Plans on separate routes can overlap. Stop or startup failure discards queued routes. Retained queues log count warnings from 64 events at doubling thresholds. Coalesce noisy events in the app.
+- Return `.pass`, `.handled`, `.pass { … }` or `.handled { … }`. Passing waits for its plan then continues even on failure. Handling consumes the event. Event plan failures log the error type. Keep classification repeatable. Put side effects in response plans and completion.
+- Ephemerals accept early callbacks. Startup failure wins. First finish reserves the result. While finishing, repeated matches are consumed. The app owns validation, callback correlation, stale returns, storage, browser presentation, access checks and navigation.
+- [App scenarios](docs/scenarios.md) and [compiling tests](Tests/HajimeConsumerTests/AppScenarios.swift) cover SSO, external payment, analytics, readiness-gated links and pre-readiness unlock. Keep the unlocking child independent of the readiness it releases. Later locks need fresh gates.
+- [Push availability](docs/events.md#keep-push-availability-across-sessions) belongs under a stable root. Retain its child, store the latest token before sending success and leave transient failure pending. The app decides when to retry.
 
-- [`Step("restore") { try await session.restore() }`](docs/plans.md) names one operation. Steps run in order. A helper returns `Step` or `Plan`. Accept throwing functions directly with `Step("authorize", provider.authorize)`. Use `@MainActor in` for UI work. Priority defaults to `.userInitiated`.
-- [Builder control flow](docs/plans.md#check-a-condition-each-time) runs at construction. Use `.when { await session.isSignedIn }` on a step or plan for per-run checks. The first false condition skips remaining checks and enclosed steps.
-- `Parallel { … }` cancels unfinished siblings on failure. Embed a `Plan` to preserve a sequence in one branch. Await all work inside the step. An escaped `Task` belongs to the app.
-- Only a bootstrap and its parallel branches accept [`Background`](docs/bootstrap.md#give-work-a-readiness-budget). The default releases readiness immediately. `Background(waitingUpTo: .seconds(2))` shares one budget across the group. Expiry lets the same work continue. Earlier failures fail boot. Later failures stop that group and appear in `boot.nonFatalFailures`. Separate immediate groups isolate independent failures. Never nest background groups.
-- Recover inside a step when subsequent work must wait for a fallback. A successful recovery reports `.succeeded`. Propagate cancellation.
+## Observe and diagnose
 
-## Handle failures and cancellation
-
-- [Runs and waits](docs/errors.md) throw application errors directly. Use ordinary Swift catches. Pass `error` to the app handler after filtering cancellation. `Hajime.Failure` snapshots retain `failure.error`. The [beta migration guide](docs/migration.md#replace-typed-execution-errors) covers the removed wrappers.
-- Use `Hajime.isCancellation(error)` for both Swift cancellation and [`CancellationReason`](docs/errors.md#identify-cancellation). Only the cancelled caller gets `.reader`. Forwarding it through another step or callback ends that operation with `.explicit`. Forwarded `.replaced` and `.scopeEnded` keep their meaning.
-- Await the owner's `cancel()` from outside to join teardown. Self-cancellation only requests it. A [slow teardown warning](docs/diagnostics.md#investigate-a-stalled-teardown) never abandons work. A shared resumable survives cancellation of its bootstrap reader.
-- Direct self-waits throw `Hajime.DependencyCycle`. A task launched inside a step shares the guard while the closure runs. [Start independent work outside the step](docs/bootstrap.md#start-independent-work-outside-a-step). Released background work may await readiness. Avoid indirect cycles.
-
-## Choose the callback initializer
-
-The closure before `resume:` declares initial work. A closure taking the callback input declares a continuation. A `Resumable` has no `start()`. Observing `state` never starts work.
-
-| Shape | Use |
-| --- | --- |
-| `Resumable<T>("event")` | Share a single input delivered by another component. |
-| `Resumable<T>("request") { … }` | Start on first read or scoped start and return the input to each reader. |
-| `Resumable<T>("restored") { input in … }` | Run a continuation on successful delivery, even without readers. |
-| `Resumable<T>("request") { … } resume: { input in … }` | Run both phases once and return the input after the continuation succeeds. |
-
-The first callback wins. Deliver `resume(returning:)`, `resume(throwing:)` or `resume(with:)` to the specific attempt. Early input waits for initial success. Initial failure wins over buffered input. All readers get the original input after the continuation succeeds. `state.isTerminal` means the outcome is fixed. Retry with a fresh instance.
-
-## Integrate app workflows
-
-- [Ordinary link](docs/bootstrap.md#connect-a-deep-link) — install the handler at the scene root. Use `boot.readiness` followed by the app's access checks and navigation. Recheck readiness after unlock. Keep routing and passcode policy in the app.
-- [Repeated locks](docs/resumable.md#reuse-a-plan-across-locks) — a `Resumable<Void>` in the builder captures one event. Use a step that looks up the current gate on each execution.
-- [Push registration](docs/resumable.md#start-a-request-on-first-use) — share one availability event across restarts. Store the latest token before `resume()`. Keep transient failures pending. The app owns retry and token rotation.
-- [Bank return URL](docs/resumable.md#restore-on-cold-launch) — the app persists, validates and claims the pending request. Resume its existing operation immediately or reconstruct a continuation for a valid cold return. Put readiness waits in the continuation. Invalidate completed and cancelled requests.
-
-## Observe execution
-
-- [State](docs/bootstrap.md#observe-initialization) drives SwiftUI. `.booting(attempt: 1)` identifies the first request. `stateUpdates` streams the initial snapshot and ordered transitions.
-- [Progress](docs/progress.md) replays the latest reached phases and then streams changes. Key by `id` and separate attempts by `attempt`. `stepCount` counts declarations. `phase.isTerminal` includes skips. `.continuing` is active. `.cancelled` arrives when work returns. Use `isNonFatalFailure` for live and replayed failures. Keep [progress weights](docs/progress.md#show-a-progress-bar) in the app.
-- [Instrumentation](docs/diagnostics.md) supports completed measurements or paired interval hooks. Use `Scope(instrumentation:)` for selected work. Reuse shares intervals. Each phase has its own `runID`. Count `.step` starts per run for executed occurrences. Skips have no timing. Keep callbacks synchronous, short and thread-safe. They have no main actor guarantee. Use stable names without personal data.
+- [Background](docs/bootstrap.md#give-work-a-readiness-budget) belongs in startup. Its budget delays readiness, never cancels work on expiry. Before release failure fails startup. Later failure ends that group and appears in nonFatalFailures. Separate immediate groups isolate failures.
+- [State and progress](docs/progress.md) use state, stateUpdates, progress and stepCount. Key by occurrence ID per handle. phase.isTerminal includes skips. isNonFatalFailure survives replay. A continuing step is active. Use app-defined weights.
+- [Errors](docs/errors.md) propagate directly. Use Hajime.isCancellation and CancellationReason. Only the cancelled caller sees .reader. Other reasons include .explicit, .replaced and .scopeEnded. Direct self-waits throw Hajime.DependencyCycle.
+- [Instrumentation](docs/diagnostics.md) is inherited from the root. Timing hooks are synchronous, concurrent and have no main actor guarantee. Group by runID and count started step intervals. Avoid sensitive labels and error descriptions.

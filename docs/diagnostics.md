@@ -1,81 +1,18 @@
 # Diagnose slow work and failures
 
-Use Instruments to see which steps delay readiness. To send timings to your
-own telemetry service, forward completed measurements or start and stop a
-trace as each operation runs.
-
-Use `Instrumentation` on `Bootstrap` or pass it to `plan.run(instrumentation:)`.
-Use [`Scope(instrumentation:)`](#trace-a-scope) for session work. Each interval
-and its measurement share the enclosing execution’s `name` and `runID`.
-For an individual step’s name, match `.step(let name, _)` on `scope`.
-
 ## Profile a release boot
 
-Give each coordinator a stable name and profile the app with Instruments.
+Start with a release build in Instruments. Signposts are enabled by default.
+Compare the startup interval with scheduling, individual steps, parallel
+groups and the budgets that delay readiness. Long background work can
+continue after the root interval ends.
 
-```swift
-let boot = Bootstrap("app-launch") {
-  Step("restore-session") {
-    try await session.restore()
-  }
+## Trace a cycle
 
-  Background {
-    push.availability
-    Step("associate-device") { @MainActor in
-      guard let token = push.token else { return }
-      try await server.register(token)
-    }
-  }
-}
-```
-
-No instrumentation declarations belong inside the plan. Hajime emits
-`OSSignposter` intervals under subsystem `eu.lelfe.hajime` and category
-`Performance` in both debug and release builds. Start an Instruments recording
-before launch to capture the complete request-to-readiness interval.
-
-In the [push availability example](resumable.md#start-a-request-on-first-use),
-the bootstrap measures the `push-available` wait and the `associate-device`
-request. The wait can span multiple registration attempts. The standalone
-resumable traces its `register` step separately with automatic instrumentation
-and its own run ID.
-
-## Trace a scope
-
-Set the timing configuration once on the [owner](scope.md). It applies to
-inline submissions, existing plans and both phases of a scoped resumable.
-
-```swift
-import Hajime
-
-let session = Scope(instrumentation: .measurements { measurement in
-  guard measurement.scope == .plan else { return }
-  print(measurement.name, measurement.runID, measurement.outcome)
-})
-
-let refresh = Plan("refresh") { Step("load") {} }
-try await session.run(refresh)
-
-let authorization = session.begin(Resumable<Void>("authorization") {
-  Step("present") {}
-} resume: { _ in
-  Step("finish") {}
-}, policy: .reuse)
-authorization.resume()
-try await authorization.value
-await session.cancel()
-```
-
-This emits three plan measurements. The two authorization phases have
-the same name and distinct run IDs. If the reply arrives after the initial
-plan finishes, neither measurement includes the wait between phases.
-A callback without either plan has no intervals of its own. Measure a step
-awaiting that callback to include the wait.
-
-Reusing a pending operation adds no trace. A replacement gets a fresh run
-after its predecessor returns. Unused candidates, rejected work and
-independently owned bootstraps do not inherit the handler. Standalone
-resumables and scopes created with `Scope()` use `.automatic`.
+Configure the root once. Descendant startup, response plans and owned plans
+inherit the configuration. A reused execution produces one set of intervals.
+A standalone `try await plan.run()` or `try await step()` uses its own instrumentation.
+Instrument provider work inside `.finish` explicitly when it needs a trace.
 
 ## Forward completed intervals
 
@@ -83,8 +20,8 @@ Use `Instrumentation.measurements(_:)` when another observability system
 needs a duration and outcome.
 
 ```swift
-let boot = Bootstrap(
-  "app-launch",
+let boot = Hajime.start(
+  "app-launch", events: Never.self,
   instrumentation: .measurements { measurement in
     bootTelemetry.enqueue(measurement)
   }
@@ -122,7 +59,7 @@ let instrumentation = Instrumentation.intervals { interval in
 The example assumes a thread-safe, sendable trace handle. Each returned
 closure receives its matching measurement exactly once when the work ends.
 Both callbacks are synchronous and may run on different tasks. The bootstrap
-records the request timestamp in `start()`. Its root and scheduling begin
+records the request timestamp when the cycle starts. Its root and scheduling begin
 callbacks and signposts run later on the scheduled task. Use the completed
 measurement's `duration` to include time before a live tracer could start.
 
@@ -170,7 +107,7 @@ Use `Instrumentation.Measurement` to relate work to a single execution.
 
 | Field | Meaning |
 | --- | --- |
-| `name` | The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`. |
+| `name` | The enclosing cycle or plan name. Unnamed plans use `"plan"`. |
 | `runID` | An opaque identifier shared by every interval from one execution. |
 | `attempt` | The one-based start number for a coordinator. Independent plan runs each use 1. |
 | `stepNames` | The declaration order for the full execution, including duplicates and skipped steps. |
@@ -183,9 +120,9 @@ Start with the root interval and inspect its children. Overlapping durations do 
 
 | Scope | Interval |
 | --- | --- |
-| `.bootstrap` | From the synchronous `start()` request through plan success, failure, or cancellation. |
-| `.plan` | A standalone or scoped plan, or one phase of a resumable, through completion of its work. |
-| `.scheduling` | From `start()` until plan execution can begin, including the previous attempt’s teardown. |
+| `.bootstrap` | From the startup request through plan success, failure, or cancellation. |
+| `.plan` | A standalone, owned or event plan through completion of its work. |
+| `.scheduling` | From the startup request until plan execution can begin, including the previous attempt’s teardown. |
 | `.step` | Execution after conditions pass, including callback waits inside the step. |
 | `.operation` | Only the closure passed to `Step`. |
 | `.parallel` | A group from child launch until every child finishes or releases readiness. |
@@ -231,11 +168,13 @@ Use `.normal` for routine boot investigation. Use `.trace` when the shape or
 overlap of the plan matters.
 
 Group log entries by trace ID. If a step starts but never finishes, check the
-dependency it awaits. For a [resumable](resumable.md#lifetime-and-cancellation),
-`.idle` means the initial plan has yet to start. A [scoped replacement](scope.md)
-can stay `.running` while the previous attempt finishes cleanup. In `.awaitingResume`,
-check that the callback reaches the same instance. If a restart stalls in
-scheduling, look for a previous operation that ignores cancellation.
+dependency it awaits. Check `.initializing` for a pending startup or a
+replacement waiting for cleanup. Check `.finishing` for a reserved callback
+waiting for startup, its completion closure or descendant teardown.
+
+An event plan failure logs the error type. A readiness queue logs a count
+at 64 events, 128, 256 and subsequent powers of two. The queue preserves
+every event. Coalesce repeated inputs before sending when appropriate.
 
 Inspect `boot.state` for a failed attempt and `boot.nonFatalFailures` for
 errors after [background release](bootstrap.md#follow-the-outcome). Those
@@ -259,7 +198,7 @@ place. The next attempt must wait until the old work releases its resources.
 
 ## Keep diagnostic data safe
 
-Bootstrap, plan, step and resumable names are public metadata. Use stable labels
+Cycle, plan and step names are public metadata. Use stable labels
 such as `"restore-session"`. Keep tokens, account IDs, URLs and request
 parameters out of names. Hajime's measurements and signposts omit callback
 values and use only the concrete error type. Apply your own redaction when
