@@ -60,12 +60,14 @@ final class CycleStatus: Observable, Sendable {
     }
 
     @MainActor func markReady() {
-        let current = phase.withLock {
-            if $0 == .initializing { $0 = .ready }
-            return $0
+        registrar.withMutation(of: self, keyPath: \.isReady) {
+            // A synchronous observer can replace this cycle before the write.
+            ready = phase.withLock {
+                if $0 == .initializing { $0 = .ready }
+                return !$0.isTerminal
+            }
         }
-        registrar.withMutation(of: self, keyPath: \.isReady) { ready = true }
-        report(current)
+        report(state)
     }
 
     @MainActor func end(_ terminal: Hajime.State) {
@@ -164,15 +166,10 @@ final class CycleNode {
         onStop: (@isolated(any) @Sendable (Hajime.State) async -> Void)?,
         make: (CycleNode) -> Child, activate: (Child) -> Void
     ) -> Child {
-        let previous = policy == .independent ? nil : matching(name, kind: Child.self)
+        let previous = stopped || policy == .independent ? nil : matching(name, kind: Child.self)
         if policy == .reuse, let existing = previous as? Child, !existing.node.stopped {
             return existing
         }
-        // A fallback handler can synchronously look up or replace this child.
-        // Finish installing the successor before invoking any such handler.
-        var pending: [CycleNode] = []
-        previous?.node.detach(CancellationReason.replaced, replacing: true, pending: &pending)
-        defer { for node in pending { node.drainInbox() } }
         let next = CycleNode(name, instrumentation: override ?? instrumentation, after: previous?.node ?? retiring)
         let child = make(next)
         guard !stopped else {
@@ -184,7 +181,12 @@ final class CycleNode {
         next.onStop = onStop
         children.append(child)
         if next.matchingKind == Handle.self { residentFailures[name] = nil }
-        activate(child)
+        // A stop observer can synchronously reuse or replace the successor.
+        // Register it before detaching, but drain old routes only after activation.
+        var pending: [CycleNode] = []
+        previous?.node.detach(CancellationReason.replaced, replacing: true, pending: &pending)
+        if !next.stopped { activate(child) }
+        for node in pending { node.drainInbox() }
         return child
     }
 
@@ -444,7 +446,6 @@ final class CycleNode {
     private func detach(_ reason: (any Error)?, replacing: Bool = false, pending: inout [CycleNode]) {
         guard !stopped else { return }
         stopped = true
-        status.revokeReadiness()
         let error = reason?.operationError
         let outcome: Hajime.State
         if let cause = error as? CancellationReason { outcome = .cancelled(cause) }
@@ -455,22 +456,30 @@ final class CycleNode {
             if case .failed(let cause) = outcome { parent.residentFailures[name] = cause.error }
             parent.residents.resolve(name, with: .failure(failure))
         }
+        // Publish the join task before any observer or cancellation handler
+        // can start another attempt. Its body runs on the next main-actor turn.
+        let descendants = children
+        let jobs = work.values.map(\.task)
+        let startup = startupTask
+        scheduleTeardown(outcome, error: error, descendants: descendants, jobs: jobs, startup: startup)
+        status.revokeReadiness()
         if error != nil { status.end(outcome) }
         readiness.resolve(name, with: .failure(failure))
         residents.close()
         residentFailures.removeAll()
         handlers.removeAll()
         if !inbox.isEmpty && !isDraining { pending.append(self) }
-        let descendants = children
         for child in descendants { child.node.detach(CancellationReason.scopeEnded, pending: &pending) }
         current.removeAll()
-        let jobs = work.values.map(\.task)
         for job in work.values { job.submission?.resolve(.failure(CancellationReason.scopeEnded)) }
         for job in jobs { job.cancel() }
-        // A replaced step may resume as soon as spawn returns. Signal all
-        // cancellation now so its next cancellation check sees the replacement.
-        let startup = startupTask
         startup?.cancel()
+    }
+
+    private func scheduleTeardown(
+        _ outcome: Hajime.State, error: (any Error)?, descendants: [Handle],
+        jobs: [Task<Void, Never>], startup: Task<Void, Never>?
+    ) {
         let prior = predecessor
         teardown = ExecutionOwner.observing {
             Task {

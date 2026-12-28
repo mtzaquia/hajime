@@ -22,6 +22,7 @@
 
 import Foundation
 import Hajime
+import Observation
 import Testing
 
 private extension Hajime.Resident {
@@ -33,6 +34,84 @@ private extension Hajime.Resident {
 @MainActor
 struct ReadinessTests {
     enum Failure: Error { case offline }
+
+    @Test("A shutdown observer cannot reuse a child of a closing parent")
+    func closingParent() async {
+        let app = Hajime.start("app")
+        let session = app.spawn(.session)
+        _ = withObservationTracking {
+            app.state
+        } onChange: {
+            MainActor.assumeIsolated {
+                let rejected = app.spawn(.session)
+                #expect(rejected !== session)
+                #expect(rejected.state == .cancelled(.scopeEnded))
+            }
+        }
+        await app.stop()
+    }
+
+    @Test("A synchronous stop observer sees the replacement and cannot create a second resident")
+    func reuseDuringReplacement() async throws {
+        let app = Hajime.start("app")
+        let first = app.spawn(.session)
+        let observed = withObservationTracking {
+            first.state
+        } onChange: {
+            MainActor.assumeIsolated {
+                _ = app.spawn(.session) { _ in
+                    let _ = Issue.record("Reentrant reuse created a duplicate session")
+                    Step("duplicate") {}
+                }
+            }
+        }
+        #expect(observed == .ready)
+        let next = app.spawn(.session, policy: .replace)
+        #expect(try await app.ready(.session) === next)
+        await app.stop()
+    }
+
+    @Test("A replacement during readiness observation leaves the first handle cancelled")
+    func replaceOnReadiness() async throws {
+        let app = Hajime.start("app")
+        let gate = Gate()
+        let first = app.spawn(.session) { _ in Step("load") { await gate.wait() } }
+        let ready = withObservationTracking {
+            first.isReady
+        } onChange: {
+            MainActor.assumeIsolated { _ = app.spawn(.session, policy: .replace) }
+        }
+        #expect(!ready)
+        gate.open()
+        let latest = try await app.ready(.session, timeout: .seconds(1))
+        #expect(latest !== first && latest.isReady)
+        #expect(first.state == .cancelled(.replaced))
+        #expect(!first.isReady)
+        await app.stop()
+    }
+
+    @Test("A retry from an observer waits for failed startup cleanup")
+    func retryFromObserver() async throws {
+        let app = Hajime.start("app")
+        let cleanup = Gate(), release = Gate()
+        let first = app.spawn(.session) { _ in
+            Step("load") { throw Failure.offline }
+        } onStop: { _ in
+            cleanup.open()
+            await release.wait()
+        }
+        _ = withObservationTracking {
+            first.state
+        } onChange: {
+            MainActor.assumeIsolated { _ = app.spawn(.session) }
+        }
+        await cleanup.wait()
+        await #expect(throws: Hajime.Timeout.self) { _ = try await app.ready(.session, timeout: .zero) }
+        release.open()
+        let retry = try await app.ready(.session, timeout: .seconds(1))
+        #expect(retry !== first)
+        await app.stop()
+    }
 
     // Enter the wait on the main actor before the test changes the tree.
     private func reading(
