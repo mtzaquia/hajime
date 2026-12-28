@@ -256,6 +256,8 @@ extension Hajime {
 
         /// Submits a named plan immediately and returns its shared outcome.
         ///
+        /// The cycle accepts work even from a cancelled task. Check
+        /// `Task.checkCancellation()` first if a stale request should be skipped.
         /// The builder runs synchronously, including on reuse. Put effects in
         /// steps. Use a stable name without personal data for matching and logs.
         /// Read `value` to wait for the outcome or use `wait` in another plan.
@@ -273,10 +275,10 @@ extension Hajime {
         ///
         /// Replacement requests cancellation immediately and waits for cleanup
         /// before executing the next plan. Discarding this result or cancelling
-        /// one reader leaves the plan running. An already cancelled task receives
-        /// `.reader` without replacing work. A stopped cycle rejects submissions
-        /// with `.scopeEnded`. Each failed execution
-        /// logs its name and error type, even when a reader handles the error.
+        /// one reader leaves the plan running. A cancelled task can still submit,
+        /// reuse or replace work. Awaiting `value` in that task throws `.reader`.
+        /// A stopped cycle rejects submissions with `.scopeEnded`. Each failed
+        /// execution logs its name and error type, even when a reader handles it.
         @discardableResult
         public func submit(_ plan: Plan, policy: Policy = .independent) -> some Pending<Void> {
             node.submit(plan, policy: policy)

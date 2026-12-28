@@ -165,9 +165,65 @@ struct SubmissionTests {
         await app.stop()
     }
 
-    @Test("Stopped owners and cancelled callers reject work before execution")
-    func rejection() async throws {
+    @Test("An already cancelled task can submit a plan but cannot wait for its outcome")
+    func cancelledSubmitter() async throws {
         let app = Hajime.start("app")
+        var runs = 0
+        let plan = Plan("refresh") {
+            Step("load") { @MainActor in
+                try Task.checkCancellation()
+                runs += 1
+            }
+        }
+        let update = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let pending = app.submit(plan)
+            await #expect(throws: CancellationReason.reader) { try await pending.value }
+            return pending
+        }.value
+        try await update.value
+        #expect(runs == 1)
+        await app.stop()
+    }
+
+    @Test("A cancelled submitter can reuse work and replace it even when discarding the result")
+    func cancelledMatching() async throws {
+        let app = Hajime.start("app")
+        let entered = Gate(), release = Gate()
+        var history: [String] = []
+        let first = app.submit("search", policy: .reuse) {
+            Step("first") { @MainActor in
+                entered.open()
+                await release.wait()
+                history.append("first")
+            }
+        }
+        await entered.wait()
+        let (shared, replacement) = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let shared = app.submit("search", policy: .reuse) {
+                Step("unexpected") { Issue.record("Reuse started a second search") }
+            }
+            app.submit("search", policy: .replace) {
+                Step("next") { @MainActor in history.append("next") }
+            }
+            let replacement = app.submit("search", policy: .reuse) {
+                Step("unexpected") { Issue.record("Discarded replacement was lost") }
+            }
+            return (shared, replacement)
+        }.value
+        release.open()
+        await #expect(throws: CancellationReason.replaced) { try await first.value }
+        await #expect(throws: CancellationReason.replaced) { try await shared.value }
+        try await replacement.value
+        #expect(history == ["first", "next"])
+        await app.stop()
+    }
+
+    @Test("Stopped owners reject submissions even from cancelled tasks")
+    func rejection() async {
+        let app = Hajime.start("app")
+        await app.stop()
         let work = Plan("discard") {
             Step("unexpected") { Issue.record("Rejected plan executed") }
         }
@@ -175,8 +231,7 @@ struct SubmissionTests {
             withUnsafeCurrentTask { $0?.cancel() }
             return app.submit(work)
         }.value
-        await #expect(throws: CancellationReason.reader) { try await rejected.value }
-        await app.stop()
+        await #expect(throws: CancellationReason.scopeEnded) { try await rejected.value }
         let closed = app.submit(work)
         await #expect(throws: CancellationReason.scopeEnded) { try await closed.value }
     }

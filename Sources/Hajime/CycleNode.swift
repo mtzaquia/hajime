@@ -363,9 +363,9 @@ final class CycleNode {
     }
 
     func submit(_ plan: Plan, policy: Hajime.Policy) -> SharedResult<Void> {
-        if stopped || Task.isCancelled {
+        if stopped {
             let rejected = SharedResult<Void>(plan.name)
-            rejected.resolve(.failure(stopped ? CancellationReason.scopeEnded : CancellationReason.reader))
+            rejected.resolve(.failure(CancellationReason.scopeEnded))
             return rejected
         }
 
