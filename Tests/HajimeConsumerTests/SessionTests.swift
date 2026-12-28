@@ -25,9 +25,9 @@ import Testing
 
 private enum AuthorizationError: Error { case denied }
 
-@Suite("Scoped operations through the public module", .timeLimit(.minutes(1)))
+@Suite("Session operations through the public module", .timeLimit(.minutes(1)))
 @MainActor
-struct ScopeConsumerTests {
+struct SessionTests {
     @Test("Beginning a payment starts presentation without a reader")
     func payment() async throws {
         let session = Hajime.start("session")

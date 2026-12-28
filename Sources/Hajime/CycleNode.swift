@@ -130,6 +130,8 @@ final class CycleNode {
     private let residents = Readiness<Handle>()
     private var residentFailures: [String: any Error] = [:]
     private var matchingKind: Handle.Type?
+    private var isSharedResident: Bool { matchingKind == Handle.self }
+
     // Descendants can register before their parent starts. They share the
     // outstanding cleanup without ever waiting for their parent's readiness.
     private weak var retiring: CycleNode?
@@ -180,7 +182,7 @@ final class CycleNode {
         next.parent = self
         next.onStop = onStop
         children.append(child)
-        if next.matchingKind == Handle.self { residentFailures[name] = nil }
+        if next.isSharedResident { residentFailures[name] = nil }
         // A stop observer can synchronously reuse or replace the successor.
         // Register it before detaching, but drain old routes only after activation.
         var pending: [CycleNode] = []
@@ -234,7 +236,7 @@ final class CycleNode {
         drainInbox()
         guard !stopped else { return }
         readiness.resolve(name, with: .success(()))
-        if let parent, let child = parent.activeResident(name), child.node === self {
+        if isSharedResident, let parent, let child = parent.activeResident(name), child.node === self {
             parent.residents.resolve(name, with: .success(child))
         }
     }
@@ -452,7 +454,7 @@ final class CycleNode {
         else if let error { outcome = .failed(Hajime.Failure(error)) }
         else { outcome = .finished }
         let failure = error ?? CancellationReason.scopeEnded
-        if matchingKind == Handle.self, !replacing, let parent, !parent.stopped {
+        if isSharedResident, !replacing, let parent, !parent.stopped {
             if case .failed(let cause) = outcome { parent.residentFailures[name] = cause.error }
             parent.residents.resolve(name, with: .failure(failure))
         }

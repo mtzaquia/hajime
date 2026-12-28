@@ -34,7 +34,7 @@ public struct Instrumentation: Sendable {
     public struct Measurement: Equatable, Sendable {
         /// The kind of work measured by an interval.
         public enum Scope: Equatable, Sendable {
-            /// A start request through plan completion, failure or cancellation.
+            /// A cycle start request through readiness, failure or cancellation.
             case bootstrap
 
             /// A plan through completion of all its work, including an owned plan or an event response.

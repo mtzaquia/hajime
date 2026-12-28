@@ -179,8 +179,8 @@ struct InstrumentationTests {
         #expect(measurements.first { $0.scope == .bootstrap }?.outcome == .cancelled)
     }
 
-    @Test("Replacing a scoped plan ends its trace before the next run and rejects closed work")
-    func scopedReplacement() async throws {
+    @Test("Replacing a submitted plan ends its trace before the next run and rejects closed work")
+    func submissionReplacement() async throws {
         let recorder = MeasurementRecorder()
         let session = Hajime.start("session", instrumentation: .measurements(recorder.record))
         let entered = Gate()

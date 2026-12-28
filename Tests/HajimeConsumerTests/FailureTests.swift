@@ -77,7 +77,7 @@ struct FailureTests {
         #expect(!Hajime.isCancellation(PaymentError.declined))
     }
 
-    @Test("A scoped plan preserves the domain through composition and function references")
+    @Test("A submitted plan preserves the domain through composition and function references")
     func composition() async throws {
         let session = Hajime.start("app")
         let provider = Provider()

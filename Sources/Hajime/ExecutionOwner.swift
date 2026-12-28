@@ -32,12 +32,12 @@ public enum CancellationReason: Error, Equatable, Sendable {
     case explicit
     /// A matching replacement superseded this attempt.
     case replaced
-    /// The owning scope closed or rejected work after closure.
+    /// The owning cycle stopped or rejected work after stopping.
     case scopeEnded
 }
 
 extension Hajime {
-    /// An execution tried to wait for itself, including by reusing its own scoped plan.
+    /// An execution tried to wait for itself, including by reusing its own submitted plan.
     public struct DependencyCycle: Error, Sendable {}
 
     /// Recognizes both Swift task cancellation and every Hajime cancellation reason.

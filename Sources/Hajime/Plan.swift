@@ -50,8 +50,8 @@ public struct Plan: Sendable {
     /// Builds the declarations once. Use ``when(_:)`` for per-run decisions.
     ///
     /// - Parameters:
-    ///   - name: A stable name without user data for timing and scope matching.
-    ///     Omit it to match only copies of this plan within a scope.
+    ///   - name: A stable name without user data for timing and matching submissions.
+    ///     Omit it to match only copies of this plan under the same cycle.
     ///   - content: The declarations to execute on each run.
     public init(_ name: String? = nil, @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>) {
         identity = name.map(Identity.named) ?? .anonymous(UUID())
@@ -117,7 +117,7 @@ struct Conditions: Sendable {
 public struct Parallel<Context>: Sendable {
     fileprivate let nodes: [PlanNode]
 
-    /// Builds the children using the enclosing plan or bootstrap context.
+    /// Builds the children using the enclosing plan or cycle startup context.
     public init(@PlanBuilder<Context> _ content: () -> PlanBuilder<Context>) {
         nodes = content().nodes
     }
@@ -132,7 +132,7 @@ public struct Background: Sendable {
     ///
     /// A zero or negative budget releases immediately. Expiry lets the
     /// sequence continue without cancelling or restarting the work.
-    /// A failure before release fails boot.
+    /// A failure before release fails startup.
     /// After release the same work continues and errors appear in
     /// `nonFatalFailures`. Cancellation still joins the work.
     public init(
@@ -172,7 +172,7 @@ public struct PlanBuilder<Context>: Sendable {
         Self(nodes: [expression.node])
     }
 
-    /// Includes a group that may outlive bootstrap readiness.
+    /// Includes a group that may continue after cycle readiness.
     public static func buildExpression(_ expression: Background) -> Self where Context == Hajime.Startup {
         Self(nodes: [.background(expression.node, expression.budget)])
     }

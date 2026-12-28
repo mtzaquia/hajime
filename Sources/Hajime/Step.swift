@@ -28,7 +28,7 @@ public struct Step: Sendable {
     let name: String
     let priority: TaskPriority
     let operation: @isolated(any) @Sendable () async throws -> Void
-    // Only a bootstrap assigns a distinct identity to each occurrence.
+    // Only cycle startup assigns a distinct identity to each occurrence.
     var progressID = BootProgress.ID.unassigned
     private var conditions = Conditions()
 
@@ -56,7 +56,7 @@ public struct Step: Sendable {
     ///
     /// Conditions run in declaration order until one returns false.
     /// A false result skips the operation and all remaining checks.
-    /// A bootstrap reports only ``BootProgress/Phase/skipped`` for this step.
+    /// The cycle reports only ``BootProgress/Phase/skipped`` for this step.
     public func when(
         _ condition: @isolated(any) @escaping @Sendable () async -> Bool
     ) -> Step {

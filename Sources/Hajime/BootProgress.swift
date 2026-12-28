@@ -23,7 +23,7 @@
 import Foundation
 import os
 
-/// The latest execution phase emitted for one boot-step occurrence.
+/// The latest execution phase emitted for one step occurrence during startup.
 ///
 /// A cycle emits the same step ID as its phase changes. Consumers can keep
 /// only the latest value for each ID to render current progress, or retain every
@@ -39,7 +39,7 @@ public struct BootProgress: Identifiable, Sendable {
         }
     }
 
-    /// The execution phase of a boot step.
+    /// The execution phase of a startup step.
     public enum Phase: Sendable {
         /// A per-run condition declined the step before any work began.
         case skipped
@@ -47,7 +47,7 @@ public struct BootProgress: Identifiable, Sendable {
         /// The step has started.
         case running
 
-        /// The step remains active after releasing application readiness.
+        /// The step remains active after releasing cycle readiness.
         case continuing
 
         /// The operation succeeded.
