@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.0.0-beta.9
+
+Hajime 2 lets one app or feature own startup, incoming events and work that spans an external callback.
+
+### Added
+
+- Start a root with `Hajime.start`. Spawn a resident for a session or an ephemeral for a request such as sign-in or payment. Use the startup parameter to create children from a step.
+- Register typed handlers with `events: { .on(…) }`. A resident queues matching events until it is ready. An ephemeral can intercept a callback during startup, including one that unlocks the app.
+- Complete a specific request with `finish()`, `finish(with:)` or `finish { … }`. The first accepted answer wins. Multiple readers can await the same outcome through `value`.
+- Submit work synchronously with `cycle.submit(plan)` and await the returned handle when needed. Choose independent execution, reuse or replacement for plans and ephemerals.
+- Wait for a specific lifetime with `session.ready()` or follow a named resident through creation and replacement with `app.ready(.resident("session"))`. Both waits accept a timeout.
+- Evaluate conditions on each run with `.when`. Track declared steps with `stepCount`, completed phases with `phase.isTerminal` and contained failures with `isNonFatalFailure` and `nonFatalFailures`.
+- Start and end traces with `Instrumentation.intervals`. A child can override timing for its subtree.
+
+### Changed
+
+- Each cycle starts once. Repeated resident spawns reuse the active child by default. Use `policy: .replace` when switching accounts. The new cycle has its own progress stream and step IDs.
+- Run a standalone `Plan` to join all its work. During cycle startup, `Background(waitingUpTo:)` lets the sequence continue when its budget expires. The same work keeps running and later failures stay within that group.
+- Application errors propagate directly. `CancellationReason` distinguishes reader cancellation, explicit cancellation, replacement and the end of a parent lifetime.
+
+### Fixed
+
+- Stopping after readiness revokes it and joins outstanding work. Cleanup runs child-first through `onStop`. A replacement and its descendants wait for the previous lifetime’s cleanup before running startup work.
+- Direct self-waits throw `Hajime.DependencyCycle`. Tasks that outlive a step can wait independently once that step returns.
+- A failing parallel branch cancels siblings waiting on a background budget. A failure recorded before the deadline stays fatal even when a trace handler takes time to return.
+
+### Migration notes
+
+- Pin `2.0.0-beta.9` and follow the [1.1 migration guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.9/docs/migration.md#upgrade-from-11). Rename `BootPlan` and `BootStep` to `Plan` and `Step`. Replace `Bootstrap` with a retained `Hajime.Cycle` for shared startup.
+- Replace `.nonBlocking(after:)` with `Background(waitingUpTo:)`. Replace `BootSignal` and `.waiting(for:)` with an ephemeral and its `value` or a void handle’s `wait` step. Keep request validation and cold-return recovery in the app.
+- Use `Hajime.isCancellation(error)` to recognize both Swift and Hajime cancellation. Rename `BootInstrumentation` to `Instrumentation`, `measurement.bootstrap` to `measurement.name` and `Bootstrap.Failure` to `Hajime.Failure`.
+
+[Full changelog](https://github.com/mtzaquia/hajime/compare/v1.1.0...v2.0.0-beta.9)
+
 ## 2.0.0-beta.8
 
 Hajime 2 coordinates application startup, long-lived sessions and one-time callbacks through a shared lifecycle.
