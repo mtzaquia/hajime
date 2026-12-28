@@ -24,6 +24,20 @@ import Foundation
 import Observation
 
 extension Hajime {
+    /// Start a root with an existing plan as its entire startup.
+    ///
+    /// Equivalent to `Hajime.start("app") { _ in plan }`. The root owns the
+    /// plan's steps, reports their progress and becomes ready on success.
+    /// Use the builder to access the starting cycle or add background work.
+    @MainActor
+    public static func start(
+        _ name: String, with plan: Plan, instrumentation: Instrumentation = .automatic,
+        events: @MainActor () -> Events<Never>? = { nil },
+        onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
+    ) -> Cycle {
+        start(name, instrumentation: instrumentation, { _ in plan }, events: events, onStop: onStop)
+    }
+
     /// Installs the root’s event handlers and starts initialization immediately on the main actor.
     ///
     /// Keep the returned owner alive. Use stable diagnostic names without personal data.
@@ -129,6 +143,16 @@ extension Hajime {
         /// Failures contained after startup released background work.
         public nonisolated var nonFatalFailures: [StepFailure] { node.progress.failures }
 
+        /// Start an independent resident with an existing plan. Each call runs
+        /// the plan in a new child, even when another child has the same label.
+        public func spawn(
+            _ name: String, with plan: Plan, instrumentation: Instrumentation? = nil,
+            events: @MainActor () -> Events<Never>? = { nil },
+            onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
+        ) -> Cycle {
+            spawn(name, instrumentation: instrumentation, { _ in plan }, events: events, onStop: onStop)
+        }
+
         /// Start an independent resident. Each call creates a new child, even
         /// when another child has the same label. Wait with `try await child.ready()`.
         ///
@@ -146,6 +170,20 @@ extension Hajime {
             ) { child in
                 child.node.activate(startup(child), events: events())
             }
+        }
+
+        /// Start a shared resident with an existing plan. Reuse keeps the
+        /// active child's original startup, handlers, instrumentation and cleanup.
+        public func spawn(
+            _ kind: Resident, with plan: Plan, policy: Resident.Policy = .reuse,
+            instrumentation: Instrumentation? = nil,
+            events: @MainActor () -> Events<Never>? = { nil },
+            onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
+        ) -> Cycle {
+            spawn(
+                kind, policy: policy, instrumentation: instrumentation, { _ in plan },
+                events: events, onStop: onStop
+            )
         }
 
         /// Create or reuse a shared resident under this parent.
@@ -172,6 +210,20 @@ extension Hajime {
             ) { child in
                 child.node.activate(startup(child), events: events())
             }
+        }
+
+        /// Register an ephemeral with an existing plan. An early callback waits
+        /// for successful startup. Use the builder if a step needs the pending handle.
+        public func spawn<Output: Sendable>(
+            _ kind: Ephemeral<Output>.Kind, with plan: Plan, policy: Policy = .independent,
+            instrumentation: Instrumentation? = nil,
+            events: @MainActor () -> Events<@MainActor () async throws -> Output>? = { nil },
+            onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
+        ) -> Ephemeral<Output> {
+            spawn(
+                kind, policy: policy, instrumentation: instrumentation, { _ in plan },
+                events: events, onStop: onStop
+            )
         }
 
         /// Registers an ephemeral immediately. Omit handlers to finish it directly through its handle.

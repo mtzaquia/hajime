@@ -116,6 +116,28 @@ private final class TraceHandle: Sendable {
 @Suite("Execution instrumentation", .timeLimit(.minutes(1)))
 @MainActor
 struct InstrumentationTests {
+    @Test("Prebuilt startup uses each cycle's instrumentation and name")
+    func prebuiltStartup() async throws {
+        let parent = MeasurementRecorder()
+        let child = MeasurementRecorder()
+        let plan = Plan("setup") { Step("load") {} }
+        let app = Hajime.start("app", with: plan, instrumentation: .measurements(parent.record))
+        try await app.ready()
+        let session = app.spawn(.resident("session"), with: plan, instrumentation: .measurements(child.record))
+        let account = session.spawn("account", with: plan)
+        let payment = app.spawn(.ephemeral("payment"), with: plan, instrumentation: .measurements(child.record))
+        try await session.ready()
+        try await account.ready()
+        try await payment.ready()
+        await app.stop()
+
+        #expect(parent.measurements.filter { $0.scope == .bootstrap }.map(\.name) == ["app"])
+        let startups = child.measurements.filter { $0.scope == .bootstrap }
+        #expect(startups.map(\.name).sorted() == ["account", "payment", "session"])
+        #expect(Set(startups.map(\.runID)).count == 3)
+        #expect(!child.measurements.contains { $0.scope == .plan })
+    }
+
     @Test("Cancellation during parallel cleanup ends the group and run as cancelled")
     func cancelDuringCleanup() async throws {
         let recorder = MeasurementRecorder()

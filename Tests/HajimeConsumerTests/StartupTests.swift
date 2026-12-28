@@ -29,6 +29,98 @@ import Testing
 struct StartupTests {
     enum Failure: Error { case unavailable }
 
+    @Test("A prebuilt root plan gates events and reports each declared step")
+    func rootPlan() async throws {
+        let release = Gate()
+        var history: [String] = []
+        let launch = Plan("launch") {
+            Step("load") { @MainActor in
+                await release.wait()
+                history.append("loaded")
+            }
+            Step("optional") { Issue.record("Skipped step ran") }.when { false }
+        }
+        let app = Hajime.start("app", with: launch, events: {
+            .on(Int.self) { _ in
+                history.append("received")
+                return .handled
+            }
+        }, onStop: { @MainActor _ in history.append("stopped") })
+        app.send(1)
+        #expect(!app.isReady && app.stepCount == 2 && history.isEmpty)
+        release.open()
+        try await app.ready()
+        await app.stop()
+        #expect(history == ["loaded", "received", "stopped"])
+        var skipped: [String] = []
+        for await step in app.progress {
+            if case .skipped = step.phase { skipped.append(step.name) }
+        }
+        #expect(skipped == ["optional"])
+    }
+
+    @Test("The resident declaration selects reuse and replacement even with the same plan")
+    func residentPlans() async throws {
+        let app = Hajime.start("app")
+        let session = Hajime.Resident("session")
+        var history: [String] = []
+        let restore = Plan("restore") {
+            Step("load") { @MainActor in history.append("loaded") }
+        }
+        let first = app.spawn(session, with: restore, onStop: { @MainActor _ in history.append("cleaned") })
+        let unused = Plan { Step("unused") { Issue.record("Reused startup ran") } }
+        let reused = app.spawn(session, with: unused, events: {
+            Issue.record("Reused handlers were evaluated")
+            return nil
+        })
+        #expect(first === reused)
+        try await first.ready()
+        let next = app.spawn(session, with: restore, policy: .replace)
+        #expect(try await app.ready(session) === next)
+        #expect(history == ["loaded", "cleaned", "loaded"])
+        let independent = app.spawn("session", with: restore, events: {
+            .on(Int.self) { _ in
+                history.append("event")
+                return .handled
+            }
+        }, onStop: { @MainActor _ in history.append("independent stopped") })
+        try await independent.ready()
+        app.send(1)
+        await independent.stop()
+        #expect(history.suffix(3) == ["loaded", "event", "independent stopped"])
+        #expect(next.isReady)
+        await app.stop()
+    }
+
+    @Test("A prebuilt ephemeral gates early answers and preserves startup failures")
+    func ephemeralPlans() async throws {
+        let app = Hajime.start("app")
+        let release = Gate()
+        var history: [String] = []
+        let open = Plan {
+            Step("open") { @MainActor in
+                await release.wait()
+                history.append("opened")
+            }
+        }
+        let payment = app.spawn(.ephemeral("payment"), with: open, policy: .reuse, events: {
+            .on(Int.self) { id in .finish { id } }
+        }, onStop: { @MainActor _ in history.append("cleaned") })
+        let reused = app.spawn(.ephemeral("payment", Int.self), with: open, policy: .reuse)
+        #expect(reused === payment)
+        app.send(42)
+        #expect(!payment.isPending && history.isEmpty)
+        release.open()
+        #expect(try await payment.value == 42)
+        #expect(history == ["opened", "cleaned"])
+
+        let fail = Plan { Step("fail") { throw Failure.unavailable } }
+        let consent = app.spawn(.ephemeral("consent"), with: fail)
+        #expect(consent.finish())
+        await #expect(throws: Failure.unavailable) { try await consent.value }
+        await app.stop()
+    }
+
     @Test("A root and resident can start children and run owned plans in order")
     func ownership() async throws {
         var order: [String] = []
