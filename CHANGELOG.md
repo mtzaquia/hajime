@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.0.0-beta.8
+
+Hajime 2 coordinates application startup, long-lived sessions and one-time callbacks through a shared lifecycle.
+
+### Added
+
+- Run a [plan](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/docs/plans.md) directly with `try await plan.run()` to await all its work. Use `.when` to check a condition each time a step or plan runs.
+- Start an app with `Hajime.start`. [Spawn resident and ephemeral children](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/docs/ownership.md) and run plans under the same owner. Choose independent work, reuse a pending attempt or replace it after cleanup.
+- Send [deep links and lifecycle events](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/docs/scenarios.md) to the root. Residents queue events until ready. Pending children can claim a callback that unlocks startup. A matching SSO or payment return completes once, even if a duplicate arrives during processing.
+- Observe [startup progress](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/docs/progress.md) with `stepCount`, `phase.isTerminal` and `isNonFatalFailure`. Inspect contained failures through `nonFatalFailures` and start live traces with `Instrumentation.intervals`.
+
+### Changed
+
+- Each cycle owns one startup. Use `app.ready` inside a plan or `try await app.ready()` elsewhere. Replacing a session gives it a fresh queue and progress stream. Existing readers stay with their original cycle.
+- Declare [background work](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/docs/bootstrap.md#give-work-a-readiness-budget) with `Background`. Expiring the readiness budget lets startup continue while the same work runs. A later failure ends that group and leaves the app ready.
+- Application errors propagate unchanged. [Cancellation reasons](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/docs/errors.md) distinguish a cancelled reader, explicit cancellation, replacement and the end of a parent lifetime.
+
+### Fixed
+
+- Stopping after readiness revokes it and joins background work and descendants. A step reports cancellation when it returns. A replacement waits for prior cleanup before starting.
+- Direct self-waits throw `Hajime.DependencyCycle`. Tasks that outlive the originating step can wait independently once it returns.
+- A failing parallel branch cancels siblings waiting on a background budget. Slow tracing cannot turn a failure observed before the deadline into a background failure.
+
+### Migration notes
+
+- Pin `2.0.0-beta.8` and follow the [1.1 migration guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/docs/migration.md#upgrade-from-11). Rename `BootPlan` and `BootStep` to `Plan` and `Step`. Replace `Bootstrap` with a retained `Hajime.Cycle` for shared startup.
+- Move `.nonBlocking(after:)` to `Background(waitingUpTo:)`. Replace `BootSignal` and `.waiting(for:)` with a pending child and its `value`. Keep request validation and cold-return recovery in the app.
+- Check existing catch clauses. Use `Hajime.isCancellation(error)` to recognize both Swift and Hajime cancellation. Rename `BootInstrumentation` to `Instrumentation`, `measurement.bootstrap` to `measurement.name` and `Bootstrap.Failure` to `Hajime.Failure`.
+
+[Full changelog](https://github.com/mtzaquia/hajime/compare/v1.1.0...v2.0.0-beta.8)
+
 ## 2.0.0-beta.7
 
 Hajime 2 lets a caller, a session or the application own asynchronous work and gives each a clear cancellation boundary.

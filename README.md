@@ -15,14 +15,17 @@ work, receive events and tear down its children.
 
 Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
-**The lifecycle API on this branch is unreleased.** To try the examples, add
-this checkout as a local Swift package and link the `Hajime` product. For a
-sibling checkout use `.package(path: "../Hajime")` and
-`.product(name: "Hajime", package: "Hajime")`.
+These guides cover **2.0.0-beta.8**. Read the [release notes](CHANGELOG.md#200-beta8)
+and [migration guide](docs/migration.md) before upgrading. For apps on 1.1,
+use the [stable documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme).
 
-The [published beta.7 documentation](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.7#readme)
-covers `.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.7")`.
-See [migration](docs/migration.md) before switching an existing app.
+Pin the beta in your Swift Package Manager dependencies.
+
+```swift
+.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.8")
+```
+
+Add `.product(name: "Hajime", package: "Hajime")` to your target dependencies.
 
 ## Five-minute start
 

@@ -1,12 +1,13 @@
 # Hajime
 
 > Swift orchestration for caller-owned plans and event-driven lifetimes.
-> This checkout is unreleased. The published 2.0.0-beta.7 has a different API.
+> This guide covers 2.0.0-beta.8. Earlier releases have a different API.
 > Swift 6.3+, iOS 17+, macOS 14+, no dependencies. Use `import Hajime`.
 
-Check Package.resolved or the local source. Use the [checkout guide](README.md#install),
-[migration](docs/migration.md), or the [beta.7 reference](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/llms.txt)
-for apps still on that tag. Bootstrap, Scope and Resumable are internal here.
+Check Package.resolved or the local source. Use the [installation guide](README.md#install)
+and [migration](docs/migration.md). For pinned apps use the [1.1 documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
+or the [beta.7 reference](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/llms.txt).
+Bootstrap, Scope and Resumable are internal in beta.8.
 
 ## Choose an owner
 
