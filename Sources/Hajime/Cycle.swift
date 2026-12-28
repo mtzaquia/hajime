@@ -23,17 +23,6 @@
 import Foundation
 import Observation
 
-// Swift 6.3.3 crashes optimizing an isolated deinit on the generic Cycle.
-// Only the root needs this guard. Parents retain children through teardown.
-@MainActor
-private final class RootLifetime {
-    private let close: @MainActor () -> Void
-
-    init(_ close: @escaping @MainActor () -> Void) { self.close = close }
-
-    isolated deinit { close() }
-}
-
 extension Hajime {
     /// Register the root handler and start initialization immediately on the main actor.
     ///
@@ -46,7 +35,7 @@ extension Hajime {
         onEvent: @escaping @MainActor (Event) -> Response<Never> = { _ in .pass }
     ) -> Cycle<Event> {
         let node = CycleNode<Event>(name, instrumentation: instrumentation, startup: startup())
-        let root = Cycle(root: node)
+        let root = Cycle(node)
         node.activate(onEvent)
         return root
     }
@@ -58,17 +47,11 @@ extension Hajime {
     @MainActor
     public class Cycle<Event: Sendable>: Observable {
         let node: CycleNode<Event>
-        private let lifetime: RootLifetime?
+        init(_ node: CycleNode<Event>) { self.node = node }
 
-        fileprivate init(root node: CycleNode<Event>) {
-            self.node = node
-            lifetime = RootLifetime { node.close(CancellationReason.scopeEnded) }
-        }
-
-        init(_ node: CycleNode<Event>) {
-            self.node = node
-            lifetime = nil
-        }
+        // Work around swiftlang/swift#90385 when optimizing generic deinitializers.
+        @_optimize(none)
+        isolated deinit { node.close(CancellationReason.scopeEnded) }
 
         /// The diagnostic name used for startup and matching child lifetimes.
         public nonisolated var name: String { node.name }
@@ -103,7 +86,7 @@ extension Hajime {
             @PlanBuilder<Startup> _ startup: () -> PlanBuilder<Startup>? = { nil },
             onEvent: @escaping @MainActor (Event) -> Response<Never> = { _ in .pass }
         ) -> Cycle {
-            node.spawn(kind.name, policy: policy, startup: startup, make: Cycle.init(_:)) { child in
+            node.spawn(kind.name, policy: policy, startup: startup, make: Cycle.init) { child in
                 child.node.activate(onEvent)
             }
         }
