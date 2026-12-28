@@ -1,0 +1,67 @@
+import Observation
+@testable import SampleAppFeature
+import Testing
+
+@MainActor
+@Suite("Boot Lab", .timeLimit(.minutes(1)))
+struct BootLabTests {
+    @Test("An account link boots once and repeated locks wait on distinct prompts")
+    func navigation() async {
+        let lab = BootLab()
+        lab.openAccount()
+        await wait { lab.showAccount }
+        #expect(lab.hasRun && !lab.isRunning)
+        lab.showAccount = false
+        lab.openAccount()
+        await wait { lab.showAccount }
+        for _ in 0..<2 {
+            lab.showAccount = false
+            lab.access.setLocked(true)
+            lab.openAccount()
+            #expect(!lab.showAccount && lab.access.isLocked)
+            lab.access.setLocked(false)
+            await wait { lab.showAccount }
+        }
+        #expect(lab.events.filter { $0.message == "Account opened" }.count == 4)
+        lab.reset()
+        await wait { !lab.isRunning }
+        #expect(!lab.hasRun && !lab.access.isLocked && !lab.showAccount && lab.events.isEmpty)
+    }
+
+    @Test("An explicit restart drops a locked link and reset clears the lock")
+    func restart() async {
+        let lab = BootLab()
+        lab.access.setLocked(true)
+        lab.openAccount()
+        await wait { !lab.isRunning }
+        #expect(!lab.showAccount)
+        let firstRun = lab.measurements.first?.runID
+        #expect(firstRun != nil)
+        lab.failFlags = true
+        lab.run()
+        await wait { lab.hasFailed }
+        #expect(Set(lab.measurements.map(\.runID)).count == 1)
+        #expect(lab.measurements.first?.runID != firstRun)
+        #expect(lab.access.isLocked && !lab.showAccount)
+        lab.access.setLocked(false)
+        lab.failFlags = false
+        lab.run()
+        await wait { !lab.isRunning }
+        #expect(!lab.showAccount)
+        lab.openAccount()
+        await wait { lab.showAccount }
+        lab.access.setLocked(true)
+        lab.reset()
+        await wait { !lab.isRunning }
+        #expect(!lab.access.isLocked && !lab.showAccount && !lab.hasRun)
+    }
+
+    private func wait(until predicate: @MainActor () -> Bool) async {
+        while !predicate() {
+            let (changes, sink) = AsyncStream.makeStream(of: Void.self)
+            let ready = withObservationTracking { predicate() } onChange: { sink.finish() }
+            if ready || Task.isCancelled { return }
+            for await _ in changes {}
+        }
+    }
+}

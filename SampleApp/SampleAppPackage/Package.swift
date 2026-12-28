@@ -27,6 +27,7 @@ let package = Package(
                 .enableUpcomingFeature("InferIsolatedConformances"),
             ]
         ),
+        .testTarget(name: "SampleAppFeatureTests", dependencies: ["SampleAppFeature"]),
     ],
     swiftLanguageModes: [.v6]
 )

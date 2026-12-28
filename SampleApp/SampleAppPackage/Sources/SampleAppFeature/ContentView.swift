@@ -210,13 +210,21 @@ public struct ContentView: View {
     }
 }
 
-// Keep the plan stable across locks. Only the service replaces the callback.
+enum AppEvent: Sendable {
+    case openAccount
+    case unlock
+}
+
 @Observable
 @MainActor
-private final class AccountAccess {
-    private var session = Scope()
-    private var gate: Resumable<Void>?
+final class AccountAccess {
+    private var gate: Hajime.Cycle<AppEvent>.Pending<Void>?
+    let application: Hajime.Cycle<AppEvent>
     var isLocked: Bool { gate != nil }
+
+    init(instrumentation: Instrumentation) {
+        application = Hajime.start("app", events: AppEvent.self, instrumentation: instrumentation)
+    }
 
     var unlocked: Step {
         Step("unlock") { @MainActor in
@@ -226,25 +234,21 @@ private final class AccountAccess {
 
     func setLocked(_ locked: Bool) {
         if locked {
-            gate = session.begin(Resumable<Void>("unlock"), policy: .reuse)
+            guard gate == nil else { return }
+            gate = application.spawn(.ephemeral("unlock"), onEvent: { event in
+                if case .unlock = event { return .finish {} }
+                return .pass
+            })
         } else {
-            let previous = gate
             gate = nil
-            previous?.resume()
+            application.send(.unlock)
         }
-    }
-
-    func reset() -> Scope {
-        let previous = session
-        session = Scope()
-        gate = nil
-        return previous
     }
 }
 
 @Observable
 @MainActor
-private final class BootLab {
+final class BootLab {
     enum StepID: String, CaseIterable, Sendable {
         case foundation = "configure-foundation"
         case session = "restore-session"
@@ -287,12 +291,12 @@ private final class BootLab {
     private var startedAt: ContinuousClock.Instant?
     private var runTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
-    private var bootstrap: Bootstrap?
-    private var attempt: UInt64?
-    let access = AccountAccess()
-    private var accountPrerequisites: Plan?
-    // Navigation ends on an explicit restart. The session's lock survives it.
-    private var navigation = Scope()
+    private var services: Hajime.Cycle<AppEvent>?
+    private var launchNumber = 0
+    // Old background intervals may end after the next launch has cleared the lab.
+    @TaskLocal nonisolated private static var measuringLaunch: UUID?
+    private var launchID: UUID?
+    @ObservationIgnored lazy var access = makeAccess()
     private var resetTask: Task<Void, Never>?
     var showAccount = false
     var restoreSession = true
@@ -301,22 +305,12 @@ private final class BootLab {
 
     init() {
         Hajime.debug = .trace
-        let bootstrap = makeBootstrap()
-        self.bootstrap = bootstrap
-        accountPrerequisites = Plan {
-            bootstrap.readiness
-            access.unlocked
-        }
     }
 
-    var isRunning: Bool {
-        if resetTask != nil { return true }
-        if case .booting = bootstrap?.state { return true }
-        return false
-    }
+    var isRunning: Bool { resetTask != nil || services?.state == .initializing }
 
     var hasFailed: Bool {
-        if case .failed = bootstrap?.state { return true }
+        if case .failed = services?.state { return true }
         return false
     }
 
@@ -325,99 +319,81 @@ private final class BootLab {
     }
 
     func openAccount() {
-        Task { [weak self, navigation] in
-            await self?.resetTask?.value
-            guard self?.navigation === navigation, let prerequisites = self?.accountPrerequisites else { return }
-            if self?.hasRun == false { self?.startBoot() }
-            self?.append("Account link received", kind: .plan)
-            let link = Plan("account-link") {
-                prerequisites
-                Step("open-account") { @MainActor [weak self, weak navigation] in
-                    try Task.checkCancellation()
-                    guard let self, self.navigation === navigation,
-                          bootstrap?.isReady == true, !access.isLocked else {
-                        throw CancellationError()
-                    }
-                    showAccount = true
-                    append("Account opened", kind: .completed)
-                }
+        if let resetTask {
+            Task { [weak self] in
+                await resetTask.value
+                self?.openAccount()
             }
-            do {
-                try await navigation.run(link, policy: .replace)
-            } catch {
-                guard !Hajime.isCancellation(error), self?.navigation === navigation else { return }
-                self?.append("Account unavailable", kind: .failure)
+            return
+        }
+        if services == nil { run() }
+        append("Account link received", kind: .plan)
+        if hasFailed {
+            append("Account unavailable", kind: .failure)
+            return
+        }
+        access.application.send(.openAccount)
+    }
+
+    private func navigate() async throws {
+        guard let services else { return }
+        try await services.run("account-link", policy: .replace) {
+            access.unlocked
+            Step("open-account") { @MainActor [weak self, weak services] in
+                try Task.checkCancellation()
+                guard let self, let services, self.services === services,
+                      services.isReady, !access.isLocked else { throw CancellationError() }
+                showAccount = true
+                append("Account opened", kind: .completed)
             }
         }
     }
 
     func run() {
-        let previous = endNavigation()
-        Task { await previous.cancel() }
-        startBoot()
-    }
-
-    private func startBoot() {
         guard resetTask == nil else { return }
         clearTrace()
         hasRun = true
         startedAt = .now
-
-        guard let bootstrap else { return }
-        bootstrap.start()
-        if case .booting(let number) = bootstrap.state {
-            attempt = number
-            append("Attempt \(number)", kind: .plan)
-        }
-        let progress = bootstrap.progress
+        launchNumber += 1
+        append("Attempt \(launchNumber)", kind: .plan)
+        launchID = UUID()
+        let current = Self.$measuringLaunch.withValue(launchID) { startServices() }
+        services = current
+        let progress = current.progress
         progressTask = Task { [weak self] in
             for await step in progress {
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, services === current else { return }
                 record(step)
             }
         }
-
         runTask = Task { [weak self] in
-            guard let self else { return }
-
             do {
-                try await bootstrap.waitUntilReady()
-                guard !Task.isCancelled else { return }
-                append("App ready", kind: .plan)
+                try await current.ready()
+                guard !Task.isCancelled, self?.services === current else { return }
+                self?.append("App ready", kind: .plan)
             } catch {
-                guard !Task.isCancelled else { return }
-                if !Hajime.isCancellation(error) {
-                    let flagsUnavailable = error as? DemoError == .flagsUnavailable
-                    append(flagsUnavailable ? "Feature flags unavailable" : "Initialization failed", kind: .failure)
-                }
+                guard !Task.isCancelled, self?.services === current, !Hajime.isCancellation(error) else { return }
+                let flagsUnavailable = error as? DemoError == .flagsUnavailable
+                self?.append(flagsUnavailable ? "Feature flags unavailable" : "Initialization failed", kind: .failure)
             }
-
-            runTask = nil
         }
-    }
-
-    private func endNavigation() -> Scope {
-        let previous = navigation
-        navigation = Scope()
-        showAccount = false
-        return previous
     }
 
     func reset() {
         guard resetTask == nil else { return }
-        let previousNavigation = endNavigation()
-        let previousSession = access.reset()
+        let previous = access.application
+        services = nil
+        access = makeAccess()
+        launchNumber = 0
         clearTrace()
-        resetTask = Task { [weak self, bootstrap] in
-            await previousNavigation.cancel()
-            await previousSession.cancel()
-            await bootstrap?.cancel()
+        resetTask = Task { [weak self] in
+            await previous.stop()
             self?.resetTask = nil
         }
     }
 
     private func clearTrace() {
-        attempt = nil
+        showAccount = false
         runTask?.cancel()
         progressTask?.cancel()
         runTask = nil
@@ -425,6 +401,7 @@ private final class BootLab {
         hasRun = false
         events = []
         measurements = []
+        launchID = nil
         startedAt = nil
 
         for id in StepID.allCases {
@@ -432,15 +409,18 @@ private final class BootLab {
         }
     }
 
-    private func makeBootstrap() -> Bootstrap {
-        Bootstrap(
-            "app-launch",
-            instrumentation: .measurements { [weak self] measurement in
-                Task { @MainActor [weak self] in
-                    self?.record(measurement)
-                }
+    private func makeAccess() -> AccountAccess {
+        AccountAccess(instrumentation: .measurements { [weak self] measurement in
+            guard measurement.name == "app-launch", let id = Self.measuringLaunch else { return }
+            Task { @MainActor [weak self] in
+                guard let self, launchID == id else { return }
+                record(measurement)
             }
-        ) {
+        })
+    }
+
+    private func startServices() -> Hajime.Cycle<AppEvent> {
+        access.application.spawn(.resident("app-launch"), policy: .replace) {
             Step("configure-foundation") {
                 try await Task.sleep(for: .milliseconds(600))
             }
@@ -466,12 +446,16 @@ private final class BootLab {
             Step("prepare-routing") {
                 try await Task.sleep(for: .milliseconds(500))
             }
+        } onEvent: { [weak self] event in
+            guard case .openAccount = event else { return .pass }
+            return .handled {
+                Step("route") { @MainActor [weak self] in try await self?.navigate() }
+            }
         }
     }
 
     private func record(_ progress: BootProgress) {
         guard hasRun,
-              progress.attempt == attempt,
               let id = StepID(rawValue: progress.name)
         else { return }
 
@@ -511,7 +495,6 @@ private final class BootLab {
     }
 
     private func record(_ measurement: Instrumentation.Measurement) {
-        guard hasRun, measurement.attempt == attempt else { return }
         measurements.append(measurement)
         measurements.sort { $0.startOffset < $1.startOffset }
     }
@@ -545,7 +528,7 @@ private extension Instrumentation.Measurement {
     var scopeDetail: String {
         switch scope {
         case .bootstrap:
-            "attempt \(attempt) · \(stepNames.count) steps"
+            "\(stepNames.count) startup steps"
         case .plan:
             "all steps"
         case .scheduling:
@@ -599,7 +582,7 @@ private extension TaskPriority {
     }
 }
 
-private struct LabStep: Identifiable {
+struct LabStep: Identifiable {
     enum State: Equatable {
         case pending
         case skipped
@@ -651,7 +634,7 @@ private struct LabStep: Identifiable {
     var state: State = .pending
 }
 
-private struct LabEvent: Identifiable {
+struct LabEvent: Identifiable {
     enum Kind {
         case plan
         case started

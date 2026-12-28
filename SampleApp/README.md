@@ -1,56 +1,48 @@
 # Hajime Boot Lab
 
-Open [SampleApp.xcworkspace](SampleApp.xcworkspace) and run **SampleApp** on
-an iOS 17 or later simulator. [The lab](SampleAppPackage/Sources/SampleAppFeature/ContentView.swift)
+Open [SampleApp.xcworkspace](SampleApp.xcworkspace) and run **SampleApp** on an
+iOS 17+ simulator. The [lab](SampleAppPackage/Sources/SampleAppFeature/ContentView.swift)
 uses the parent checkout of Hajime and simulated services.
 
-## Compare attempts
+## Compare lifetimes
 
-1. Tap **Start boot**. Session restoration and flag loading overlap. The cache
-   gets 300 ms before routing can proceed. Look for **App ready** while the
-   two-second cache operation is still running.
-2. Disable **Restore session**, enable **Simulate a flag load failure** and
-   tap **Restart boot**. Session restoration is skipped and routing never runs.
-   The trace shows **Feature flags unavailable** because the readiness wait
-   [throws the original application error](../docs/errors.md#forward-the-original-failure).
-3. Disable the failure and restart. Compare attempt numbers, the step timeline
-   and measured durations. Delays are fixed, but scheduling can vary.
-4. Use **Reset** to cancel work and clear the presentation. Start again to
-   reuse the coordinator.
+1. Tap **Start boot**. The root owns a resident services child. Session restoration
+   and feature flags run in parallel. The cache gets 300 ms before routing
+   proceeds. **App ready** appears while that same cache step is still working.
+2. Disable **Restore session**, enable **Simulate a flag load failure** and tap
+   **Restart boot**. Restoration is skipped. Startup fails with the domain
+   error and the trace shows **Feature flags unavailable**.
+3. Disable the failure and restart. The child uses `.replace` so old work
+   finishes cleanup before the next startup. Each lifetime has its own
+   timeline and progress IDs. The lab counts launches for display.
+4. **Reset** stops the whole tree, clears the trace and starts with a fresh owner.
 
 ## Route an account link
 
-Run the app once to install it. Quit it, then open a Terminal window with
-one simulator running.
+Run once to install the app. Quit it, then run this with one simulator booted.
 
 ```sh
 xcrun simctl openurl booted 'hajime-sample://account'
 ```
 
-On cold launch, the root URL handler starts initialization on demand. Go back
-and open the URL again. The same [navigation plan](../docs/bootstrap.md#connect-a-deep-link)
-can now pass readiness immediately. **Open account** enters the same handler.
+On cold launch the first link starts services. The resident queues delivery
+until navigation is ready. Go back and open the same URL again for a warm link.
+**Open account** uses the same entry point.
 
-Enable **Lock account** and tap **Open account**. Unlock to let navigation
-finish. Go back and repeat to check that [each lock uses a new event](../docs/resumable.md#reuse-a-plan-across-locks).
-While locked, tap **Open account** twice. Each link builds a fresh
-`Plan("account-link")`. Both go through `navigation.run(link, policy: .replace)`,
-so the shared [name](../docs/scope.md#choose-a-policy) lets the second replace the first. Unlock once and check that the trace records one opening.
-The session scope reuses the pending unlock event. **Restart boot** ends the
-navigation scope and keeps the lock. **Reset** ends both scopes and leaves
-a fresh session unlocked.
+Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
+ephemeral per lock. The navigation plan looks up the current gate at execution.
+Opening twice while locked replaces the pending navigation plan.
 
-To test a restart during unlock, let the first boot finish while **Lock account**
-is enabled and a link is pending. Enable **Simulate a flag load failure**, tap
-**Restart boot**, then unlock. The account stays closed through the failed
-attempt. An explicit restart cancels pending links. Disable the failure and
-restart before opening a fresh link.
+Try **Restart boot** while a link waits for unlock. The root keeps the lock
+alive while the old services child drops pending navigation. Unlocking alone
+must not open an old link. Open a new link after the replacement is ready.
+Use **Reset** to clear the lock too.
 
-## Read the trace
+This control protects account access after launch. For a lock that holds
+initialization itself, see [the launch lock scenario](../docs/scenarios.md#hold-the-whole-launch-behind-a-lock).
 
-The lab observes `Bootstrap.state` and [step progress](../docs/progress.md).
-Compare those events with [timing intervals](../docs/diagnostics.md) to
-distinguish time spent waiting for readiness from the full cache duration.
-A contained failure is labelled `failed (non-fatal)` in the event list.
-The flag failure switch simulates a required step failure, which stops boot.
-Debug builds also print `.trace` diagnostics to the Xcode console.
+## Validate
+
+Run `swift test --package-path SampleApp/SampleAppPackage` on macOS to exercise
+the lab model. The [public scenarios](../Tests/HajimeConsumerTests/AppScenarios.swift)
+also cover SSO, external payments, analytics and a lock before readiness.
