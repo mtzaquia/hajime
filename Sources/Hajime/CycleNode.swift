@@ -127,7 +127,10 @@ final class CycleNode {
     private let readiness = Readiness<Void>()
     private let residents = Readiness<Handle>()
     private var matches = false
-    private let predecessor: Task<Void, Never>?
+    // Descendants can register before their parent starts. They share the
+    // outstanding cleanup without ever waiting for their parent's readiness.
+    private weak var retiring: CycleNode?
+    private var predecessor: Task<Void, Never>? { retiring?.teardown }
     private var handlers: [ObjectIdentifier: (any Sendable) -> Decision] = [:]
     private var inbox: [(event: any Sendable, remaining: Route)] = []
     private var isDraining = false
@@ -140,10 +143,10 @@ final class CycleNode {
     private var teardown: Task<Void, Never>?
     private(set) var stopped = false
 
-    init(_ name: String, instrumentation: Instrumentation, after predecessor: Task<Void, Never>? = nil) {
+    init(_ name: String, instrumentation: Instrumentation, after retiring: CycleNode? = nil) {
         self.name = name
         self.instrumentation = instrumentation
-        self.predecessor = predecessor
+        self.retiring = retiring
     }
 
     private func matching(_ name: String, kind: Handle.Type) -> Handle? {
@@ -169,7 +172,7 @@ final class CycleNode {
         var pending: [CycleNode] = []
         previous?.node.detach(CancellationReason.replaced, replacing: true, pending: &pending)
         defer { for node in pending { node.drainInbox() } }
-        let next = CycleNode(name, instrumentation: override ?? instrumentation, after: previous?.node.teardown)
+        let next = CycleNode(name, instrumentation: override ?? instrumentation, after: previous?.node ?? retiring)
         let child = make(next)
         guard !stopped else {
             next.close(CancellationReason.scopeEnded)
@@ -485,6 +488,7 @@ final class CycleNode {
                 if error == nil { status.end(.finished) }
                 publish?(error)
                 publish = nil
+                teardown = nil
             }
         }
     }

@@ -213,4 +213,38 @@ struct TeardownTests {
         #expect(history == ["first", "middle", "last"])
         await app.stop()
     }
+
+    @Test("Descendants wait for retiring session cleanup and can still unblock their new parent")
+    func descendantStartup() async throws {
+        let app = Hajime.start("app")
+        let cleaning = Gate(), release = Gate(), configured = Gate()
+        var history: [String] = []
+        let old = app.spawn(.resident("session"), onStop: { @MainActor _ in
+            cleaning.open()
+            await release.wait()
+            history.append("clear")
+        })
+        let session = app.spawn(.resident("session"), policy: .replace) { _ in
+            Step("wait-for-profile") { await configured.wait() }
+        }
+        await cleaning.wait()
+
+        let profile = session.spawn(.resident("profile"))
+        let sdk = profile.spawn(.resident("sdk"), events: {
+            .on(Int.self) { _ in
+                history.append("configure")
+                configured.open()
+                return .handled
+            }
+        })
+        app.send(1)
+        #expect(!profile.isReady && !sdk.isReady)
+        #expect(history.isEmpty)
+        release.open()
+        try await session.ready()
+        #expect(history == ["clear", "configure"])
+        #expect(old.state == .cancelled(.replaced))
+        #expect(session.spawn(.resident("empty")).isReady)
+        await app.stop()
+    }
 }
