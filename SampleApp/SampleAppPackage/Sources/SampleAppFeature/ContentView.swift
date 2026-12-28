@@ -294,7 +294,7 @@ final class BootLab {
     private var services: Hajime.Cycle<AppEvent>?
     private var launchNumber = 0
     // Old background intervals may end after the next launch has cleared the lab.
-    @TaskLocal nonisolated private static var measuringLaunch: UUID?
+    nonisolated private static let measuringLaunch = TaskLocal<UUID?>(wrappedValue: nil)
     private var launchID: UUID?
     @ObservationIgnored lazy var access = makeAccess()
     private var resetTask: Task<Void, Never>?
@@ -357,7 +357,7 @@ final class BootLab {
         launchNumber += 1
         append("Attempt \(launchNumber)", kind: .plan)
         launchID = UUID()
-        let current = Self.$measuringLaunch.withValue(launchID) { startServices() }
+        let current = Self.measuringLaunch.withValue(launchID) { startServices() }
         services = current
         let progress = current.progress
         progressTask = Task { [weak self] in
@@ -411,7 +411,7 @@ final class BootLab {
 
     private func makeAccess() -> AccountAccess {
         AccountAccess(instrumentation: .measurements { [weak self] measurement in
-            guard measurement.name == "app-launch", let id = Self.measuringLaunch else { return }
+            guard measurement.name == "app-launch", let id = Self.measuringLaunch.get() else { return }
             Task { @MainActor [weak self] in
                 guard let self, launchID == id else { return }
                 record(measurement)
