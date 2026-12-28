@@ -308,7 +308,7 @@ final class Bootstrap: Observable, Sendable {
         waiters.forEach { $0.resume(with: result) }
     }
 
-    private func requestCancellation(caller: BootRunID? = nil, notify: Bool = true) -> Task<Void, Never>? {
+    func requestCancellation(caller: BootRunID? = nil, notify: Bool = true) -> Task<Void, Never>? {
         let outcome: Outcome = .failure(CancellationReason.explicit)
         let (run, waiters): (Run?, [Waiter]?) = lock.withLock { storage in
             // A step winding down must not cancel the attempt replacing it.

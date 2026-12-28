@@ -56,9 +56,11 @@ let prompt = session.spawn(.ephemeral("authorize"), policy: .reuse) {
 let account = try await prompt.value
 ```
 
-A replacement can accept a callback immediately while its predecessor is
-returning. Completion runs only after successful startup. Use the returned
-handle. A later call after completion creates a new attempt.
+Before a replacing `spawn` returns, Hajime requests cancellation of the
+previous child's work. The replacement can accept a callback while its
+predecessor is returning. Its startup waits for cleanup and completion runs
+only after successful startup. Use the returned handle. A later call after
+completion creates a new attempt.
 
 ## End an owner
 

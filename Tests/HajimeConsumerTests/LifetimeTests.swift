@@ -22,6 +22,7 @@
 
 import Hajime
 import Testing
+import os
 
 @Suite("Lifetime ownership", .timeLimit(.minutes(1)))
 @MainActor
@@ -133,6 +134,34 @@ struct LifetimeTests {
         await cancel.wait()
         release.open()
         await returned.wait()
+    }
+
+    @Test("Replacing a resident signals cancellation to startup and owned plans before returning")
+    func synchronousReplacement() async throws {
+        let app = Hajime.start("app", events: Never.self)
+        let starting = Gate()
+        let running = Gate()
+        let cancellations = OSAllocatedUnfairLock(initialState: 0)
+        func suspended(_ gate: Gate) -> Step {
+            Step("pending") {
+                let pending = Gate()
+                await withTaskCancellationHandler {
+                    gate.open()
+                    await pending.wait()
+                } onCancel: {
+                    cancellations.withLock { $0 += 1 }
+                }
+            }
+        }
+        let session = app.spawn(.resident("session"), policy: .replace) { suspended(starting) }
+        let plan = Task { try await session.run("refresh") { suspended(running) } }
+        await starting.wait()
+        await running.wait()
+        let next = app.spawn(.resident("session"), policy: .replace)
+        #expect(cancellations.withLock { $0 } == 2)
+        try await next.ready()
+        await #expect(throws: CancellationReason.scopeEnded) { try await plan.value }
+        await app.stop()
     }
 
     @Test("A rapid replacement joins both predecessors and buffers early completion")

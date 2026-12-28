@@ -164,7 +164,7 @@ final class Scope: Sendable {
 
     // Mark every outcome before observers or cancellation handlers can
     // synchronously deliver a callback to another member.
-    private func close() -> [UUID: OperationCancellation] {
+    func close() -> [UUID: OperationCancellation] {
         let cancellations = lock.withLock {
             $0.closed = true
             return $0.members.mapValues { $0.prepareCancellation(.scopeEnded, onlyIfBindable: false) }

@@ -297,6 +297,10 @@ final class CycleNode<Event: Sendable> {
         for child in descendants { child.node.close(CancellationReason.scopeEnded) }
         let jobs = Array(work.values)
         for job in jobs { job.cancel() }
+        // A replaced step may resume as soon as spawn returns. Signal all
+        // cancellation now so its next cancellation check sees the replacement.
+        let startup = boot.requestCancellation()
+        let members = scope.close().values.compactMap(\.task)
         let prior = predecessor
         teardown = ExecutionOwner.observing {
             Task {
@@ -305,12 +309,11 @@ final class CycleNode<Event: Sendable> {
                     hajimeLog.hajimeWarning(.slowCycleStop)
                 }
                 defer { warning.cancel() }
-                async let endBoot: Void = boot.cancel()
-                async let endScope: Void = scope.cancel()
                 for job in jobs { await job.value }
+                await startup?.value
+                for member in members { await member.value }
                 await prior?.value
                 for child in descendants { await child.node.teardown?.value }
-                _ = await (endBoot, endScope)
                 boot.finishProgress()
                 parent?.children.removeAll { $0.node === self }
                 if error == nil { status.state = .finished }
