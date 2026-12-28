@@ -23,42 +23,39 @@
 import Foundation
 
 extension Hajime {
-    /// A shared outcome that can be read by multiple callers.
+    /// The shared outcome of a plan submitted to a cycle.
     ///
-    /// A submitted plan finishes automatically. An ephemeral also accepts
-    /// external completion. Pass `some Hajime.Pending<Output>` to code that
-    /// only needs to await the result.
-    public protocol Pending<Output>: Sendable {
-        /// The successful result, or `Void` for work without a payload.
-        associatedtype Output: Sendable
+    /// Keep the handle to read the outcome later. The cycle owns the work
+    /// even if you discard the handle or cancel a reader.
+    @MainActor
+    public final class Submission {
+        /// The plan's diagnostic name, also used by its wait step.
+        public nonisolated let name: String
+        let result = SharedResult<Void>()
 
-        /// The stable diagnostic label used by a wait step.
-        var name: String { get }
+        init(_ name: String) { self.name = name }
 
-        /// Reads the same success or failure on every access. Cancelling
-        /// one reader ends its wait without cancelling the operation.
-        var value: Output { get async throws }
-    }
-}
+        /// Wait for the plan to succeed or throw its original failure.
+        /// Multiple readers can await the same submission. A cancelled reader
+        /// receives `.reader` while the other readers keep waiting.
+        public var value: Void {
+            get async throws { try await result.value }
+        }
 
-extension Hajime.Pending where Output == Void {
-    /// A step that waits for this specific outcome on every run.
-    /// The step uses the operation's name for progress and timing.
-    public var wait: Step {
-        Step(name) { try await self.value }
+        /// A step that waits for this submission on every run.
+        public nonisolated var wait: Step {
+            Step(name) { try await self.value }
+        }
     }
 }
 
 // The owning cycle drives the work. Readers only subscribe to its final result.
 @MainActor
-final class SharedResult<Output: Sendable>: Hajime.Pending {
-    nonisolated let name: String
+final class SharedResult<Output: Sendable> {
     let id = UUID()
     private typealias Outcome = Result<Output, any Error>
     private var outcome: Outcome?
     private var readers: [UUID: CheckedContinuation<Outcome, Never>] = [:]
-
-    init(_ name: String) { self.name = name }
 
     var value: Output {
         get async throws {

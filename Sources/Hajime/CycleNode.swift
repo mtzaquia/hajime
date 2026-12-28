@@ -140,7 +140,7 @@ final class CycleNode {
         let submission: SharedResult<Void>?
     }
     private var work: [UUID: Job] = [:]
-    private var current: [Plan.Identity: SharedResult<Void>] = [:]
+    private var current: [Plan.Identity: Hajime.Submission] = [:]
     private var teardown: Task<Void, Never>?
     private(set) var stopped = false
 
@@ -362,10 +362,10 @@ final class CycleNode {
         return false
     }
 
-    func submit(_ plan: Plan, policy: Hajime.Policy) -> SharedResult<Void> {
+    func submit(_ plan: Plan, policy: Hajime.Policy) -> Hajime.Submission {
         if stopped {
-            let rejected = SharedResult<Void>(plan.name)
-            rejected.resolve(.failure(CancellationReason.scopeEnded))
+            let rejected = Hajime.Submission(plan.name)
+            rejected.result.resolve(.failure(CancellationReason.scopeEnded))
             return rejected
         }
 
@@ -373,25 +373,25 @@ final class CycleNode {
         let previous = key.flatMap { current[$0] }
         if policy == .reuse, let previous { return previous }
 
-        let result = SharedResult<Void>(plan.name)
-        if let key { current[key] = result }
-        perform(submission: result, replacing: previous) {
+        let submission = Hajime.Submission(plan.name)
+        if let key { current[key] = submission }
+        perform(submission: submission.result, replacing: previous?.result) {
             defer {
-                if let key, self.current[key] === result { self.current[key] = nil }
+                if let key, self.current[key] === submission { self.current[key] = nil }
             }
             do {
                 try await plan.run(instrumentation: self.instrumentation)
-                result.resolve(.success(()))
+                submission.result.resolve(.success(()))
             } catch {
                 guard !Task.isCancelled else { return }
                 let failure = error.operationError
                 if !Hajime.isCancellation(failure) {
                     hajimeLog.hajimeWarning(.planFailure(name: plan.name, errorType: hajimeErrorType(failure)))
                 }
-                result.resolve(.failure(failure))
+                submission.result.resolve(.failure(failure))
             }
         }
-        return result
+        return submission
     }
 
     // Event plans, completions and submissions all join the same teardown.

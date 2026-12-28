@@ -254,7 +254,7 @@ extension Hajime {
             }
         }
 
-        /// Submits a named plan immediately and returns its shared outcome.
+        /// Submit a named plan immediately and return its ``Hajime/Submission``.
         ///
         /// The cycle accepts work even from a cancelled task. Check
         /// `Task.checkCancellation()` first if a stale request should be skipped.
@@ -265,12 +265,13 @@ extension Hajime {
         public func submit(
             _ name: String, policy: Policy = .independent,
             @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
-        ) -> some Pending<Void> {
+        ) -> Submission {
             submit(Plan(name, content), policy: policy)
         }
 
         /// Selects a cycle-owned execution before returning. An explicit name
         /// matches across submissions. An unnamed plan matches only its copies.
+        /// Reusing a pending execution returns the same ``Hajime/Submission``.
         /// Submissions wait for a replaced cycle's cleanup, but can run during startup.
         ///
         /// Replacement requests cancellation immediately and waits for cleanup
@@ -280,7 +281,7 @@ extension Hajime {
         /// A stopped cycle rejects submissions with `.scopeEnded`. Each failed
         /// execution logs its name and error type, even when a reader handles it.
         @discardableResult
-        public func submit(_ plan: Plan, policy: Policy = .independent) -> some Pending<Void> {
+        public func submit(_ plan: Plan, policy: Policy = .independent) -> Submission {
             node.submit(plan, policy: policy)
         }
 

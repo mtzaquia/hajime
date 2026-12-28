@@ -119,25 +119,49 @@ struct SubmissionTests {
         await session.stop()
     }
 
-    @Test("Ephemerals and submitted plans share read-only wait steps and retain distinct owners")
+    @Test("Both submit forms return the same storable handle during reuse")
+    func storedSubmission() async throws {
+        struct Screen: Sendable {
+            var refresh: Hajime.Submission?
+        }
+        var screen = Screen()
+        let app = Hajime.start("app")
+        let release = Gate()
+        let plan = Plan("refresh") { Step("fetch") { await release.wait() } }
+        screen.refresh = app.submit(plan, policy: .reuse)
+        let update: Hajime.Submission = app.submit("refresh", policy: .reuse) {
+            Step("unexpected") { Issue.record("Reused submission ran again") }
+        }
+        #expect(screen.refresh === update)
+        #expect(update.name == "refresh")
+        release.open()
+        try await update.value
+        await app.stop()
+        let stored = try #require(screen.refresh)
+        try await stored.wait()
+        try await stored.value
+    }
+
+    @Test("Submissions and void ephemerals compose through ordinary wait steps")
     func compose() async throws {
-        func waitFor(_ outcome: some Hajime.Pending<Void>) -> Step { outcome.wait }
-        func read<T>(_ outcome: some Hajime.Pending<T>) async throws -> T { try await outcome.value }
+        func prerequisites(_ update: Step, _ unlock: Step) -> Plan {
+            Plan {
+                Parallel {
+                    update
+                    unlock
+                }
+            }
+        }
         let app = Hajime.start("app")
         let gate = app.spawn(.ephemeral("unlock"))
         let release = Gate()
         let refresh = app.submit("refresh") {
             Step("fetch") { await release.wait() }
         }
-        let screen = app.spawn(.resident("screen")) { _ in
-            Parallel {
-                waitFor(refresh)
-                waitFor(gate)
-            }
-        }
+        let screen = app.spawn("screen", with: prerequisites(refresh.wait, gate.wait))
         #expect(screen.stepCount == 2)
         gate.finish()
-        try await read(gate)
+        try await gate.value
         #expect(!screen.isReady)
         release.open()
         try await screen.ready()
@@ -148,8 +172,8 @@ struct SubmissionTests {
         let kind: Hajime.Ephemeral<Int>.Kind = .ephemeral("receipt")
         let receipt: Hajime.Ephemeral<Int> = app.spawn(kind)
         receipt.finish(with: .success(42))
-        #expect(try await read(receipt) == 42)
-        try await read(refresh)
+        #expect(try await receipt.value == 42)
+        try await refresh.value
         await app.stop()
     }
 
@@ -162,6 +186,20 @@ struct SubmissionTests {
             }
         }
         await #expect(throws: Hajime.DependencyCycle.self) { try await submission.value }
+        await app.stop()
+    }
+
+    @Test("Both wait steps preserve the underlying handle's self-wait check")
+    func waitStepCycles() async {
+        let app = Hajime.start("app")
+        let update = app.submit("update", policy: .reuse) {
+            Step("again") { @MainActor in
+                try await app.submit("update", policy: .reuse) {}.wait()
+            }
+        }
+        await #expect(throws: Hajime.DependencyCycle.self) { try await update.value }
+        let gate = app.spawn(.ephemeral("unlock")) { gate in gate.wait }
+        await #expect(throws: Hajime.DependencyCycle.self) { try await gate.value }
         await app.stop()
     }
 

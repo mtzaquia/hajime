@@ -26,7 +26,7 @@ extension Hajime {
     /// All `finish` forms return `true` only for the first accepted answer.
     /// Direct calls and event handlers compete for the same reservation. Read
     /// ``value`` for the final outcome after startup, completion and cleanup.
-    public final class Ephemeral<Output: Sendable>: Cycle, Pending {
+    public final class Ephemeral<Output: Sendable>: Cycle {
         /// A declaration used to match a child by name and output type.
         public struct Kind: Sendable {
             let name: String
@@ -52,7 +52,7 @@ extension Hajime {
         isolated deinit {}
 
         init(_ node: CycleNode) {
-            let result = SharedResult<Output>(node.name)
+            let result = SharedResult<Output>()
             self.result = result
             super.init(node)
             node.publish = { error in
@@ -123,5 +123,13 @@ extension Hajime {
                 }
             }
         }
+    }
+}
+
+extension Hajime.Ephemeral where Output == Void {
+    /// A step that waits for this specific request to finish on every run.
+    /// Cancelling the step leaves the request active.
+    public nonisolated var wait: Step {
+        Step(name) { try await self.value }
     }
 }
