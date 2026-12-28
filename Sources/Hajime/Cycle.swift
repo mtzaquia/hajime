@@ -131,6 +131,10 @@ extension Hajime {
         public final class Pending<Output: Sendable>: Cycle {
             private let result: Resumable<Output>
 
+            // The synthesized subclass deinitializer also triggers swiftlang/swift#90385.
+            @_optimize(none)
+            isolated deinit {}
+
             override init(_ node: CycleNode<Event>) {
                 let result = Resumable<Output>(node.name)
                 self.result = result
