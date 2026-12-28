@@ -20,7 +20,7 @@
 //  SOFTWARE.
 //
 
-/// One named asynchronous operation in a ``Plan`` or ``Bootstrap``.
+/// One named asynchronous operation in a ``Plan`` or cycle startup.
 ///
 /// A step runs when execution reaches its declaration. Steps declared next to
 /// each other run sequentially unless they are nested in ``Parallel``.
@@ -63,6 +63,11 @@ public struct Step: Sendable {
         var copy = self
         copy.conditions.append { await condition() }
         return copy
+    }
+
+    /// Runs this step as a single-step plan, honoring its conditions and cancellation.
+    public func callAsFunction() async throws {
+        try await Plan { self }.run()
     }
 
     func shouldRun() async throws -> Bool {

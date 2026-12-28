@@ -31,58 +31,43 @@ private struct Provider: Sendable {
 }
 
 @Suite("Execution outcomes through the public module", .timeLimit(.minutes(1)))
+@MainActor
 struct FailureTests {
-    @Test("An app handler receives the current launch failure after every restart")
-    @MainActor
+    @Test("An application can retry startup after handling the original failure")
     func launchFailure() async {
         enum LaunchError: Error { case updateRequired, offline }
-        var problem = LaunchError.updateRequired
-        let boot = Bootstrap {
-            Step("restore") { @MainActor in throw problem }
-        }
-
         for expected in [LaunchError.updateRequired, .offline, .updateRequired] {
-            problem = expected
-            boot.start()
-            let presented = await Task { () -> LaunchError? in
-                do {
-                    try await boot.waitUntilReady()
-                    return nil
-                } catch {
-                    return error as? LaunchError
-                }
-            }.value
-            #expect(presented == expected)
+            let app = Hajime.start("app", events: Never.self) {
+                Step("restore") { throw expected }
+            }
+            await #expect(throws: expected) { try await app.ready() }
+            await app.stop()
         }
-        await boot.cancel()
     }
 
     @Test("A callback failure keeps its identity through nested execution and replay")
     func originalFailure() async throws {
         final class Problem: Error {}
         let original = Problem()
-        let receipt = Resumable<Int>("paid")
+        let session = Hajime.start("app", events: Int.self)
+        let receipt = session.spawn(.ephemeral("paid", Int.self), onEvent: { _ in .finish { throw original } })
         let capture = Plan { Step("finish") { _ = try await receipt.value } }
         let payment = Plan("checkout") { Step("capture") { try await capture.run() } }
-        receipt.resume(throwing: original)
-        let session = Scope()
-        let boot = Bootstrap { payment }
-        boot.start()
+        session.send(42)
+        let boot = session.spawn(.resident("services")) { payment }
         await #expect { try await receipt.value } throws: { ($0 as? Problem) === original }
         await #expect { try await payment.run() } throws: { ($0 as? Problem) === original }
         await #expect { try await session.run(payment) } throws: { ($0 as? Problem) === original }
         for _ in 0..<2 {
-            await #expect { try await boot.waitUntilReady() } throws: { ($0 as? Problem) === original }
+            await #expect { try await boot.ready() } throws: { ($0 as? Problem) === original }
         }
         guard case .failed(let failure) = boot.state else {
-            Issue.record("Expected a failed bootstrap")
+            Issue.record("Expected a failed startup")
             return
         }
         #expect((failure.error as? Problem) === original)
-        await boot.cancel()
-        await session.cancel()
+        await session.stop()
     }
-
     @Test("Hajime recognizes Swift cancellation and every cancellation reason")
     func cancellation() {
         #expect(Hajime.isCancellation(CancellationError()))
@@ -94,7 +79,7 @@ struct FailureTests {
 
     @Test("A scoped plan preserves the domain through composition and function references")
     func composition() async throws {
-        let session = Scope()
+        let session = Hajime.start("app", events: Never.self)
         let provider = Provider()
         let log = Step("log") {}
         let prepare = Plan { log }
@@ -111,94 +96,95 @@ struct FailureTests {
             for _ in 0..<2 { log }
         }
         await #expect(throws: PaymentError.declined) { try await session.run(plan, policy: .reuse) }
-        await session.cancel()
+        await session.stop()
     }
 
     @Test("An initial failure overrides buffered input and continuation failures replay")
     func phases() async {
         let provider = Provider()
-        let initial = Resumable<Int>("initial") {
+        let app = Hajime.start("app", events: Int.self)
+        let initial = app.spawn(.ephemeral("initial")) {
             Step("authorize", provider.authorize)
-        }
-        initial.resume(throwing: PaymentError.expired)
+        } onEvent: { input in .finish { try await provider.capture(input) } }
+        app.send(1)
         await #expect(throws: PaymentError.declined) { try await initial.value }
-        let payment = Resumable<Int>("payment") {
+        let payment = app.spawn(.ephemeral("payment")) {
             Step("present") {}
-        } resume: { receipt in
-            Step("capture") {
-                try await provider.capture(receipt)
-            }
-        }
-        payment.resume(with: .success(1))
-        payment.resume(throwing: PaymentError.declined)
+        } onEvent: { input in .finish { try await provider.capture(input) } }
+        app.send(1)
+        app.send(2)
         for _ in 0..<2 {
             await #expect(throws: PaymentError.expired) { try await payment.value }
         }
-        let recovered = Resumable<Int>("recovery", resume: { _ in
-            Step("authorize", provider.authorize)
+        let recovered = app.spawn(.ephemeral("recovery"), onEvent: { _ in
+            .finish { try await provider.authorize() }
         })
-        recovered.resume(returning: 2)
+        app.send(2)
         await #expect(throws: PaymentError.declined) { try await recovered.value }
+        await app.stop()
     }
 
     @Test("Inline replacement matches a named plan and joins its cleanup")
     func planIdentity() async throws {
-        let session = Scope()
-        let started = Resumable<Void>("started")
-        let hold = Resumable<Void>("hold")
-        let returned = Resumable<Void>("returned")
+        let session = Hajime.start("session", events: Never.self)
+        let started = Gate()
+        let hold = Gate()
+        var returned = false
         let payment = Plan("payment") {
-            Step("present") {
-                started.resume()
-                try? await hold.value
-                returned.resume()
+            Step("present") { @MainActor in
+                started.open()
+                await hold.wait()
+                returned = true
             }
         }
         let first = Task { try await session.run(payment, policy: .reuse) }
-        try await started.value
+        await started.wait()
         try await session.run("payment", policy: .replace) {}
-        #expect(returned.state.isTerminal)
+        #expect(returned)
         await #expect(throws: CancellationReason.replaced) { try await first.value }
-        await session.cancel()
+        await session.stop()
     }
 
     @Test("A callback with a typed result can settle a reused operation")
     func callbackIdentity() async throws {
-        let session = Scope()
-        let first = session.begin(Resumable<Int>("payment"), policy: .reuse)
-        let reused = session.begin(Resumable<Int>("payment"), policy: .reuse)
+        let app = Hajime.start("app", events: Result<Int, PaymentError>.self)
+        let first = app.spawn(.ephemeral("payment"), policy: .reuse, onEvent: { result in
+            .finish { try result.get() }
+        })
+        let reused = app.spawn(.ephemeral("payment"), policy: .reuse, onEvent: { _ in .finish { 0 } })
         #expect(first === reused)
-        let reply: @Sendable (Result<Int, PaymentError>) -> Void = reused.resume(with:)
-        reply(.failure(.declined))
-        await #expect(throws: PaymentError.declined) { try await first.value }
-        await session.cancel()
+        app.send(.failure(.declined))
+        await #expect(throws: PaymentError.declined) { _ = try await first.value }
+        await app.stop()
     }
 
-    @Test("Events retain the scope reason when embedded in a plan")
+    @Test("Events retain the owning cycle's reason when embedded in a plan")
     func eventCancellation() async throws {
-        let scope = Scope()
-        let unlock = scope.begin(Resumable<Void>("unlock"))
+        let app = Hajime.start("app", events: Int.self)
+        let unlock = app.spawn(.ephemeral("unlock"), onEvent: { _ in .finish {} })
         let reader = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             try await unlock.value
         }
         await #expect(throws: CancellationReason.reader) { try await reader.value }
         #expect(!unlock.state.isTerminal)
-        await scope.cancel()
+        await app.stop()
         let plan = Plan { unlock }
         await #expect(throws: CancellationReason.scopeEnded) { try await plan.run() }
     }
 
     @Test("A nested event keeps the original domain error in failure and progress")
     func nestedEvent() async throws {
-        let event = Resumable<Void>("approval")
-        event.resume(throwing: PaymentError.declined)
-        let boot = Bootstrap {
-            Plan { event }
+        let app = Hajime.start("app", events: Int.self)
+        let approval = app.spawn(.ephemeral("approval", Void.self), onEvent: { _ in
+            .finish { throw PaymentError.declined }
+        })
+        app.send(1)
+        let boot = app.spawn(.resident("session")) {
+            Plan { approval }
             Step("unreached") { Issue.record("Should stop") }
         }
-        boot.start()
-        await #expect(throws: PaymentError.declined) { try await boot.waitUntilReady() }
+        await #expect(throws: PaymentError.declined) { try await boot.ready() }
         var progress = boot.progress.makeAsyncIterator()
         let step = try #require(await progress.next())
         guard case .failed(let failure) = step.phase else {
@@ -207,5 +193,6 @@ struct FailureTests {
         }
         #expect(failure.error as? PaymentError == .declined)
         #expect(failure.errorType == "PaymentError")
+        await app.stop()
     }
 }

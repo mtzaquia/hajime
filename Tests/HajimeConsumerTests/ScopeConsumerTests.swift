@@ -26,164 +26,126 @@ import Testing
 private enum AuthorizationError: Error { case denied }
 
 @Suite("Scoped operations through the public module", .timeLimit(.minutes(1)))
+@MainActor
 struct ScopeConsumerTests {
     @Test("Beginning a payment starts presentation without a reader")
     func payment() async throws {
-        let session = Scope()
-        let opened = Resumable<Void>("opened")
-        let payment = session.begin(Resumable<Int>("payment") {
-            Step("present") { opened.resume() }
-        }, policy: .replace)
+        let session = Hajime.start("session", events: Int.self)
+        let opened = Gate()
+        let payment = session.spawn(.ephemeral("payment"), policy: .replace) {
+            Step("present") { opened.open() }
+        } onEvent: { code in .finish { code } }
         #expect(payment.name == "payment")
-        try await opened.value
+        await opened.wait()
         #expect(!payment.state.isTerminal)
-        payment.resume(with: .success(7))
+        session.send(7)
         #expect(try await payment.value == 7)
         #expect(payment.state.isTerminal)
-        await session.cancel()
+        await session.stop()
         #expect(try await payment.value == 7)
     }
 
     @Test("A typed callback settles the selected shared attempt and a retry is fresh")
     func authorization() async throws {
-        let session = Scope()
-        let first = session.begin(Resumable<Int>("authorization"), policy: .reuse)
-        let shared = session.begin(Resumable<Int>("authorization"), policy: .reuse)
-        #expect(first === shared)
-        let callback: @Sendable (Result<Int, AuthorizationError>) -> Void = shared.resume(with:)
-        callback(.failure(.denied))
-        #expect(first.state.isTerminal)
-        await #expect {
-            try await first.value
-        } throws: { error in
-            error is AuthorizationError
+        let session = Hajime.start("session", events: Result<Int, AuthorizationError>.self)
+        func begin() -> Hajime.Cycle<Result<Int, AuthorizationError>>.Pending<Int> {
+            session.spawn(.ephemeral("authorization"), policy: .reuse, onEvent: { response in
+                .finish { try response.get() }
+            })
         }
-
-        let retry = session.begin(Resumable<Int>("authorization"), policy: .reuse)
+        let first = begin()
+        #expect(first === begin())
+        session.send(.failure(.denied))
+        await #expect(throws: AuthorizationError.denied) { _ = try await first.value }
+        #expect(first.state.isTerminal)
+        let retry = begin()
         #expect(retry !== first)
-        callback(.success(1))
-        #expect(!retry.state.isTerminal)
-        retry.resume(with: .success(2))
+        session.send(.success(2))
         #expect(try await retry.value == 2)
-        await session.cancel()
+        await session.stop()
     }
 
-    @Test("A launch can restore the session before choosing how to initialize")
-    @MainActor
+    @Test("Launch restores the session before choosing how to initialize")
     func launch() async throws {
-        let lifecycle = Scope()
-        let boot = Bootstrap("services") {}
+        let lifecycle = Hajime.start("app", events: Never.self)
         var restored = false
         var signedIn = false
-        let restore = Plan {
-            Step("restore") { @MainActor in restored = true }
-        }
         let launch = Plan("launch") {
-            restore
-            Step("sign-in") { @MainActor in signedIn = true }
-                .when { @MainActor in !restored }
-            Step("boot") {
-                boot.start()
-                try await boot.waitUntilReady()
-            }
+            Step("restore") { @MainActor in restored = true }
+            Step("sign-in") { @MainActor in signedIn = true }.when { @MainActor in !restored }
         }
-        #expect(launch.name == "launch")
-        #expect(boot.name == "services")
         try await lifecycle.run(launch, policy: .reuse)
-        #expect(restored)
-        #expect(!signedIn)
-        #expect(boot.isReady)
-        await lifecycle.cancel()
-        #expect(boot.isReady)
-        await boot.cancel()
+        let services = lifecycle.spawn(.resident("services"))
+        #expect(restored && !signedIn && services.isReady)
+        await lifecycle.stop()
+        #expect(!services.isReady)
     }
 
-    @Test("A forwarded cancellation belongs to the work, never to the next reader")
+    @Test("Forwarded reader cancellation becomes explicit cancellation")
     func forwardedCancellation() async throws {
-        let source = Resumable<Void>("source")
+        let app = Hajime.start("app", events: Int.self)
+        let source = app.spawn(.ephemeral("source"), onEvent: { _ in .finish {} })
         let reader = Task { try await source.value }
         reader.cancel()
-        let result = await reader.result
-        guard case .failure(let error) = result,
-              error as? CancellationReason == .reader else {
-            Issue.record("Expected reader cancellation")
-            return
-        }
-        #expect(source.state == .awaitingResume)
-        source.resume()
+        await #expect(throws: CancellationReason.reader) { try await reader.value }
+        app.send(1)
         try await source.value
-
-        let relay = Resumable<Void>("relay")
-        relay.resume(with: result)
-        #expect(relay.state == .cancelled(.explicit))
+        let relay = app.spawn(.ephemeral("relay"), onEvent: { _ in
+            .finish { try await reader.value }
+        })
+        app.send(2)
         for _ in 0..<2 {
             await #expect(throws: CancellationReason.explicit) { try await relay.value }
         }
-        let initial = Resumable<Void>("initial") {
-            Step("await-child") { try await reader.value }
-        }
-        await #expect(throws: CancellationReason.explicit) { try await initial.value }
-        #expect(initial.state == .cancelled(.explicit))
-
-        let work = Plan("work") {
-            Step("await-child") { try await reader.value }
-        }
+        #expect(relay.state == .cancelled(.explicit))
+        let work = Plan("work") { Step("wait") { try await reader.value } }
         await #expect(throws: CancellationReason.explicit) { try await work.run() }
-        let scope = Scope()
-        await #expect(throws: CancellationReason.explicit) { try await scope.run(work) }
-        await scope.cancel()
-
-        let boot = Bootstrap { work }
-        boot.start()
-        await #expect(throws: CancellationReason.explicit) { try await boot.waitUntilReady() }
-        #expect(boot.state == .cancelled)
-        await boot.cancel()
+        await #expect(throws: CancellationReason.explicit) { try await app.run(work) }
+        let boot = app.spawn(.resident("boot")) { work }
+        await #expect(throws: CancellationReason.explicit) { try await boot.ready() }
         #expect(!Task.isCancelled)
+        await app.stop()
     }
 
     @Test("Forwarding an owner's cancellation preserves its reason",
           arguments: [CancellationReason.explicit, .replaced, .scopeEnded])
-    func forwardedOwnerCancellation(_ reason: CancellationReason) {
-        let relay = Resumable<Void>("relay")
-        relay.resume(throwing: reason)
+    func forwardedOwnerCancellation(_ reason: CancellationReason) async {
+        let app = Hajime.start("app", events: Int.self)
+        let relay = app.spawn(.ephemeral("relay", Void.self), onEvent: { _ in .finish { throw reason } })
+        app.send(1)
+        await #expect(throws: reason) { try await relay.value }
         #expect(relay.state == .cancelled(reason))
+        await app.stop()
     }
 
     @Test("Consumers can distinguish a cancelled reader, replacement and sign-out")
     func cancellationReason() async throws {
-        let session = Scope()
-        let first = session.begin(Resumable<Void>("authorize"), policy: .replace)
+        let session = Hajime.start("session", events: Int.self)
+        let first = session.spawn(.ephemeral("authorize"), policy: .replace, onEvent: { _ in .finish {} })
         let reader = Task { try await first.value }
         reader.cancel()
         await #expect(throws: CancellationReason.reader) { try await reader.value }
-        #expect(first.state == .awaitingResume)
-        let second = session.begin(Resumable<Void>("authorize"), policy: .replace)
-        await session.cancel()
-        await first.cancel()
+        #expect(first.isReady)
+        let second = session.spawn(.ephemeral("authorize"), policy: .replace, onEvent: { _ in .finish {} })
+        await session.stop()
+        await first.stop()
         await #expect(throws: CancellationReason.replaced) { try await first.value }
         await #expect(throws: CancellationReason.scopeEnded) { try await second.value }
-        guard case .cancelled(let reason) = first.state else {
-            Issue.record("Missing cancellation")
-            return
-        }
-        #expect(reason == .replaced)
+        #expect(first.state == .cancelled(.replaced))
         #expect(first.state != second.state)
-        await #expect(throws: CancellationReason.scopeEnded) { try await session.run("foreground", policy: .reuse) {} }
+        await #expect(throws: CancellationReason.scopeEnded) { try await session.run("refresh", policy: .reuse) {} }
     }
 
-    @Test("An independent operation belongs to the session across bootstrap restarts")
+    @Test("An app-owned approval survives replacing a session")
     func sessionLifetime() async throws {
-        let session = Scope()
-        let approval = session.begin(Resumable<Void>("approval"))
-        let boot = Bootstrap { Background { approval } }
-        boot.start()
-        try await boot.waitUntilReady()
-        boot.start()
-        try await boot.waitUntilReady()
-        await boot.cancel()
+        let app = Hajime.start("app", events: Int.self)
+        let approval = app.spawn(.ephemeral("approval"), onEvent: { _ in .finish {} })
+        for _ in 0..<2 {
+            let session = app.spawn(.resident("session"), policy: .replace) { Background { approval } }
+            try await session.ready()
+        }
         #expect(!approval.state.isTerminal)
-        await session.cancel()
+        await app.stop()
         #expect(approval.state == .cancelled(.scopeEnded))
-        #expect(approval.state.isTerminal)
     }
 }

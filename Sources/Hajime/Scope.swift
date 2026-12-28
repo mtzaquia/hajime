@@ -31,18 +31,8 @@ import os
 ///
 /// ``cancel()`` closes the scope permanently. Releasing it also requests
 /// cancellation. Await cancellation before disposing shared resources.
-public final class Scope: Sendable {
-    /// How to handle a matching operation. Plans match by explicit name or,
-    /// when unnamed, by the original declaration. Resumables match separately
-    /// by name and input type.
-    public enum Policy: Sendable {
-        /// Run separately. Independent operations never participate in matching.
-        case independent
-        /// Cancel the matching attempt and wait for its work before starting the new one.
-        case replace
-        /// Return the matching pending attempt, leaving the unused candidate untouched.
-        case reuse
-    }
+final class Scope: Sendable {
+    typealias Policy = Hajime.Policy
 
     private enum Key: Hashable {
         case plan(Plan.Identity)
@@ -63,7 +53,7 @@ public final class Scope: Sendable {
     ///
     /// - Parameter instrumentation: Applied to each selected plan and each
     ///   resumable phase. Reusing an operation shares its existing intervals.
-    public init(instrumentation: Instrumentation = .automatic) {
+    init(instrumentation: Instrumentation = .automatic) {
         self.instrumentation = instrumentation
     }
 
@@ -83,7 +73,7 @@ public final class Scope: Sendable {
     /// - Throws: The original plan failure, ``CancellationReason`` or
     ///   ``Hajime/DependencyCycle`` if a plan tries to reuse itself. A caller
     ///   cancelling its own wait gets ``CancellationReason/reader``.
-    public nonisolated(nonsending) func run(
+    nonisolated(nonsending) func run(
         _ name: String, policy: Policy = .independent,
         @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
     ) async throws {
@@ -103,7 +93,7 @@ public final class Scope: Sendable {
     /// - Throws: The original plan failure, ``CancellationReason`` or
     ///   ``Hajime/DependencyCycle`` if a plan tries to reuse itself. A caller
     ///   cancelling its own wait gets ``CancellationReason/reader``.
-    public nonisolated(nonsending) func run(
+    nonisolated(nonsending) func run(
         _ plan: Plan, policy: Policy = .independent
     ) async throws {
         if Task.isCancelled { throw CancellationReason.reader }
@@ -126,7 +116,7 @@ public final class Scope: Sendable {
     ///   - policy: Whether to run independently, replace a match or reuse one.
     /// - Returns: The operation to read and resume. With `.reuse`, this can be
     ///   an existing instance. The unused candidate remains unbound.
-    public func begin<Input: Sendable>(
+    func begin<Input: Sendable>(
         _ operation: Resumable<Input>, policy: Policy = .independent
     ) -> Resumable<Input> {
         select(operation, policy: policy, matching: .callback(operation.name, ObjectIdentifier(Input.self)))
@@ -166,7 +156,7 @@ public final class Scope: Sendable {
     /// All members receive cancellation before this call waits for any of them.
     /// From a member's own work, the call only requests cancellation to avoid
     /// waiting on itself. Call again from outside to join outstanding work.
-    public func cancel() async {
+    func cancel() async {
         let cancellations = close()
         if case .operation(let caller) = ExecutionOwner.current?.id, cancellations[caller] != nil { return }
         for cancellation in cancellations.values { await cancellation.task?.value }
@@ -181,6 +171,10 @@ public final class Scope: Sendable {
         }
         for cancellation in cancellations.values { cancellation.deliver() }
         return cancellations
+    }
+
+    func contains(_ id: UUID) -> Bool {
+        lock.withLock { $0.members[id] != nil }
     }
 
     func waiterCount(forPlan name: String) -> Int {

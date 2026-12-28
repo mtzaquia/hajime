@@ -36,9 +36,9 @@ import os
 ///
 /// A resumable with no initial plan accepts input immediately. Its continuation
 /// runs even when nobody is waiting. Use a fresh instance for each new request.
-public final class Resumable<Input: Sendable>: Observable, Sendable {
+final class Resumable<Input: Sendable>: Observable, Sendable {
     /// The observable phase. Equality includes cancellation reasons and ignores failure payloads.
-    public enum State: Equatable, Sendable {
+    enum State: Equatable, Sendable {
         /// The initial plan has not started yet.
         case idle
         /// Waiting for prior teardown or executing the initial plan. Early input is buffered.
@@ -56,7 +56,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         case cancelled(CancellationReason)
 
         /// Whether the outcome is permanent, even if cancellation cleanup is still running.
-        public var isTerminal: Bool {
+        var isTerminal: Bool {
             switch self {
             case .idle, .running, .awaitingResume, .resuming: false
             case .completed, .failed, .cancelled: true
@@ -64,7 +64,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
         }
 
         /// Compares phases and cancellation reasons, treating all failures as equal.
-        public static func == (lhs: State, rhs: State) -> Bool {
+        static func == (lhs: State, rhs: State) -> Bool {
             switch (lhs, rhs) {
             case (.idle, .idle), (.running, .running), (.awaitingResume, .awaitingResume),
                  (.resuming, .resuming), (.completed, .completed), (.failed, .failed): true
@@ -114,7 +114,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     }
 
     /// The stable name used for scope matching and timing both phases.
-    public let name: String
+    let name: String
 
     let id = UUID()
     private let lock: OSAllocatedUnfairLock<Storage>
@@ -138,12 +138,12 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     ///
     /// Use a stable diagnostic name without user data. A `Resumable<Void>`
     /// can appear directly in a ``Plan`` or ``Bootstrap`` as a named step.
-    public convenience init(_ name: String) {
+    convenience init(_ name: String) {
         self.init(name, initial: nil, continuation: nil)
     }
 
     /// Builds the initial declarations once. A first read or scoped start runs the plan.
-    public convenience init(
+    convenience init(
         _ name: String,
         @PlanBuilder<Plan> _ initial: () -> PlanBuilder<Plan>
     ) {
@@ -152,7 +152,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
 
     /// Creates an operation already awaiting input, for example when restoring
     /// a pending request after relaunch. A success schedules the continuation.
-    public convenience init(
+    convenience init(
         _ name: String,
         @PlanBuilder<Plan> resume: @isolated(any) @escaping @Sendable (Input) -> PlanBuilder<Plan>
     ) {
@@ -163,7 +163,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
 
     /// Runs an initial plan on first read or scoped start, then runs the
     /// continuation once both initial work and the callback succeed.
-    public convenience init(
+    convenience init(
         _ name: String,
         @PlanBuilder<Plan> _ initial: () -> PlanBuilder<Plan>,
         @PlanBuilder<Plan> resume: @isolated(any) @escaping @Sendable (Input) -> PlanBuilder<Plan>
@@ -174,7 +174,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     }
 
     /// The current phase. Observing this property never starts a plan.
-    public var state: State {
+    var state: State {
         registrar.access(self, keyPath: \.state)
         return lock.withLock { $0.state }
     }
@@ -189,7 +189,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     /// - Throws: The original callback or plan failure, ``CancellationReason`` or
     ///   ``Hajime/DependencyCycle`` for a direct self-wait. Cancelling this
     ///   reader throws ``CancellationReason/reader`` and leaves other readers active.
-    public var value: Input {
+    var value: Input {
         get async throws {
             try await waitForSharedResult { key, waiter in
                 update { storage in
@@ -212,7 +212,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     ///
     /// A successful input schedules the continuation once any initial
     /// plan succeeds. Await ``value`` for its completion.
-    public func resume(returning input: Input) {
+    func resume(returning input: Input) {
         receive(.success(input))
     }
 
@@ -220,18 +220,18 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     /// delivery. An initial plan failure takes precedence over buffered input.
     /// Forwarding another reader's cancellation or Swift cancellation ends
     /// the operation with ``CancellationReason/explicit``.
-    public func resume(throwing error: any Error) {
+    func resume(throwing error: any Error) {
         receive(.failure(error))
     }
 
     /// Supplies a callback result with an inferred or erased error type.
-    public func resume(with result: Result<Input, any Error>) {
+    func resume(with result: Result<Input, any Error>) {
         receive(result)
     }
 
     /// Supplies a typed callback result, following the same first-delivery rule
     /// as ``resume(returning:)`` and ``resume(throwing:)``.
-    public func resume<Failure: Error>(with result: Result<Input, Failure>) {
+    func resume<Failure: Error>(with result: Result<Input, Failure>) {
         receive(result.mapError { $0 as any Error })
     }
 
@@ -239,7 +239,7 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
     /// Calling this from the operation's own step requests cancellation without
     /// waiting for that step to return. The same applies to tasks it creates
     /// while its operation is active. Completed outcomes are preserved.
-    public func cancel() async {
+    func cancel() async {
         let cancellation = prepareCancellation(.explicit)
         cancellation.deliver()
         if ExecutionOwner.current?.id != .operation(id) { await cancellation.task?.value }
@@ -397,5 +397,5 @@ public final class Resumable<Input: Sendable>: Observable, Sendable {
 
 extension Resumable where Input == Void {
     /// Completes a callback that carries no payload.
-    public func resume() { resume(returning: ()) }
+    func resume() { resume(returning: ()) }
 }

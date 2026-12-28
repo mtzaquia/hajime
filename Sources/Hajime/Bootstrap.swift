@@ -37,10 +37,10 @@ struct BootRunID: Equatable, Sendable {
 /// replacement execution. Releasing the coordinator requests cancellation of
 /// all work owned by the run. The coordinator supports Observation, and
 /// ``stateUpdates`` provides the same lifecycle as an asynchronous stream.
-public final class Bootstrap: Observable, Sendable {
+final class Bootstrap: Observable, Sendable {
     /// The lifecycle of a coordinator. Equality includes the boot attempt and
     /// ignores error payloads.
-    public enum State: Equatable, Sendable {
+    enum State: Equatable, Sendable {
         /// No execution has started.
         case idle
         /// A start request is waiting for teardown or executing its plan.
@@ -53,7 +53,7 @@ public final class Bootstrap: Observable, Sendable {
         case cancelled
 
         /// Compares phases and boot attempt numbers, ignoring error payloads.
-        public static func == (lhs: State, rhs: State) -> Bool {
+        static func == (lhs: State, rhs: State) -> Bool {
             switch (lhs, rhs) {
             case let (.booting(a), .booting(b)): a == b
             case (.idle, .idle), (.ready, .ready),
@@ -104,18 +104,18 @@ public final class Bootstrap: Observable, Sendable {
     private let plan: PlanNode
     private let stepNames: [String]
     private let instrumentation: Instrumentation
-    private let ownerID = UUID()
+    let ownerID = UUID()
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
     private let feed = BootProgressFeed()
     private let registrar = ObservationRegistrar()
 
     /// The diagnostic name shared by every attempt. Defaults to `"application"`.
-    public let name: String
+    let name: String
 
     /// A fresh, already-ready coordinator for previews or tests.
     ///
     /// Each access creates an independent empty plan with no start request.
-    public static var ready: Bootstrap {
+    static var ready: Bootstrap {
         let boot = Bootstrap(instrumentation: .disabled) {}
         _ = boot.lock.withLock { $0.settle(.success(())) }
         return boot
@@ -127,10 +127,10 @@ public final class Bootstrap: Observable, Sendable {
     ///   - name: A stable public diagnostic name without sensitive values.
     ///   - instrumentation: The timing configuration for every run.
     ///   - content: The declarations to execute on each start.
-    public init(
+    init(
         _ name: String = "application",
         instrumentation: Instrumentation = .automatic,
-        @PlanBuilder<Bootstrap> _ content: () -> PlanBuilder<Bootstrap>
+        @PlanBuilder<Hajime.Startup> _ content: () -> PlanBuilder<Hajime.Startup>
     ) {
         var names: [String] = []
         plan = PlanNode.sequence(content().nodes).preparedForBootstrap(names: &names)
@@ -146,26 +146,26 @@ public final class Bootstrap: Observable, Sendable {
     }
 
     /// The current observable lifecycle snapshot, readable from any isolation domain.
-    public var state: State {
+    var state: State {
         registrar.access(self, keyPath: \.state)
         return lock.withLock { $0.state }
     }
 
     /// Whether required initialization succeeded for the current attempt.
-    public var isReady: Bool { state == .ready }
+    var isReady: Bool { state == .ready }
 
     /// The number of step occurrences declared in the bootstrap plan.
     ///
     /// The count stays fixed across attempts. It includes repeated declarations,
     /// steps skipped by conditions and work inside ``Background``. An attempt
     /// can end before every step appears in ``progress``.
-    public var stepCount: Int { stepNames.count }
+    var stepCount: Int { stepNames.count }
 
     /// A current snapshot followed by every lifecycle transition in order.
     ///
     /// Each access creates an independent unbounded stream. Cancelling its
     /// consumer leaves the run alone. Releasing this coordinator ends the stream.
-    public var stateUpdates: AsyncStream<State> {
+    var stateUpdates: AsyncStream<State> {
         let id = UUID()
         let (stream, continuation) = AsyncStream.makeStream(of: State.self)
         continuation.onTermination = { [weak self] _ in
@@ -184,13 +184,15 @@ public final class Bootstrap: Observable, Sendable {
     /// Each access creates an independent unbounded stream. Subscribers already
     /// following a replaced attempt see its final events before the next plan
     /// begins. The stream ends after coordinator release and cooperative teardown.
-    public var progress: AsyncStream<BootProgress> { feed.subscribe() }
+    var progress: AsyncStream<BootProgress> { feed.subscribe() }
+
+    func finishProgress() { feed.finish() }
 
     /// Failures reported after steps released readiness, in publication order.
     ///
     /// This snapshot resets on start. For live events, filter ``progress``
     /// with ``BootProgress/isNonFatalFailure``.
-    public var nonFatalFailures: [StepFailure] { feed.failures }
+    var nonFatalFailures: [Hajime.StepFailure] { feed.failures }
 
     var hasBackgroundWork: Bool { lock.withLock { $0.run?.tasks.hasBackgroundWork == true } }
     var pendingReadinessCount: Int { lock.withLock { $0.waiters.count } }
@@ -201,7 +203,7 @@ public final class Bootstrap: Observable, Sendable {
     ///
     /// This step calls ``waitUntilReady()`` when reached. An independent
     /// owner must call ``start()`` to initiate boot.
-    public var readiness: Step {
+    var readiness: Step {
         Step("readiness") { try await self.waitUntilReady() }
     }
 
@@ -209,7 +211,7 @@ public final class Bootstrap: Observable, Sendable {
     ///
     /// Existing waiters follow the replacement. Its plan waits for all prior
     /// steps, including background work, to return before the new plan begins.
-    public func start() {
+    func start(after predecessor: Task<Void, Never>? = nil) {
         let requestedAt = ContinuousClock.now
         let (prior, previous) = lock.withLock { storage in
             let prior = storage.run
@@ -227,6 +229,7 @@ public final class Bootstrap: Observable, Sendable {
                 let context = ExecutionContext(instrumentation: timing, boot: .init(
                     id: id, progress: feed, tasks: tasks, stepCount: stepNames.count
                 ))
+                await predecessor?.value
                 await prior?.task.value
                 await withTaskCancellationHandler {
                     let result = await context.run(plan)
@@ -257,7 +260,7 @@ public final class Bootstrap: Observable, Sendable {
     ///   ``Hajime/DependencyCycle`` for a direct self-wait. A cancelled waiter
     ///   gets ``CancellationReason/reader``. Cancelling the bootstrap reports
     ///   ``CancellationReason/explicit`` to its waiters.
-    public func waitUntilReady() async throws {
+    func waitUntilReady() async throws {
         try await waitForSharedResult { id, waiter in
             lock.withLock { storage in
                 if Task.isCancelled { return .failure(CancellationReason.reader) }
@@ -283,7 +286,7 @@ public final class Bootstrap: Observable, Sendable {
     /// shares its self-wait guard until the step's operation returns.
     /// After five seconds of pending teardown, Hajime logs one warning
     /// and keeps waiting for the attempt to finish.
-    public func cancel() async {
+    func cancel() async {
         let caller: BootRunID?
         if case .boot(let run) = ExecutionOwner.current?.id, run.ownerID == ownerID {
             caller = run

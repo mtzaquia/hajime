@@ -25,7 +25,7 @@ import Foundation
 /// A reusable sequence of asynchronous operations.
 ///
 /// Each call to ``run(instrumentation:)`` owns a separate execution and
-/// awaits all its work. Embed the sequence in a ``Bootstrap`` to include
+/// awaits all its work. Embed the sequence in cycle startup to include
 /// it in shared initialization.
 public struct Plan: Sendable {
     // Copies of an unnamed plan can share work without matching every
@@ -65,7 +65,7 @@ public struct Plan: Sendable {
     /// Returns a plan that checks the condition each time execution reaches it.
     ///
     /// Conditions run in declaration order. The first false result skips
-    /// the remaining checks and every nested step. A ``Bootstrap`` reports
+    /// the remaining checks and every nested step. A cycle reports
     /// ``BootProgress/Phase/skipped`` for each of those steps.
     public func when(
         _ condition: @isolated(any) @escaping @Sendable () async -> Bool
@@ -127,7 +127,7 @@ public struct Parallel<Context>: Sendable {
     }
 }
 
-/// Work owned by a ``Bootstrap`` that can continue after readiness.
+/// Work owned by cycle startup that can continue after readiness.
 public struct Background: Sendable {
     fileprivate let node: PlanNode
     fileprivate let budget: Duration
@@ -138,7 +138,7 @@ public struct Background: Sendable {
     /// sequence continue without cancelling or restarting the work.
     /// A failure before release fails boot.
     /// After release the same work continues and errors appear in
-    /// ``Bootstrap/nonFatalFailures``. Cancellation still joins the work.
+    /// `nonFatalFailures`. Cancellation still joins the work.
     public init(
         waitingUpTo budget: Duration = .zero,
         @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
@@ -151,7 +151,7 @@ public struct Background: Sendable {
 /// Builds sequences, branches, loops and concurrent groups.
 ///
 /// Swift infers the context from the enclosing declaration. Only
-/// ``Bootstrap`` and its parallel branches accept ``Background``.
+/// cycle startup and its parallel branches accept ``Background``.
 @resultBuilder
 public struct PlanBuilder<Context>: Sendable {
     let nodes: [PlanNode]
@@ -168,7 +168,7 @@ public struct PlanBuilder<Context>: Sendable {
 
     /// Captures a single-use event as a named step. Cancelling the step
     /// releases only its own wait on the shared event.
-    public static func buildExpression(_ expression: Resumable<Void>) -> Self {
+    static func buildExpression(_ expression: Resumable<Void>) -> Self {
         buildExpression(Step(expression.name) { try await expression.value })
     }
 
@@ -183,11 +183,11 @@ public struct PlanBuilder<Context>: Sendable {
     }
 
     /// Includes a group that may outlive bootstrap readiness.
-    public static func buildExpression(_ expression: Background) -> Self where Context == Bootstrap {
+    public static func buildExpression(_ expression: Background) -> Self where Context == Hajime.Startup {
         Self(nodes: [.background(expression.node, expression.budget)])
     }
 
-    @available(*, unavailable, message: "Background belongs directly in Bootstrap or its parallel branches")
+    @available(*, unavailable, message: "Background belongs directly in cycle startup or its parallel branches")
     public static func buildExpression(_ expression: Background) -> Self where Context == Plan {
         fatalError("Unavailable")
     }

@@ -27,8 +27,7 @@ import os
 ///
 /// A bootstrap emits the same step ID as its phase changes. Consumers can keep
 /// only the latest value for each ID to render current progress, or retain every
-/// value to build an execution timeline. IDs remain stable across attempts of
-/// one ``Bootstrap`` even when multiple declarations use the same name.
+/// value to build an execution timeline. Distinct declarations keep separate IDs even with identical names.
 public struct BootProgress: Identifiable, Sendable {
     /// An opaque identity for one step occurrence in a bootstrap plan.
     public struct ID: Hashable, Sendable {
@@ -75,7 +74,7 @@ public struct BootProgress: Identifiable, Sendable {
     /// The stable identity of the step occurrence.
     public let id: ID
 
-    /// The one-based execution number of the bootstrap coordinator.
+    /// The one-based execution number within this lifetime.
     public let attempt: UInt64
 
     /// The developer-authored diagnostic name of the step.
@@ -105,7 +104,7 @@ public struct BootProgress: Identifiable, Sendable {
     }
 }
 
-extension Bootstrap {
+extension Hajime {
     /// A step failure that allowed the plan to continue.
     public struct StepFailure: Sendable {
         /// The failing occurrence, even if several steps share a name.
@@ -125,18 +124,25 @@ final class BootProgressFeed: Sendable {
         var attempt: UInt64 = 0
         var latest: [BootProgress.ID: BootProgress] = [:]
         var order: [BootProgress.ID] = []
-        var failures: [Bootstrap.StepFailure] = []
+        var failures: [Hajime.StepFailure] = []
+        var finished = false
         var subscribers: [UUID: (since: UInt64, stream: AsyncStream<BootProgress>.Continuation)] = [:]
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
 
-    deinit {
-        let subscribers = lock.withLock { $0.subscribers.values }
+    deinit { finish() }
+
+    func finish() {
+        let subscribers = lock.withLock { storage in
+            storage.finished = true
+            defer { storage.subscribers.removeAll() }
+            return storage.subscribers.values
+        }
         for subscriber in subscribers { subscriber.stream.finish() }
     }
 
-    var failures: [Bootstrap.StepFailure] { lock.withLock { $0.failures } }
+    var failures: [Hajime.StepFailure] { lock.withLock { $0.failures } }
     var subscriberCount: Int { lock.withLock { $0.subscribers.count } }
     func reset(attempt: UInt64) -> [BootProgress.ID: BootProgress] {
         lock.withLock {
@@ -155,12 +161,14 @@ final class BootProgressFeed: Sendable {
         continuation.onTermination = { [weak self] _ in
             _ = self?.lock.withLock { $0.subscribers.removeValue(forKey: id) }
         }
-        lock.withLock { storage in
-            storage.subscribers[id] = (storage.attempt, continuation)
+        let finished = lock.withLock { storage in
             for id in storage.order {
                 if let progress = storage.latest[id] { continuation.yield(progress) }
             }
+            if !storage.finished { storage.subscribers[id] = (storage.attempt, continuation) }
+            return storage.finished
         }
+        if finished { continuation.finish() }
         return stream
     }
 

@@ -23,21 +23,21 @@
 import Foundation
 import os
 
-/// Configures performance measurements for a ``Bootstrap``, ``Plan`` or ``Scope``.
+/// Configures performance measurements for cycle startup and plan execution.
 ///
 /// Hajime emits Instruments signposts by default in both debug and release
 /// builds. Use ``measurements(_:)`` for completed intervals or ``intervals(_:)``
 /// to start traces and receive their matching completions. In debug builds, ``Hajime/debug`` also
 /// enables elapsed-time diagnostics. Use ``disabled`` to turn all timing paths off.
 public struct Instrumentation: Sendable {
-    /// One completed interval from a bootstrap, plan or resumable phase.
+    /// One completed interval from cycle startup or plan execution.
     public struct Measurement: Equatable, Sendable {
         /// The kind of work measured by an interval.
         public enum Scope: Equatable, Sendable {
             /// A start request through plan completion, failure or cancellation.
             case bootstrap
 
-            /// A plan through completion of all its work, including a scoped plan or resumable phase.
+            /// A plan through completion of all its work, including an owned plan or an event response.
             case plan
 
             /// The delay between a start request and execution of its plan.
@@ -79,7 +79,7 @@ public struct Instrumentation: Sendable {
             case releasedReadiness
         }
 
-        /// The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`.
+        /// The enclosing cycle or plan name. Unnamed plans use `"plan"`.
         public let name: String
 
         /// An opaque identifier shared by measurements from one execution.
@@ -105,7 +105,7 @@ public struct Instrumentation: Sendable {
 
     /// Metadata available when a measured interval begins.
     public struct Interval: Sendable {
-        /// The enclosing bootstrap, plan or resumable name. Unnamed plans use `"plan"`.
+        /// The enclosing cycle or plan name. Unnamed plans use `"plan"`.
         public let name: String
         /// The identifier shared by all intervals in this attempt.
         public let runID: UUID

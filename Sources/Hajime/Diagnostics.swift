@@ -25,7 +25,7 @@ import os
 
 /// Shared execution diagnostics and process-wide configuration.
 public enum Hajime {
-    /// A failure from a bootstrap or resumable operation.
+    /// A failure from a cycle or plan.
     ///
     /// The original ``error`` is retained so an application can map its own
     /// errors to presentation. ``errorType`` is the privacy-safe concrete type
@@ -176,11 +176,20 @@ enum HajimeLogEvent {
 }
 
 enum HajimeWarning {
+    case queuedEvents(count: Int)
+    case eventFailure(errorType: String)
+    case slowCycleStop
     case nonFatalFailure(step: String, attempt: UInt64, errorType: String)
     case slowTeardown(boot: String, attempt: UInt64, elapsed: Duration, steps: [String])
 
     var message: String {
         switch self {
+        case .queuedEvents(let count):
+            "[cycle] waiting for readiness | queued=\(count)"
+        case .eventFailure(let errorType):
+            "[cycle] event plan failed | error=\(errorType)"
+        case .slowCycleStop:
+            "[cycle] teardown pending after five seconds"
         case let .slowTeardown(boot, attempt, elapsed, steps):
             "[boot] ⚠︎ teardown pending | boot=\(boot.debugDescription) attempt=\(attempt) "
                 + "elapsed=\(elapsed.hajimeDescription) active=\(steps)"

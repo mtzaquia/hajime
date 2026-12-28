@@ -24,6 +24,7 @@ import Hajime
 import Testing
 
 @Suite("Public Hajime examples")
+@MainActor
 struct ConsumerTests {
     @Test("Intervals and measurements name the same owner across plans and bootstraps")
     func instrumentationNames() async throws {
@@ -38,10 +39,9 @@ struct ConsumerTests {
         }
         let plan = Plan("refresh") { Step("load") {} }
         try await plan.run(instrumentation: timing)
-        let boot = Bootstrap("launch", instrumentation: timing) { plan }
-        boot.start()
-        try await boot.waitUntilReady()
-        await boot.cancel()
+        let boot = Hajime.start("launch", events: Never.self, instrumentation: timing) { plan }
+        try await boot.ready()
+        await boot.stop()
         sink.finish()
         var received: [String] = []
         for await name in names { received.append(name) }
@@ -60,10 +60,9 @@ struct ConsumerTests {
 
     @Test("An extracted sequence exposes declarations and replays final progress")
     func progress() async throws {
-        let boot = Bootstrap { prepare() }
+        let boot = Hajime.start("app", events: Never.self) { prepare() }
         #expect(boot.stepCount == 3)
-        boot.start()
-        try await boot.waitUntilReady()
+        try await boot.ready()
 
         var completed = Set<BootProgress.ID>()
         var points = 0
@@ -87,12 +86,11 @@ struct ConsumerTests {
     @Test("A late observer can identify a contained failure with no phase history")
     func containedFailure() async throws {
         struct Offline: Error {}
-        let boot = Bootstrap {
+        let boot = Hajime.start("app", events: Never.self) {
             Background { Step("refresh") { throw Offline() } }
         }
         let live = boot.progress
-        boot.start()
-        try await boot.waitUntilReady()
+        try await boot.ready()
         for await step in live where step.phase.isTerminal {
             #expect(step.isNonFatalFailure)
             break
@@ -105,84 +103,79 @@ struct ConsumerTests {
         } else {
             Issue.record("Missing failure")
         }
-        await boot.cancel()
+        await boot.stop()
     }
 
-    @Test("A normal link waits for initialization and a separate unlock")
+    @Test("A single plan looks up each new lock")
     func navigation() async throws {
-        let boot = Bootstrap { prepare() }
-        let unlocked = Resumable<Void>("unlocked")
+        let app = Hajime.start("app", events: Bool.self) { prepare() }
+        var gate: Hajime.Cycle<Bool>.Pending<Void>?
+        var visits = 0
         let plan = Plan {
-            boot.readiness
-            unlocked
-            Step("navigate") { #expect(boot.isReady) }
+            app.ready
+            Step("unlock") { @MainActor in try await gate?.value }
+            Step("navigate") { @MainActor in visits += 1 }
         }
-        let link = Task { try await plan.run() }
-        boot.start()
-        unlocked.resume()
-        try await link.value
-        try await plan.run()
+        for _ in 0..<2 {
+            gate = app.spawn(.ephemeral("unlock"), onEvent: { _ in .finish {} })
+            let link = Task { try await plan.run() }
+            app.send(true)
+            try await link.value
+        }
+        #expect(visits == 2)
+        await app.stop()
     }
 
-    @Test("New and restored callbacks use the same completion plan", arguments: [false, true])
+    @Test("New and restored callbacks share completion", arguments: [false, true])
     func linking(restoring: Bool) async throws {
-        let boot = Bootstrap { prepare() }
-        let opened = Resumable<Void>("opened")
-        let confirmed = Resumable<Int>("confirmed")
-        @Sendable func finish(_ input: Int) -> Plan {
-            Plan {
-                boot.readiness
-                Step("complete") { confirmed.resume(returning: input) }
+        let app = Hajime.start("app", events: Int.self) { prepare() }
+        var opened = false
+        let linking = app.spawn(.ephemeral("link")) {
+            if !restoring { Step("open") { @MainActor in opened = true } }
+        } onEvent: { input in
+            .finish {
+                try await app.ready()
+                return input
             }
         }
-
-        let linking: Resumable<Int>
-        if restoring {
-            linking = Resumable<Int>("link") { input in finish(input) }
-        } else {
-            linking = Resumable<Int>("link") {
-                Step("open") { opened.resume() }
-            } resume: { input in
-                finish(input)
-            }
-        }
-
-        linking.resume(returning: 42)
-        boot.start()
+        app.send(42)
         #expect(try await linking.value == 42)
-        #expect(try await confirmed.value == 42)
-        #expect(opened.state == (restoring ? .awaitingResume : .completed))
+        #expect(opened != restoring)
+        await app.stop()
     }
 
-    @Test("An independent callback keeps the name of a direct dependency error")
-    func cycleDiagnostics() async throws {
-        let owner = Resumable<Resumable<Void>>("owner")
-        let operation = Resumable<Void>("operation") {
-            Step("cycle") { try await owner.value.value }
-        }
-        owner.resume(returning: operation)
-        await #expect {
-            try await operation.value
-        } throws: { error in
-            error is Hajime.DependencyCycle
-        }
+    @Test("Direct and structured self-waits report DependencyCycle", arguments: [false, true])
+    func cycleDiagnostics(structured: Bool) async throws {
+        let app = Hajime.start("app", events: Int.self)
+        var operation: Hajime.Cycle<Int>.Pending<Int>!
+        operation = app.spawn(.ephemeral("operation", Int.self), onEvent: { _ in
+            .finish {
+                let current = try #require(operation)
+                if structured {
+                    async let value = current.value
+                    return try await value
+                }
+                return try await current.value
+            }
+        })
+        app.send(1)
+        await #expect(throws: Hajime.DependencyCycle.self) { _ = try await operation.value }
         guard case .failed(let failure) = operation.state else {
             Issue.record("Expected a dependency error")
             return
         }
         #expect(failure.errorType == "DependencyCycle")
+        await app.stop()
     }
 
-    @Test("A lazy registration shares input across readers")
+    @Test("A registration shares a typed input across readers")
     func registration() async throws {
-        let started = Resumable<Void>("started")
-        let registration = Resumable<Int>("token") {
-            Step("register") { started.resume() }
-        }
+        let app = Hajime.start("app", events: Int.self)
+        let registration = app.spawn(.ephemeral("token"), onEvent: { token in .finish { token } })
         let first = Task { try await registration.value }
-        try await started.value
-        registration.resume(returning: 123)
+        app.send(123)
         #expect(try await first.value == 123)
         #expect(try await registration.value == 123)
+        await app.stop()
     }
 }

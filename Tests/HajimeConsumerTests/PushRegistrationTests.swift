@@ -24,112 +24,62 @@ import Foundation
 import Hajime
 import Testing
 
-// The app owns retry timing and the latest token. Count requests in place
-// of calling UIApplication so the test controls every delegate delivery.
-@MainActor
-private final class PushRegistration {
-    private(set) var token: Data?
-    private(set) var requests = 0
-    private var retryPending = false
-
-    lazy var availability = Resumable<Void>("push-available") {
-        Step("register") { @MainActor [weak self] in
-            self?.requests += 1
-        }
-    }
-
-    func registrationFailed() {
-        retryPending = true
-    }
-
-    func retryIfNeeded() {
-        guard retryPending else { return }
-        retryPending = false
-        requests += 1
-    }
-
-    func registered(_ token: Data) {
-        self.token = token
-        retryPending = false
-        availability.resume()
-    }
-}
-
 @Suite("Push token availability", .timeLimit(.minutes(1)))
 @MainActor
 struct PushRegistrationTests {
-    @Test("A retry releases only the current boot and later boots read the latest token",
-          arguments: [false, true])
+    enum Event: Sendable { case failed, registered(Data) }
+
+    @Test("Only success releases current and future sessions", arguments: [false, true])
     func recoverableFailure(restart: Bool) async throws {
-        let push = PushRegistration()
+        var token: Data?
         var associated: [Data] = []
-        let boot = Bootstrap {
-            Background {
-                push.availability
-                Step("associate-device") { @MainActor in
-                    let token = try #require(push.token)
-                    associated.append(token)
+        var requests = 0
+        let app = Hajime.start("app", events: Event.self)
+        let available = app.spawn(.ephemeral("push-available")) {
+            Step("register") { @MainActor in requests += 1 }
+        } onEvent: { event in
+            if case .registered = event { return .finish {} }
+            return .handled
+        }
+        func session() -> Hajime.Cycle<Event> {
+            app.spawn(.resident("session"), policy: .replace) {
+                Background {
+                    available
+                    Step("associate-device") { @MainActor in associated.append(try #require(token)) }
                 }
             }
         }
-        #expect(push.requests == 0)
-        boot.start()
-        try await boot.waitUntilReady()
-        while push.availability.state == .idle || push.availability.state == .running {
-            try Task.checkCancellation()
-            await Task.yield()
-        }
-
-        push.registrationFailed()
-        #expect(push.requests == 1)
-        try #require(push.availability.state == .awaitingResume)
-        #expect(associated.isEmpty)
-
-        if restart {
-            let progress = boot.progress
-            boot.start()
-            try await boot.waitUntilReady()
-            var cancelled = false
-            for await step in progress {
-                if step.attempt == 1, case .cancelled = step.phase {
-                    #expect(step.name == "push-available")
-                    cancelled = true
-                }
-                if step.attempt == 2, case .continuing = step.phase { break }
-            }
-            #expect(cancelled)
-            try #require(push.availability.state == .awaitingResume)
-            #expect(push.requests == 1)
-            #expect(associated.isEmpty)
-        }
-
-        push.retryIfNeeded()
-        #expect(push.requests == 2)
-        let first = Data([1])
-        push.registered(first)
-        await expectAssociation(boot, attempt: restart ? 2 : 1)
-        #expect(push.availability.state == .completed)
-        #expect(associated == [first])
-
-        let rotated = Data([2])
-        push.registered(rotated)
-        boot.start()
-        try await boot.waitUntilReady()
-        await expectAssociation(boot, attempt: restart ? 3 : 2)
-        #expect(associated == [first, rotated])
-        #expect(push.requests == 2)
-        await boot.cancel()
-    }
-
-    private func expectAssociation(_ boot: Bootstrap, attempt: UInt64) async {
-        for await step in boot.progress where step.phase.isTerminal {
-            #expect(step.attempt == attempt)
-            guard case .succeeded = step.phase else {
-                Issue.record("Unexpected terminal phase for \(step.name)")
+        func expectAssociation(_ session: Hajime.Cycle<Event>) async {
+            for await step in session.progress where step.name == "associate-device" && step.phase.isTerminal {
+                guard case .succeeded = step.phase else { Issue.record("Association failed"); return }
                 return
             }
-            if step.name == "associate-device" { return }
+            Issue.record("Missing association")
         }
-        Issue.record("Missing association")
+        var current = session()
+        try await current.ready()
+        try await available.ready()
+        app.send(.failed)
+        #expect(requests == 1 && !available.state.isTerminal && associated.isEmpty)
+        if restart {
+            let previous = current
+            current = session()
+            try await current.ready()
+            #expect(previous.state == .cancelled(.replaced))
+            #expect(!available.state.isTerminal && associated.isEmpty)
+        }
+        requests += 1
+        token = Data([1])
+        app.send(.registered(Data([1])))
+        await expectAssociation(current)
+        #expect(associated == [Data([1])])
+        token = Data([2])
+        app.send(.registered(Data([2])))
+        current = session()
+        try await current.ready()
+        await expectAssociation(current)
+        #expect(associated == [Data([1]), Data([2])])
+        #expect(requests == 2)
+        await app.stop()
     }
 }
