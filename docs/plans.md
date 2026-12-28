@@ -25,8 +25,8 @@ cancel, waits for it to return and throws the original error. Cancelling the cal
 also cancels its execution and throws `CancellationReason.reader`. This guarantee covers work awaited by the steps.
 An unstructured `Task` that a step creates and leaves running belongs to the app.
 
-When work should continue across callers, [run it on a cycle](ownership.md#run-a-plan).
-`try await session.run(synchronize, policy: .reuse)`
+When work should continue across callers, [submit it to a cycle](ownership.md#submit-a-plan).
+`try await session.submit(synchronize, policy: .reuse).value`
 lets multiple callers await the same pending execution. A fresh call after
 completion starts a new execution.
 
@@ -45,19 +45,52 @@ func capture(_ receipt: Int) async throws(PaymentError) {
   guard receipt > 0 else { throw .expired }
 }
 
-let app = Hajime.start("app", events: Int.self)
-let payment = app.spawn(.ephemeral("payment"), onEvent: { receipt in
-  .finish { try await capture(receipt) }
+let app = Hajime.start("app")
+let payment = app.spawn(.ephemeral("payment"), events: {
+  .on(Int.self) { receipt in .finish { try await capture(receipt) } }
 })
 app.send(42)
 try await payment.value
 ```
 
-Capture runs once across readers. A pending child with a `Void` result can
-appear directly in the builder as a named wait. Call a step independently
+Capture runs once across readers. Use `payment.wait` in a plan to await
+this void child. Call a step independently
 with `try await step()`. It executes as a one-step plan and honors `.when`.
 For a reusable step, return `Step` from a helper. See
 [execution errors](errors.md) for cancellation and direct self-waits.
+
+## Spawn from a plan
+
+Call [`cycle.spawn(…)` inside a step](bootstrap.md#spawn-a-child-inside-a-step)
+in standalone plans, event responses or startup. The plan owns the wait.
+The cycle receiving the call owns the child. Cancelling a plan or a parallel branch
+ends its wait and leaves the child with that cycle. Stopping the owner
+also cancels and joins its children.
+
+For a value-producing request, create the handle in a step and read its
+result there. Specify the output type so Swift catches an accidental
+discard. In a void context Swift can infer a single-expression closure
+as returning `Void` and warn about an unused result.
+
+```swift
+let checkout = Plan {
+  Step("pay") { @MainActor in
+    let payment = session.spawn(.ephemeral("payment", Int.self)) { pending in
+      Step("request") { @MainActor in
+        requestPayment { result in pending.finish(with: result) }
+      }
+    }
+    let receipt = try await payment.value
+    try await capture(receipt)
+  }
+}
+```
+
+For an existing void callback, `gate.wait` reads that same result on
+every run, including a callback received before the first run.
+To apply the matching policy on each run, call `spawn` inside the
+operation. A local binding in the builder itself runs at construction,
+even if a later `.when` check skips the plan.
 
 ## Reuse a sequence
 
@@ -73,7 +106,7 @@ let refresh = Plan {
   Step("render") { @MainActor in viewModel.render() }
 }
 
-let boot = Hajime.start("app", events: Never.self) {
+let boot = Hajime.start("app") { _ in
   Step("restore-session") { try await session.restore() }
   refresh.when { await session.isSignedIn }
 }
@@ -95,7 +128,7 @@ When a cycle skips a plan, it reports `.skipped` for every nested step in declar
 Checks finish before `.running` and step timing begin. Put slow or fallible
 prerequisites in a named step so they appear in progress and diagnostics.
 The skipped plan runs no operations and emits no step timings. Skipping a
-[pending child](events.md) declaration leaves its shared operation alone.
+[`gate.wait`](events.md) step leaves its shared operation alone.
 
 ## Priorities and failure
 

@@ -17,6 +17,10 @@ uses the parent checkout of Hajime and simulated services.
    timeline and progress IDs. The lab counts launches for display.
 4. **Reset** stops the whole tree, clears the trace and starts with a fresh owner.
 
+The lab uses `current.ready()` to tie the timeline to the selected attempt.
+Use [parent-side readiness](../docs/bootstrap.md#wait-for-a-resident) for
+work that should follow a replacement instead.
+
 ## Route an account link
 
 Run once to install the app. Quit it, then run this with one simulator booted.
@@ -27,19 +31,27 @@ xcrun simctl openurl booted 'hajime-sample://account'
 
 On cold launch the first link starts services. The resident queues delivery
 until navigation is ready. Go back and open the same URL again for a warm link.
-**Open account** uses the same entry point.
+**Open account** uses the same entry point. Services handle `OpenAccount`.
+Unlocking calls `finish()` directly on the current lock, so it works even
+while services are starting.
 
 Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
 ephemeral per lock. The navigation plan looks up the current gate at execution.
-Opening twice while locked replaces the pending navigation plan.
+The handler calls `services.submit("account-link", policy: .replace)`
+synchronously. A second link while locked replaces the waiting plan
+before the handler returns.
 
-Try **Restart boot** while a link waits for unlock. The root keeps the lock
-alive while the old services child drops pending navigation. Unlocking alone
+Try **Restart boot** while a link waits for unlock. Services already returned
+`.handled`, so replacing them cancels the navigation plan without replaying
+the link. The root keeps the lock alive. A link still [queued for readiness](../docs/events.md#when-a-resident-disappears)
+could reach another original handler, but only services handle `OpenAccount` here. Unlocking alone
 must not open an old link. Open a new link after the replacement is ready.
 Use **Reset** to clear the lock too.
 
-This control protects account access after launch. For a lock that holds
-initialization itself, see [the launch lock scenario](../docs/scenarios.md#hold-the-whole-launch-behind-a-lock).
+This control protects account access after launch. For a lock created
+inside a startup step, see [the launch lock scenario](../docs/scenarios.md#hold-the-whole-launch-behind-a-lock).
+The sample looks up the current lock on each navigation because a saved
+`gate.wait` step would keep referring to the first lock.
 
 ## Validate
 

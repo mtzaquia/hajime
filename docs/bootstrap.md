@@ -2,37 +2,35 @@
 
 Start the root on the main actor. Constructing it installs the handler before
 startup runs. Omit startup to create an immediately ready owner, including
-in previews. Use `Never.self` when the tree has no events.
+in previews. Omit `events` when an owner has no handlers.
 
 ```swift
-let app = Hajime.start("app", events: AppEvent.self) {
+let app = Hajime.start("app") { _ in
   Parallel {
     loadConfiguration
     restoreSession
   }
   prepareRouter
-} onEvent: { event in
-  switch event {
-  case .openURL(let url): return .handled { navigate(to: url) }
-  default: return .pass
-  }
+} events: {
+  .on(URL.self) { url in .handled { navigate(to: url) } }
 }
 ```
 
 ## Connect a deep link
 
-Keep the root alive at the app boundary. Call `app.send(.openURL(url))`
-from the scene's URL handler. A resident queues events until its own startup
+Keep the root alive at the app boundary. Call `app.send(url)`
+from the scene's URL handler. A resident queues matching events until its own startup
 succeeds. A pending feature may consume a [callback](events.md) earlier.
 Keep access checks, callback validation and navigation in the app.
 
 ## Start, wait and stop
 
-Each cycle has one startup. A child starts independently of its parent.
-Declare dependencies only where required.
+Each cycle has one startup. Children can start before their parent is ready.
+When replacing a session, the new session and its descendants wait for the old
+session’s cleanup. After cleanup a child can help its parent become ready.
 
 ```swift
-let session = app.spawn(.resident("session"), policy: .replace) {
+let session = app.spawn(.resident("session"), policy: .replace) { _ in
   app.ready
   loadAccount
 }
@@ -52,10 +50,142 @@ owner. An app that needs to stay responsive while retrying services can keep an
 empty root and replace a resident services child. The [sample](../SampleApp/README.md)
 uses this arrangement to keep an unlock alive through a services restart.
 
-### Start independent work outside a step
+## Wait for a resident
+
+Without a resident argument, `ready` waits for the cycle you call it on.
+With a resident argument, it waits for that direct child and follows
+replacements until a child is ready. The parent can still be starting.
+
+| Dependency | Direct call | In a plan |
+| --- | --- | --- |
+| This exact lifetime | `try await session.ready()` | `session.ready` |
+| A ready resident under this parent | `let session = try await app.ready(.session)` | `app.ready(.session)` |
+
+Define a name once in the feature that owns it. The inline spelling
+`.resident("session")` works everywhere you see `.session` below.
+
+```swift
+extension Hajime.Resident {
+  static let session = Self.resident("session")
+}
+```
+
+You can wait before another feature spawns the resident. The call returns
+the ready child and never creates one. Use the returned handle for work
+that belongs to that lifetime.
+
+```swift
+let session = try await app.ready(.session, timeout: .seconds(15))
+try await session.submit(refresh).value
+```
+
+A plan looks up the resident when it reaches the step on each run. Here
+the dashboard depends only on the session. Add `app.ready` as a separate
+step if the dashboard also needs the parent to finish startup.
+
+```swift
+let prepare = Plan {
+  app.ready(.session, timeout: .seconds(15))
+  prepareDashboard
+}
+```
+
+- Only a direct resident of this parent can satisfy the wait. An ephemeral
+  or grandchild with the same name has no effect.
+- A replacement during startup keeps the named wait pending. Readers of
+  the previous handle receive `.replaced`. Once returned, a handle always
+  refers to that particular lifetime.
+- Explicit stop ends pending waits with `.explicit`. Startup failure
+  propagates the original error. A subsequent named wait can await a new
+  child. Ending the parent throws `.scopeEnded` to its named waiters.
+- Each wait has one optional timeout covering creation, cleanup of
+  predecessors and startup across all replacements. The default is unlimited.
+  Zero or negative durations accept an already ready cycle and otherwise
+  expire immediately. Expiry throws `Hajime.Timeout`. Cancelling the caller
+  throws `CancellationReason.reader`. Both leave shared work running.
+- After five seconds a [warning](diagnostics.md#investigate-a-readiness-wait)
+  distinguishes a missing resident from one still initializing.
+
+Use the original handle for user-specific operations. A replacement never
+inherits [queued events](events.md#when-a-resident-disappears). An app
+handler on the original route can still receive them and must check access.
+
+## Use the starting cycle
+
+Every startup builder receives the cycle it is starting.
+A root or resident receives a `Hajime.Cycle`. An ephemeral receives a
+`Hajime.Ephemeral<Output>` that can [finish from an SDK callback](events.md#finish-a-specific-request).
+Use `_ in` to ignore the handle. Omit the whole builder for an empty startup.
+
+```swift
+let session = app.spawn(.resident("session"), policy: .replace) { session in
+  app.ready
+  Step("restore") {
+    try await session.submit(restore).value
+  }
+  Step("start-profile") { @MainActor in
+    let profile = session.spawn(.resident("profile")) { _ in
+      loadProfile
+      configureSDK
+    }
+    try await profile.ready()
+  }
+}
+```
+
+The session runs the `restore` plan first. Only then does it create the
+profile and wait for the SDK to be configured. The profile must be able
+to start without waiting for the session in turn.
+
+Keep the root returned by `Hajime.start`. Its startup parameter is a separate
+handle to the same state and children. Capturing that parameter in a step
+allows the returned root to deinitialize and cancel its work. Use the
+returned handle for identity comparisons and long-term ownership.
+See the [launch lock](scenarios.md#hold-the-whole-launch-behind-a-lock).
+
+## Spawn a child inside a step
+
+`cycle.spawn(…)` creates or reuses a child immediately and returns its
+handle. If creation depends on earlier work, call it inside a `Step`.
+For example, a restored account needs a session that outlives the step.
+A signed-out launch can proceed directly to navigation.
+
+```swift
+let app = Hajime.start("app") { app in
+  Step("restore-session") { @MainActor in
+    guard let userID = try await restoreUserID() else { return }
+    try Task.checkCancellation()
+    let session = app.spawn(.resident("session")) { _ in
+      loadProfile(for: userID)
+      configureSDK
+    }
+    try await session.ready()
+  }
+  prepareNavigation
+}
+```
+
+The parent owns the new child. The explicit wait makes navigation depend
+on that session’s readiness. Omit the wait for an independent child.
+Each call applies the [matching policy](ownership.md#choose-a-policy).
+Skipping the enclosing step skips creation and registration.
+
+| Dependency | Inside a step | In a builder |
+| --- | --- | --- |
+| This child's initialization | `try await child.ready()` | `child.ready` |
+| A ready session across replacements | `try await app.ready(.session)` | `app.ready(.session)` |
+| This void callback through teardown | `try await gate.value` | `gate.wait` |
+
+If a callback can arrive before a plan runs, register the child first.
+For a payment or other result, [read the value inside a step](plans.md#spawn-from-a-plan).
+When work only needs to run concurrently or continue after readiness,
+use [`Parallel` and `Background`](#give-work-a-readiness-budget) directly.
+
+## Start independent work outside a step
 
 A cycle cannot await its own completion. A required startup step cannot wait
-for its own readiness. These direct waits throw `Hajime.DependencyCycle`.
+for its own readiness, even through a call like `app.ready(.session)`
+inside the session’s startup. These direct waits throw `Hajime.DependencyCycle`.
 A task created inside a step inherits its guard until that closure returns.
 For a longer lifetime, start work on the owner from outside the step.
 Keep indirect dependencies acyclic. A released background group may wait
@@ -68,7 +198,9 @@ phase and subsequent transitions. The stream ends at a terminal state.
 A cycle with startup begins in `.initializing`. Success moves it to `.ready`.
 An ephemeral that accepts a callback enters `.finishing` even if startup is
 pending. Its `.value` is published after teardown. `.finished`, `.failed` and
-`.cancelled` are terminal. Cancellation can precede cleanup.
+`.cancelled` are terminal. Failure and cancellation can be visible before
+cleanup returns. On success, [`onStop`](ownership.md#clean-up-on-stop) receives
+`.finished` while observers still see `.finishing` until cleanup returns.
 
 Use `isReady` to inspect successful initialization while the cycle is active.
 Use [progress](progress.md) for step details and [diagnostics](diagnostics.md)
@@ -81,7 +213,7 @@ owns a group of operations. It changes how long initialization waits. It
 does not extend the app’s execution time in the operating system.
 
 ```swift
-let boot = Hajime.start("app", events: Never.self) {
+let boot = Hajime.start("app") { _ in
   Background {
     Step("warm-cache", priority: .utility) { try await cache.warm() }
   }
@@ -107,7 +239,7 @@ A `Parallel` inside one `Background` shares that group’s deadline. To give
 each branch a separate deadline, reverse the nesting.
 
 ```swift
-let boot = Hajime.start("app", events: Never.self) {
+let boot = Hajime.start("app") { _ in
   Parallel {
     Background(waitingUpTo: .milliseconds(600)) { loadProfile }
     Background(waitingUpTo: .milliseconds(250)) { refreshSettings }
@@ -128,7 +260,7 @@ Give each independent operation its own immediately released group when it
 should keep running if another operation fails.
 
 ```swift
-let boot = Hajime.start("app", events: Never.self) {
+let boot = Hajime.start("app") { _ in
   Background { refreshConfiguration }
   Background { registerPushNotifications }
   Background { preloadImages }
@@ -138,7 +270,7 @@ let boot = Hajime.start("app", events: Never.self) {
 For a collection of steps, the same builder can declare one group per step.
 
 ```swift
-let boot = Hajime.start("app", events: Never.self) {
+let boot = Hajime.start("app") { _ in
   for step in [refreshConfiguration, registerPushNotifications, preloadImages] {
     Background { step }
   }

@@ -9,10 +9,26 @@ continue after the root interval ends.
 
 ## Trace a cycle
 
-Configure the root once. Descendant startup, response plans and owned plans
-inherit the configuration. A reused execution produces one set of intervals.
+Each cycle inherits its parent's instrumentation by default. Pass
+`instrumentation:` to either kind of `spawn` to trace just one subtree.
+
+```swift
+let app = Hajime.start("app", instrumentation: .disabled)
+let session = app.spawn(.resident("session"), instrumentation: sessionTiming) { _ in
+  loadAccount
+}
+```
+
+Here `sessionTiming` receives session startup, event plans, submitted plans
+and work under the session's children. Other branches stay disabled. An
+override replaces the inherited configuration. Use `.disabled` to silence a
+branch, or `.automatic` for signposts without the parent's callbacks.
+
+Reuse keeps the existing cycle's configuration. A replacement inherits
+from the parent again unless you supply an override. A reused execution
+produces one set of intervals.
 A standalone `try await plan.run()` or `try await step()` uses its own instrumentation.
-Instrument provider work inside `.finish` explicitly when it needs a trace.
+Instrument provider work inside `.finish` or `onStop` explicitly when it needs a trace.
 
 ## Forward completed intervals
 
@@ -21,11 +37,11 @@ needs a duration and outcome.
 
 ```swift
 let boot = Hajime.start(
-  "app-launch", events: Never.self,
+  "app-launch",
   instrumentation: .measurements { measurement in
     bootTelemetry.enqueue(measurement)
   }
-) {
+) { _ in
   appBootPlan
 }
 ```
@@ -109,7 +125,7 @@ Use `Instrumentation.Measurement` to relate work to a single execution.
 | --- | --- |
 | `name` | The enclosing cycle or plan name. Unnamed plans use `"plan"`. |
 | `runID` | An opaque identifier shared by every interval from one execution. |
-| `attempt` | The one-based start number for a coordinator. Independent plan runs each use 1. |
+| `attempt` | Always 1. Each cycle starts once. Use `runID` to distinguish executions. |
 | `stepNames` | The declaration order for the full execution, including duplicates and skipped steps. |
 | `scope` | The orchestration boundary that completed. |
 | `startOffset` | Its start relative to the execution request. |
@@ -172,6 +188,11 @@ dependency it awaits. Check `.initializing` for a pending startup or a
 replacement waiting for cleanup. Check `.finishing` for a reserved callback
 waiting for startup, its completion closure or descendant teardown.
 
+A [submitted plan](ownership.md#submit-a-plan) that fails logs its name and
+error type once per execution, even in release builds with timing disabled
+and logging set to `.off`. Reuse and repeated reads produce no extra warnings.
+Discarding the result still leaves the warning enabled. Cancellation is silent.
+
 An event plan failure logs the error type. A readiness queue logs a count
 at 64 events, 128, 256 and subsequent powers of two. The queue preserves
 every event. Coalesce repeated inputs before sending when appropriate.
@@ -181,13 +202,24 @@ errors after [background release](bootstrap.md#follow-the-outcome). Those
 errors produce warnings even in release builds with `.disabled` timing and
 `.off` logging. Optional lifecycle logs compile out of release builds.
 
+## Investigate a readiness wait
+
+A wait still pending after five seconds emits one warning, including in release
+builds. It identifies the requested name and the phase at the time of logging.
+
+- `phase=missing` — check the spelling, parent and code path that spawns the resident.
+- `phase=initializing` — check required steps and cleanup of the preceding lifetime.
+
+Use stable names without private data. The warning leaves the wait running.
+Set a [readiness timeout](bootstrap.md#wait-for-a-resident) to limit the wait.
+
 ## Investigate a stalled teardown
 
 Hajime logs a warning after five seconds of pending bootstrap teardown. It appears once per retiring attempt, including in release builds
 with `.disabled` timing and `.off` logging.
 
 ```text
-[boot] ⚠︎ teardown pending | boot="app-launch" attempt=2 elapsed=5.003s active=["sync"]
+[boot] ⚠︎ teardown pending | boot="app-launch" attempt=1 elapsed=5.003s active=["sync"]
 ```
 
 Look for an operation or step condition that ignores cancellation or a

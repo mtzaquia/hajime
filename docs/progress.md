@@ -4,10 +4,14 @@
 it when a loading screen, developer tool, or timeline needs more detail than the
 overall lifecycle exposed by `state` and `stateUpdates`.
 
+When a [step creates a child](bootstrap.md#spawn-a-child-inside-a-step),
+the parent reports the enclosing step’s name and phase. The child has its
+own `stepCount` and `progress`. An existing void child’s `gate.wait` counts
+as one step named after the child.
+
 ## Follow the latest step
 
-Each value identifies one occurrence of a `Step`, the bootstrap attempt
-that reached it, and its latest phase.
+Each value identifies one occurrence of a `Step` and its latest phase.
 
 ```swift
 for await step in boot.progress {
@@ -62,13 +66,14 @@ var body: some View {
 ```
 
 A step ID is stable for a declaration within one startup, even with
-duplicate names. A new lifetime has fresh IDs and starts at attempt 1.
+duplicate names. Each cycle starts once, so `attempt` is always 1.
+A replacement gets a new progress stream and fresh IDs.
 
 ## Understand subscription behavior
 
 Each access to `progress` creates an independent subscription. A subscriber
 joining after execution has begun first receives the latest phase of every step
-already reached in the current attempt, in order of first publication, including skipped steps.
+already reached, in order of first publication, including skipped steps.
 It then receives every later phase transition. Steps not yet reached do not
 emit placeholder values.
 
@@ -100,18 +105,18 @@ for await step in boot.progress where step.isNonFatalFailure {
 ```
 
 The flag is false for every other event, including cancellation. Check
-`.failed` first when reporting both kinds of failure. Use `(attempt, id)` to
+`.failed` first when reporting both kinds of failure. Use `step.id` to
 deduplicate reports if your observer resubscribes. For a snapshot of the
-current attempt, read `boot.nonFatalFailures`. It resets on start.
+current cycle, read `boot.nonFatalFailures`. A replacement starts with an empty list.
 
 ## Count steps and identify final phases
 
 `boot.stepCount` counts declared step occurrences, including duplicate names,
 nested steps, background work and steps with `.when` conditions. A builder
 `if` that excludes a step at construction leaves it out of the count.
-The total stays fixed across attempts, even if a failure prevents an attempt
-from reaching every step. For a live count of started steps, keep the
-distinct IDs of non-skipped events per attempt. A later subscriber may
+The total stays fixed even if a failure prevents later steps from running.
+For a live count of started steps, keep the distinct IDs of non-skipped
+events in this cycle. A later subscriber may
 see only the final phase of a step. For telemetry, you can also
 [count step intervals](diagnostics.md#count-started-steps).
 
@@ -125,8 +130,8 @@ for await step in boot.progress where step.phase.isTerminal {
 
 `.skipped`, `.succeeded`, `.failed` and `.cancelled` are terminal. Both
 `.running` and `.continuing` mean work is still in flight. A late subscriber
-can receive a terminal phase during replay. Use the attempt and step ID
-together to avoid counting the same outcome twice across subscriptions.
+can receive a terminal phase during replay. Use the step ID to avoid counting
+the same outcome twice across subscriptions.
 
 ## Show a progress bar
 
@@ -139,8 +144,8 @@ failure or cancellation. Background work has no weight in this example.
 import Hajime
 import SwiftUI
 
-struct BootProgressBar<Event: Sendable>: View {
-  let boot: Hajime.Cycle<Event>
+struct BootProgressBar: View {
+  let boot: Hajime.Cycle
 
   private let weights: [String: Double] = [
     "configuration": 5,

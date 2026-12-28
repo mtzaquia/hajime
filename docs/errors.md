@@ -1,6 +1,6 @@
 # Handle execution errors
 
-`plan.run()`, `session.run(…)`, `operation.value` and `boot.ready()`
+`plan.run()`, `session.submit(…).value`, `operation.value` and `boot.ready()`
 all use ordinary Swift `throws`. An application error reaches the caller
 unchanged. Hajime reports cancellation as `CancellationReason` and a direct
 self-wait as `Hajime.DependencyCycle`.
@@ -14,8 +14,8 @@ on first launch and after sign-in or sign-out.
 ```swift
 import Hajime
 
-func awaitLaunch<Event: Sendable>(
-  _ boot: Hajime.Cycle<Event>,
+func awaitLaunch(
+  _ boot: Hajime.Cycle,
   handle: (any Error) -> Void
 ) async {
   do {
@@ -29,9 +29,17 @@ func awaitLaunch<Event: Sendable>(
 }
 ```
 
-A failure snapshot from `boot.state`, `boot.progress` or `operation.state`
+A failure snapshot from `boot.state`, `boot.progress` or an ephemeral’s `state`
 stores the same error in `failure.error`. Use `failure.errorType` for
 diagnostics and keep private error descriptions out of logs.
+
+## Handle a readiness timeout
+
+`try await session.ready(timeout: .seconds(5))` and
+`try await app.ready(.resident("session"), timeout: .seconds(5))` can
+throw `Hajime.Timeout`. Catch it separately from cancellation. The wait
+ends while the cycle keeps running. If an uncaught timeout escapes a
+required step, the enclosing startup fails like any other step failure.
 
 ## Identify cancellation
 
@@ -42,7 +50,7 @@ request remains available for another screen.
 ```swift
 import Hajime
 
-func readPayment<Event: Sendable>(_ payment: Hajime.Cycle<Event>.Pending<Int>) async throws {
+func readPayment(_ payment: some Hajime.Pending<Int>) async throws {
   do {
     print(try await payment.value)
   } catch CancellationReason.reader {
@@ -75,7 +83,11 @@ running. Await the owner's `stop()` from outside the operation before
 disposing of resources. A replacement starts a fresh lifetime.
 Existing waiters keep the original outcome.
 
-A direct self-wait, including a scoped plan reusing itself, throws
+The [`onStop` closure](ownership.md#clean-up-on-stop) cannot throw. If
+cleanup can fail, catch the error there and decide whether to report it,
+retry or continue releasing other resources.
+
+A direct self-wait, including a submitted plan reusing itself, throws
 `Hajime.DependencyCycle`. Keep indirect dependencies acyclic. For example,
 deliver [a callback](events.md)
 before waiting for readiness if initialization needs that callback.

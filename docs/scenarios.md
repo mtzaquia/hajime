@@ -7,32 +7,22 @@ use local providers and real Hajime lifetimes. The app supplies the services.
 ## One entry point for deep links
 
 ```swift
-enum AppEvent: Sendable {
-  case openURL(URL)
-  case foreground
-  case background
-  case unlocked
-  case registrationFailed
-  case retryRegistration
-  case tokenAvailable
-  case tokenChanged
-}
-
-let app = Hajime.start("app", events: AppEvent.self) {
+let app = Hajime.start("app") { _ in
   restoreSession
   loadAccount
   prepareRouter
-} onEvent: { event in
-  guard case .openURL(let url) = event else { return .pass }
-  if providers.isReturnURL(url) { return .handled }
-  return .handled { navigate(to: url) }
+} events: {
+  .on(URL.self) { url in
+    if providers.isReturnURL(url) { return .handled }
+    return .handled { navigate(to: url) }
+  }
 }
 ```
 
 Keep the root at the scene boundary. Forward each URL from one place.
 
 ```swift
-.onOpenURL { app.send(.openURL($0)) }
+.onOpenURL { app.send($0) }
 ```
 
 Active requests can claim a matching URL first. Unclaimed provider returns
@@ -41,6 +31,11 @@ and reach the same handler on warm launch. If the app supports restoring
 a pending transaction, [claim its cold return](events.md#restore-a-cold-return)
 before falling back to rejecting it.
 
+If a session disappears while a link waits for its startup, the link can
+[continue to the root](events.md#when-a-resident-disappears). Check that the
+current user can open the destination. A payment or sign-in that already
+claimed its callback with `.finish` keeps that callback even on cancellation.
+
 ## Sign in with SSO
 
 Attach the handler before presenting the external login. The provider
@@ -48,13 +43,17 @@ matches the URL to the current sign-in and supplies the exchange operation.
 Keep presentation and validation in the application.
 
 ```swift
-let login = app.spawn(.ephemeral("sso"), policy: .reuse) {
+let login = app.spawn(.ephemeral("sso"), policy: .reuse) { _ in
   Step("present-sign-in") { @MainActor in try await sso.present() }
-} onEvent: { event in
-  if case .openURL(let url) = event, let reply = sso.match(url) {
-    return .finish { try await sso.exchange(reply) }
+} events: {
+  .on(URL.self) { url in
+    if let reply = sso.match(url) {
+      return .finish { try await sso.exchange(reply) }
+    }
+    return .pass
   }
-  return .pass
+} onStop: { @MainActor _ in
+  await sso.dismiss()
 }
 
 let account = try await login.value
@@ -62,7 +61,8 @@ let account = try await login.value
 
 If startup itself needs this login, keep its completion independent of
 `app.ready()`. Cancel the operation with `await login.stop()` if the user
-dismisses the flow. A cancelled reader alone leaves it active.
+dismisses the flow. A cancelled reader alone leaves it active. Make
+`dismiss()` safe to call if presentation failed or the sheet already closed.
 
 ## Return from an external browser payment
 
@@ -72,15 +72,16 @@ step finishes when the browser opens. Waiting for the callback inside that
 step would prevent the completion from running.
 
 ```swift
-let payment = session.spawn(.ephemeral("payment"), policy: .replace) {
+let payment = session.spawn(.ephemeral("payment"), policy: .replace) { _ in
   session.ready
   Step("open-browser") { @MainActor in try await browser.open(request.url) }
-} onEvent: { event in
-  if case .openURL(let url) = event,
-     let reply = payments.match(url, for: request) {
-    return .finish { try await payments.capture(reply) }
+} events: {
+  .on(URL.self) { url in
+    if let reply = payments.match(url, for: request) {
+      return .finish { try await payments.capture(reply) }
+    }
+    return .pass
   }
-  return .pass
 }
 
 let receipt = try await payment.value
@@ -89,27 +90,34 @@ let receipt = try await payment.value
 Use independent children for concurrent payments. Match their distinct request
 IDs in the app. Make matching repeatable. Put one-time side effects inside
 `.finish`. A matching duplicate during capture cannot trigger it twice.
+If the same provider also offers an SDK callback, capture `payment` there
+and call [`payment.finish(with: result)`](events.md#finish-a-specific-request).
+Both paths compete for one result.
 
 ## Tell analytics about foreground and background
 
-Forward scene transitions to `app.send(.foreground)` and
-`app.send(.background)` in the app's scene adapter. Install a resident
+Forward scene transitions to `app.send(SceneEvent.foreground)` and
+`app.send(SceneEvent.background)` in the app's scene adapter. Install a resident
 provider once. It can finish recording before the root handles that event.
 
 ```swift
-_ = app.spawn(.resident("analytics")) {
+enum SceneEvent: Sendable { case foreground, background }
+
+_ = app.spawn(.resident("analytics")) { _ in
   app.ready
   configureAnalytics
-} onEvent: { event in
-  switch event {
-  case .foreground: return .pass { trackForeground }
-  case .background: return .pass { flushAnalytics }
-  default: return .pass
+} events: {
+  .on(SceneEvent.self) { event in
+    switch event {
+    case .foreground: return .pass { trackForeground }
+    case .background: return .pass { flushAnalytics }
+    }
   }
 }
 ```
 
-Delivery cascades. Have other handlers pass these events if analytics needs
+The same cycle can also [register another type](events.md#register-typed-handlers)
+with a chained `.on`. Delivery cascades. Have other handlers pass these events if analytics needs
 to see them. Earlier consumption stops delivery. Independent events may
 overlap, so the provider owns ordering between its calls if required.
 
@@ -125,9 +133,11 @@ let configureSDK = Step("configure-sdk") { @MainActor in
   try Task.checkCancellation()
   sdk.configure(userID: profile.id)
 }
-let session = app.spawn(.resident("session"), policy: .replace) {
+let session = app.spawn(.resident("session"), policy: .replace) { _ in
   app.ready
   configureSDK
+} onStop: { @MainActor _ in
+  sdk.clearIdentity()
 }
 
 try await session.ready()
@@ -136,8 +146,9 @@ try await session.ready()
 Capture the signed-in user's ID when creating the session. A failed load
 skips configuration and the wait throws the original error. The cancellation
 check protects against an old request returning after account replacement.
-On sign-out, `await session.stop()` before clearing the SDK's user identity.
-Hajime cannot undo a configuration call that already ran.
+On sign-out, `await session.stop()` waits for the SDK identity to clear.
+On replacement, the next session waits for the [cleanup closure](ownership.md#clean-up-on-stop)
+before configuring its own user.
 
 If several SDKs use the same profile, load it once into a session-owned
 service. Follow that step with a [parallel group](plans.md) of independent
@@ -156,27 +167,30 @@ Keep the returned `available` handle so later sessions can read its success.
 The app decides when to request notification permission and when to retry.
 
 ```swift
+enum PushEvent: Sendable {
+  case registrationFailed, retryRegistration, tokenChanged
+}
+
 let register = Step("register") { @MainActor in
   UIApplication.shared.registerForRemoteNotifications()
 }
-let push = app.spawn(.resident("push"), onEvent: { event in
-  switch event {
-  case .registrationFailed: return .handled { recordRegistrationFailure }
-  case .retryRegistration: return .handled { register }
-  default: return .pass
+let push = app.spawn(.resident("push"), events: {
+  .on(PushEvent.self) { event in
+    switch event {
+    case .registrationFailed: return .handled { recordRegistrationFailure }
+    case .retryRegistration: return .handled { register }
+    case .tokenChanged: return .pass
+    }
   }
 })
-let available = push.spawn(.ephemeral("push-available")) {
+let available = push.spawn(.ephemeral("push-available")) { _ in
   register
-} onEvent: { event in
-  if case .tokenAvailable = event { return .finish {} }
-  return .pass
 }
 ```
 
 The registration step returns after asking UIKit to register. Only a successful
 delegate callback releases the wait. From the app delegate's failure callback,
-send `app.send(.registrationFailed)`. Send `.retryRegistration` when the app's
+send `app.send(PushEvent.registrationFailed)`. Send `PushEvent.retryRegistration` when the app's
 retry policy permits it. Neither event ends the first-token wait.
 
 ### Forward the token from the app delegate
@@ -189,11 +203,12 @@ func didRegister(_ newToken: Data) {
   guard tokens.current != newToken else { return }
   let first = tokens.current == nil
   tokens.current = newToken
-  app.send(first ? .tokenAvailable : .tokenChanged)
+  if first { available.finish() }
+  else { app.send(PushEvent.tokenChanged) }
 }
 ```
 
-Store the token before sending. The first event releases any waiting session.
+Store the token before finishing the wait. The first success releases any waiting session.
 A rotation updates the active session. Identical callbacks do nothing.
 
 ### Attach the device on each sign-in
@@ -206,16 +221,18 @@ service reads `tokens.current` each time the step runs.
 let associate = Step("associate-device") { @MainActor in
   try await devices.attachLatestToken(to: userID)
 }
-let session = app.spawn(.resident("session"), policy: .replace) {
+let session = app.spawn(.resident("session"), policy: .replace) { _ in
   app.ready
   configureSDK
   Background {
-    available
+    available.wait
     associate
   }
-} onEvent: { event in
-  guard case .tokenChanged = event else { return .pass }
-  return .handled { associate }
+} events: {
+  .on(PushEvent.self) { event in
+    guard case .tokenChanged = event else { return .pass }
+    return .handled { associate }
+  }
 }
 ```
 
@@ -230,31 +247,29 @@ only if attachment needs a later external confirmation.
 
 ## Hold the whole launch behind a lock
 
-Present the lock screen independently of routing. Install a pending unlock on
-the same main-actor turn as startup, before any suspension. A required step
-waits for successful authentication. Send `.unlocked` only after the app
-has authenticated the user.
+Use the [root startup parameter](bootstrap.md#use-the-starting-cycle) to
+install an unlock handler before presenting the lock screen. Keep presentation
+independent of routing. Send `app.send(Unlocked())` only after successful
+authentication.
 
 ```swift
+struct Unlocked: Sendable {}
+
 @MainActor
-func lockedApp() -> Hajime.Cycle<AppEvent> {
-  var gate: Hajime.Cycle<AppEvent>.Pending<Void>?
-  let app = Hajime.start("app", events: AppEvent.self) {
+func lockedApp(presentLock: @escaping @MainActor @Sendable () -> Void) -> Hajime.Cycle {
+  Hajime.start("app") { app in
     Step("unlock") { @MainActor in
-      guard let gate else { throw CancellationError() }
+      let gate = app.spawn(.ephemeral("lock"), events: {
+        .on(Unlocked.self) { _ in .finish {} }
+      })
+      presentLock()
       try await gate.value
     }
     restoreSession
     prepareRouter
-  } onEvent: { event in
-    guard case .openURL(let url) = event else { return .pass }
-    return .handled { navigate(to: url) }
+  } events: {
+    .on(URL.self) { url in .handled { navigate(to: url) } }
   }
-  gate = app.spawn(.ephemeral("lock"), onEvent: { event in
-    if case .unlocked = event { return .finish {} }
-    return .pass
-  })
-  return app
 }
 ```
 
