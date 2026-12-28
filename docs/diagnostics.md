@@ -10,7 +10,7 @@ continue after the root interval ends.
 ## Trace a cycle
 
 Each cycle inherits its parent's instrumentation by default. Pass
-`instrumentation:` to either kind of `spawn` to trace just one subtree.
+`instrumentation:` to `spawn` to trace just one subtree.
 
 ```swift
 let app = Hajime.start("app", instrumentation: .disabled)
@@ -38,12 +38,11 @@ needs a duration and outcome.
 ```swift
 let boot = Hajime.start(
   "app-launch",
+  with: appBootPlan,
   instrumentation: .measurements { measurement in
     bootTelemetry.enqueue(measurement)
   }
-) { _ in
-  appBootPlan
-}
+)
 ```
 
 Hajime invokes the callback synchronously on whichever task completes an
@@ -207,7 +206,9 @@ errors produce warnings even in release builds with `.disabled` timing and
 A wait still pending after five seconds emits one warning, including in release
 builds. It identifies the requested name and the phase at the time of logging.
 
-- `phase=missing` — check the spelling, parent and code path that spawns the resident.
+- `phase=missing` — check the name, parent and spawn call. Only a shared
+  `app.spawn(.resident("session"))` can satisfy that named wait. A plain
+  `app.spawn("session")` creates an independent child.
 - `phase=initializing` — check required steps and cleanup of the preceding lifetime.
 
 Use stable names without private data. The warning leaves the wait running.

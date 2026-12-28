@@ -50,10 +50,57 @@ owner. An app that needs to stay responsive while retrying services can keep an
 empty root and replace a resident services child. The [sample](../SampleApp/README.md)
 uses this arrangement to keep an unlock alive through a services restart.
 
+## Start with an existing plan
+
+Use `with:` when a `Plan` describes the entire startup. Pass it immediately
+after the name or declaration, before `policy:` and `instrumentation:`.
+
+```swift
+let launch = Plan {
+  loadConfiguration
+  prepareRouter
+}
+let app = Hajime.start("app", with: launch)
+
+let restore = Plan {
+  app.ready
+  loadAccount
+}
+let session = app.spawn(.resident("session"), with: restore, policy: .replace)
+try await session.ready()
+```
+
+The same form works for independent children and requests with callbacks.
+Here `loadProfile` and `openProvider` are plans. The payment can intercept a
+reply while startup runs. Completion waits for startup to succeed.
+
+```swift
+let account = session.spawn("Account", with: loadProfile)
+try await account.ready()
+let payment = account.spawn(.ephemeral("payment"), with: openProvider, events: {
+  .on(URL.self) { url in
+    if let code = provider.confirmation(for: url) {
+      return .finish { try await provider.capture(code) }
+    }
+    return .pass
+  }
+})
+let receipt = try await payment.value
+```
+
+`with: restore` has the same effect as `{ _ in restore }`. Startup reports
+the plan’s steps under the cycle’s name. The cycle declaration determines
+[reuse and replacement](ownership.md#choose-a-policy). Reusing an active
+child keeps its original startup.
+
+Use the [builder](#use-the-starting-cycle) to access the starting handle,
+combine a plan with other steps or add `Background`. To run work in an
+existing cycle without creating a child, [submit a plan](ownership.md#submit-a-plan).
+
 ## Wait for a resident
 
 Without a resident argument, `ready` waits for the cycle you call it on.
-With a resident argument, it waits for that direct child and follows
+With a resident argument, it waits for that shared child and follows
 replacements until a child is ready. The parent can still be starting.
 
 | Dependency | Direct call | In a plan |
@@ -66,7 +113,7 @@ Define a name once in the feature that owns it. The inline spelling
 
 ```swift
 extension Hajime.Resident {
-  static let session = Self.resident("session")
+  static let session = Self("session")
 }
 ```
 
@@ -90,18 +137,23 @@ let prepare = Plan {
 }
 ```
 
-- Only a direct resident of this parent can satisfy the wait. An ephemeral
-  or grandchild with the same name has no effect.
+- Only a direct shared resident can satisfy the wait. `app.spawn("session")`
+  creates an independent child. Wait on its handle. An ephemeral or grandchild
+  with the same name also has no effect on `app.ready(.session)`.
 - A replacement during startup keeps the named wait pending. Readers of
   the previous handle receive `.replaced`. Once returned, a handle always
   refers to that particular lifetime.
-- Explicit stop ends pending waits with `.explicit`. Startup failure
-  propagates the original error. A subsequent named wait can await a new
-  child. Ending the parent throws `.scopeEnded` to its named waiters.
+- A failed startup throws its original error to current and later callers,
+  even after cleanup. The parent retains the error until a new attempt
+  starts or the parent stops. Calling `app.spawn(.session)` again starts
+  fresh under either policy. The old handle still reports its own failure.
+- Explicit stop ends pending waits with `.explicit`. Later calls wait for a
+  future child. Cancellation leaves no stored failure. Ending the parent
+  throws `.scopeEnded` to its named waiters.
 - Each wait has one optional timeout covering creation, cleanup of
   predecessors and startup across all replacements. The default is unlimited.
-  Zero or negative durations accept an already ready cycle and otherwise
-  expire immediately. Expiry throws `Hajime.Timeout`. Cancelling the caller
+  A zero or negative timeout returns a ready child or throws a known failure
+  immediately. If waiting is necessary it throws `Hajime.Timeout`. Cancelling the caller
   throws `CancellationReason.reader`. Both leave shared work running.
 - After five seconds a [warning](diagnostics.md#investigate-a-readiness-wait)
   distinguishes a missing resident from one still initializing.

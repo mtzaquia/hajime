@@ -44,14 +44,33 @@ let update = session.submit(refresh, policy: .reuse)
 try await update.value
 ```
 
-Both submitted plans and ephemeral children conform to `Hajime.Pending`.
-Pass `some Hajime.Pending<Void>` to a helper that only needs the name and
-outcome. A submitted plan finishes when its work returns. Only an
-ephemeral such as `Hajime.Ephemeral<Void>` accepts an external answer
-through `finish` and exposes `isPending`.
+Both forms of `submit` return a `Hajime.Submission`. Store it directly
+if another screen needs to await that execution later.
 
-Use `.wait` to include either void result in another plan. Here the screen
-needs both the refresh and an unlock callback.
+```swift
+@MainActor
+final class AccountScreen {
+  private var update: Hajime.Submission?
+
+  func refresh(_ plan: Plan, in session: Hajime.Cycle) {
+    update = session.submit(plan, policy: .reuse)
+  }
+
+  func waitForRefresh() async throws {
+    try await update?.value
+  }
+}
+```
+
+The submission exposes `name`, `value` and `wait`. Reuse returns the same
+handle while the plan runs. Readers can await the outcome again after it
+finishes. For work that needs an external answer, keep the
+[`Hajime.Ephemeral<Output>`](events.md#finish-a-specific-request) returned
+by `spawn`. It also exposes `finish` and `isPending`.
+
+Both a submission and a `Hajime.Ephemeral<Void>` provide a `.wait` step.
+Pass either step to a helper that accepts a `Step`. Here the screen needs
+both the refresh and an unlock callback.
 
 ```swift
 let screen = Plan("screen") {
@@ -68,28 +87,49 @@ Each run waits for the same two outcomes. To submit fresh work on each
 run, call `submit` inside a step. The inline builder executes at submission
 time, even on reuse, so keep side effects inside steps.
 
-Discarding the result or cancelling a reader leaves the execution running.
-A task already cancelled at submission gets `.reader` without replacing
-anything. A stopped owner rejects submissions with `.scopeEnded`.
+The cycle owns the work from submission onward. Even an already cancelled
+task can submit, reuse or replace a plan. If that task awaits `update.value`,
+it gets `.reader`. Other readers still receive the plan’s outcome. Discarding
+the result also leaves the execution running.
+
+If a search from a dismissed screen should leave the current search alone,
+call `try Task.checkCancellation()` just before `session.submit` in the
+example above.
+
+A stopped owner rejects submissions with `.scopeEnded`.
 Hajime [logs each failed execution once](diagnostics.md), even if no one
 reads its result. Use [`.pass { … }`](events.md) when event delivery
 must wait for a plan before continuing.
 
 ## Choose a policy
 
-A parent owns at most one active resident per name. Spawning it again
-returns the same handle, even during startup. **Use `.replace` to switch
-accounts** or change its startup or handlers. For a dependency that can
-follow replacements, [wait on the parent](bootstrap.md#wait-for-a-resident).
+Use a string when each feature needs its own lifetime. Both accounts below
+can run together. Stopping one leaves the other running. Stopping the session
+ends both.
 
-| Policy | Resident | Ephemeral or plan |
+```swift
+let first = session.spawn("Account", with: firstAccountPlan)
+let second = session.spawn("Account", with: secondAccountPlan)
+try await first.ready()
+try await second.ready()
+```
+
+Use a shared resident when features depend on the same child. Declare
+`static let session = Self("session")` in an extension of `Hajime.Resident`.
+Both `app.spawn(.session)` and `app.spawn(.resident("session"))` return the
+same active child, even during startup. **Use `.replace` to switch accounts**
+or change its configuration. To follow replacements,
+[wait on the parent](bootstrap.md#wait-for-a-resident).
+
+| Operation | Default | Other policies |
 | --- | --- | --- |
-| `.reuse` | Default. Return the active child or create one. | Share pending work or start fresh. |
-| `.replace` | Revoke the previous child and join its cleanup before startup. | Replace matching work after requesting cancellation and joining cleanup. |
-| `.independent` | Unavailable. | Default. Run separately and stay outside matching. |
+| `app.spawn("Account")` | Always independent | No policy argument |
+| `app.spawn(.session)` | `.reuse` | `.replace` |
+| `app.spawn(.ephemeral("payment"))` | `.independent` | `.reuse`, `.replace` |
+| `app.submit("refresh") { refresh }` | `.independent` | `.reuse`, `.replace` |
 
 A plan matches its explicit name or copies of the same unnamed plan.
-A resident matches its name. An ephemeral matches its name and output type.
+A shared resident matches its name. An ephemeral matches its name and output type.
 These three namespaces are independent. Registered event types do not
 affect matching. Reuse keeps the original startup, event handlers and
 `onStop` closure. Keep labels stable and free of
@@ -135,6 +175,11 @@ Keep the root strongly referenced. Releasing it requests cancellation even if
 a child is retained. Avoid capturing the owner strongly in a stored handler.
 For long-lived services prefer a weak capture or inject a separate dependency.
 See [cancellation reasons](errors.md#identify-cancellation).
+
+A synchronous observer of a replaced resident can look up the new child
+with `app.spawn(.session)`. It receives the replacement even during
+teardown. Startup waits for the previous cleanup, including when an
+observer retries a failed resident.
 
 ## Clean up on stop
 

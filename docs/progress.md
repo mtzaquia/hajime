@@ -187,6 +187,6 @@ The set makes replay safe and counts each name once. If several steps share
 a name, the first success or skip would earn all its points. For a list of
 individual occurrences, [key by step ID](#build-a-local-list).
 
-Treat the bar as an estimate. Use [bootstrap state](bootstrap.md#observe-initialization)
+Treat the bar as an estimate. Use [cycle state](bootstrap.md#observe-initialization)
 to present success, failure or cancellation. Use `ready()` to decide
 when dependent work can start.

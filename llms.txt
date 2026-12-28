@@ -1,11 +1,12 @@
 # Hajime
 
 > Swift orchestration for caller-owned plans and event-driven lifetimes.
-> 2.0.0-beta.9 uses non-generic cycles, typed event handlers, named readiness, synchronous plan submission and direct callbacks.
+> 2.0.0-beta.10. Check Package.resolved before choosing an API.
 > Swift 6.3+, iOS 17+, macOS 14+, no dependencies. Use `import Hajime`.
 
-Check Package.resolved or the local source. Use the [installation guide](README.md#install)
-and [migration](docs/migration.md). For pinned apps use the [1.1 documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme)
+Use the [installation guide](README.md#install)
+and [migration](docs/migration.md). For pinned apps use the [1.1 documentation](https://github.com/mtzaquia/hajime/tree/v1.1.0#readme),
+the [beta.9 reference](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.9/llms.txt)
 or the [beta.8 reference](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.8/llms.txt).
 Use `Hajime.Cycle` and `Hajime.Ephemeral` in place of older `Bootstrap`, `Scope` and `Resumable` examples. Each cycle starts once. Use step IDs for progress and `runID` for timing across executions.
 
@@ -13,16 +14,29 @@ Use `Hajime.Cycle` and `Hajime.Ephemeral` in place of older `Bootstrap`, `Scope`
 
 - [Plan](docs/plans.md) for caller-owned work. `try await plan.run()` joins its steps. A step can run via `try await step()`. Builder conditions run once. Use `.when` for runtime checks. Keep side effects in operations.
 - [Root](docs/bootstrap.md) on the main actor. Retain `let app = Hajime.start("app") { _ in … } events: { .on(URL.self) { url in … } }`. Startup is immediate. Omit it for a ready owner. Omit `events` without handlers. The owner type is `Hajime.Cycle`.
-- [Resident](docs/ownership.md) via `let session = app.spawn(.resident("session")) { _ in app.ready; loadAccount }`. A child starts independently. Use `app.ready` inside the builder or `try await app.ready()` elsewhere. One active resident per name per parent. `.reuse` is the default and keeps the original configuration on a match. Use `policy: .replace` for account changes. `Hajime.Resident.Policy` has no `.independent`.
+- [Existing startup plan](docs/bootstrap.md#start-with-an-existing-plan) via `Hajime.start("app", with: launch)` or `app.spawn(.session, with: restore, policy: .replace)`. All forms of `spawn` accept `with:` before policy and instrumentation. Use the inline builder for handle access, additional steps or `Background`. Use `submit` for work in an existing cycle.
+- [Independent resident](docs/ownership.md#choose-a-policy) via `let run = app.spawn("Run")`. Each call creates a new child. No policy argument. Wait on the handle with `try await run.ready()`. Labels never participate in lookup.
+- [Shared resident](docs/ownership.md#choose-a-policy) via `extension Hajime.Resident { static let session = Self("session") }` and `let session = app.spawn(.session)`. The inline spelling `.resident("session")` selects the same dependency. One active shared child per name per parent. Default `.reuse` keeps the original configuration. Use `policy: .replace` for account changes. A child can start before its parent is ready. Include `app.ready` in startup if needed.
 - Each [startup builder](docs/bootstrap.md#use-the-starting-cycle) takes one argument. Write `_ in` to ignore it, or omit the whole builder for an empty startup. Use `Hajime.start("app") { app in … }` or `app.spawn(.resident("session")) { session in … }`. Submit owned plans inside steps and await their values to gate startup. Keep the returned root alive. Its startup parameter shares state without owning the root.
 - [Spawn inside a step](docs/bootstrap.md#spawn-a-child-inside-a-step) when creation depends on prior work. `session.spawn(…)` creates or reuses a child immediately, even in a builder's local binding. In a `Step` use `@MainActor` for the call and await `child.ready()` for initialization or `pending.value` for completion. The cycle receiving `spawn` owns the child.
 - In builders use `gate.wait` for an existing void callback. It always waits on the same outcome. Cancelling the wait alone leaves the child alive. Bare handles and immediate spawns are invalid builder expressions. For other outputs [read the child’s value inside a step](docs/plans.md#spawn-from-a-plan).
-- [Readiness](docs/bootstrap.md#wait-for-a-resident) without a resident argument waits for one lifetime (`try await session.ready()` or `session.ready` in a plan). Pass a resident to wait for its creation and follow replacements under this parent (`let session = try await app.ready(.resident("session"))` or `app.ready(.resident("session"))` in a plan). Both take optional `timeout: .seconds(15)`. One deadline spans creation and replacement. Expiry throws `Hajime.Timeout` and leaves the cycle running. Explicit stop, startup failure and parent closure end named waits.
+
+## Wait for readiness
+
+- [Readiness](docs/bootstrap.md#wait-for-a-resident) waits for one lifetime (`try await session.ready()` or `session.ready` in a plan). Pass a shared resident to wait for creation and follow replacements (`let session = try await app.ready(.session)` or `app.ready(.session)` in a plan). One optional `timeout: .seconds(15)` spans creation and replacement. Expiry throws `Hajime.Timeout` and leaves the cycle running.
+- A shared startup failure reaches current and late waiters until the next matching spawn or parent shutdown. Retry by spawning with startup again under either policy. Explicit stop ends current waits only. Later waits can await a future child. Parent shutdown throws `.scopeEnded`.
+
+## Complete a callback
+
 - [Ephemeral](docs/events.md) via `let payment = session.spawn(.ephemeral("payment")) { _ in openProvider } events: { .on(URL.self) { url in … } }`. Return `.finish { try await capture(reply) }` on a match and `.pass` otherwise. If the first handler passes before a finish, specify `.ephemeral("payment", Receipt.self)`. Read `try await payment.value`.
 - [Direct callbacks](docs/events.md#finish-a-specific-request) need no event wrapper. Capture `let consent = session.spawn(.ephemeral("consent", URL.self))` and call `consent.finish(with: result)` from any executor. For a request initiated by startup, use `session.spawn(.ephemeral("consent", URL.self)) { consent in … }`, register the SDK callback in a step and await `consent.value` outside the child. For Void use `let gate = app.spawn(.ephemeral("unlock"))` and `gate.finish()`. Use `payment.finish { try await provider.capture(code) }` for owned completion work.
 - `isPending` becomes false on reservation or termination. All finish forms return a discardable Bool for acceptance. Direct callbacks and routed finishes share one reservation. Startup failure or cancellation can still win. Await `value` to receive the outcome after cleanup.
+
+## Submit and stop work
+
 - [Submit a plan](docs/ownership.md#submit-a-plan) synchronously on the main actor with `let update = session.submit(plan, policy: .reuse)` or `session.submit("refresh") { refresh }`. Discard the result or read `try await update.value`. No wrapper task or implicit readiness wait. Each failed execution logs once.
-- `Hajime.Pending<Output>` exposes `name`, `value` and, for Void, `wait`. Both `update.wait` and `gate.wait` are steps. Only `Hajime.Ephemeral<Output>` handles have `finish` and `isPending`. Replace beta.8 `cycle.run(plan)` with `cycle.submit(plan).value`.
+- An active cycle accepts submissions from already cancelled tasks, including `.replace`. Only their wait throws `.reader`. Use `try Task.checkCancellation()` before submission to skip stale requests. A stopped cycle rejects work with `.scopeEnded`.
+- Both `submit` overloads return `Hajime.Submission`. Store as `var update: Hajime.Submission?`. Use `Hajime.Ephemeral<Output>` for callback requests with `finish` and `isPending`. Both expose `name` and `value`. A submission and a void ephemeral each expose a `.wait` step. Accept `Step` in shared wait helpers. See [migration from beta.9](docs/migration.md#upgrade-from-beta9) for the removed `Pending` protocol.
 - Plans and ephemerals default to independent. Reuse shares pending work. Replacement cancels and joins its predecessor. Match by parent, kind and name, plus output type for ephemerals. Copies of an unnamed plan share identity.
 - Use `await session.stop()` to end the subtree and join cleanup. Inside a member this only requests stop. One cancelled reader leaves shared work active. Keep the root alive and avoid strong captures in stored handlers.
 - [`onStop: { outcome in … }`](docs/ownership.md#clean-up-on-stop) on `start` or `spawn` is a plain nonthrowing, sendable async closure. Use `_ in` to ignore the terminal state. Handle errors locally. It runs once after owned work and children return, before publishing an ephemeral result or running replacement startup. Reuse keeps the original closure. A replacement and its descendants wait for prior cleanup before starting work. Use a step’s own cancellation handler to interrupt work that cannot return otherwise.
@@ -42,7 +56,7 @@ Use `Hajime.Cycle` and `Hajime.Ephemeral` in place of older `Bootstrap`, `Scope`
 
 ## Observe and diagnose
 
-- [Background](docs/bootstrap.md#give-work-a-readiness-budget) belongs in startup. Its budget delays readiness, never cancels work on expiry. Before release failure fails startup. Later failure ends that group and appears in nonFatalFailures. Separate immediate groups isolate failures.
-- [State and progress](docs/progress.md) use state, stateUpdates, progress and stepCount. Key by occurrence ID per handle. phase.isTerminal includes skips. isNonFatalFailure survives replay. A continuing step is active. Use app-defined weights.
-- [Errors](docs/errors.md) propagate directly. Use Hajime.isCancellation and CancellationReason. Only the cancelled caller sees .reader. Other reasons include .explicit, .replaced and .scopeEnded. Direct self-waits throw Hajime.DependencyCycle.
-- [Instrumentation](docs/diagnostics.md) follows the nearest owner. Set `instrumentation:` on either kind of `spawn` to override timing for that branch. Reuse preserves the original configuration. Timing hooks are synchronous, concurrent and have no main actor guarantee. Group by runID and count started step intervals. Avoid sensitive labels and error descriptions.
+- [Background](docs/bootstrap.md#give-work-a-readiness-budget) belongs in startup. Its budget delays readiness, never cancels work on expiry. An error before release fails startup. A later failure ends that group and appears in `nonFatalFailures`. Separate immediate groups isolate failures.
+- [State and progress](docs/progress.md) use `state`, `stateUpdates`, `progress` and `stepCount`. Key by occurrence ID per handle. `phase.isTerminal` includes skips. `isNonFatalFailure` survives replay. A continuing step is active. Use app-defined weights.
+- [Errors](docs/errors.md) propagate directly. Use `Hajime.isCancellation` and `CancellationReason`. Only the cancelled caller sees `.reader`. Other reasons include `.explicit`, `.replaced` and `.scopeEnded`. Direct self-waits throw `Hajime.DependencyCycle`.
+- [Instrumentation](docs/diagnostics.md) follows the nearest owner. Set `instrumentation:` on `spawn` to override timing for that branch. Reuse preserves the original configuration. Timing hooks are synchronous, concurrent and have no main actor guarantee. Group by `runID` and count started step intervals. Avoid sensitive labels and error descriptions.

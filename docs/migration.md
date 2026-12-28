@@ -1,16 +1,69 @@
 # Migrate to the lifecycle API
 
-[Install 2.0.0-beta.9](../README.md#install), then choose your starting
-point from [beta.8](#upgrade-from-beta8), [1.1](#upgrade-from-11) or
-[an earlier beta](#upgrade-from-an-earlier-beta).
+[Install 2.0.0-beta.10](../README.md#install). Choose your starting point
+from [1.1](#upgrade-from-11), [beta.9](#upgrade-from-beta9),
+[beta.8](#upgrade-from-beta8) or [an earlier beta](#upgrade-from-an-earlier-beta).
+For the previous prerelease, see the
+[beta.9 guide](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.9#readme).
+
+## Upgrade from beta.9
+
+**Replace `Hajime.Pending` annotations.** Both forms of `submit` now
+return [`Hajime.Submission`](ownership.md#submit-a-plan). Inferred calls
+such as `let update = session.submit(refresh)` stay the same. The protocol
+and its conformance on `Hajime.Ephemeral` are gone.
+
+| What the code uses | Type to use now |
+| --- | --- |
+| Stored plan handle such as `(any Hajime.Pending<Void>)?` | `Hajime.Submission?` |
+| Callback request such as a payment | `Hajime.Ephemeral<Receipt>` |
+| Helper that waits for either kind of void result | Accept a `Step` and pass `update.wait` or `gate.wait` |
+| Helper that reads any result without access to the handle | Accept `() async throws -> Output` and pass `{ try await payment.value }` |
+
+If you implemented the protocol yourself, keep the app type and adapt it
+at the call site. Only a cycle creates a submission.
+
+**Choose which residents to share.** Keep `app.spawn(.resident("session"))`
+for a shared dependency. You can shorten it to `app.spawn(.session)` with
+the declaration below. Both spellings match by name under the same parent.
+
+```swift
+extension Hajime.Resident {
+  static let session = Self("session")
+}
+```
+
+Where each call should create a child, change `app.spawn(.resident("Run"))`
+to `app.spawn("Run")` and remove the policy argument. Keep the returned
+handle for `try await run.ready()` or `await run.stop()`. Those children
+never satisfy `app.ready(.resident("Run"))`.
+
+**Pass an existing plan directly.** You can shorten
+`app.spawn(.session, policy: .replace) { _ in restore }` to
+`app.spawn(.session, with: restore, policy: .replace)`. The same
+[`with:` form](bootstrap.md#start-with-an-existing-plan) works on
+`Hajime.start` and every kind of `spawn`. The builder remains available.
+
+**Remove checks for a failure before waiting.** In beta.9 a late
+`app.ready(.session)` could wait indefinitely after startup failed.
+Now the call and its plan step throw the original error. To retry, spawn
+the shared child again with its startup work, then wait. An explicit stop
+still lets a later caller wait for a future child.
+
+**Check cancellation before submitting stale requests.** Beta.9 refused
+submissions from already cancelled tasks. Now an active cycle accepts them
+under every policy, including `.replace`. If a cancelled caller should leave
+existing work alone, call `try Task.checkCancellation()` immediately before
+[`submit`](ownership.md#submit-a-plan). A cancelled reader still gets `.reader`
+when awaiting `value`.
 
 ## Upgrade from beta.8
 
-**Audit every repeated resident spawn.** The default changed from
-`.independent` to `.reuse`. A second call under the same parent with the
-same name keeps the original configuration and returns the live child. Use `.replace`
-when signing in as another user. Give simultaneous residents different
-names or parents. Explicit policy variables for residents now use
+**Audit every repeated resident spawn.** To preserve independent lifetimes,
+change `app.spawn(.resident("Run"))` to `app.spawn("Run")`. A resident
+declaration now defaults to `.reuse`. A second call under the same parent
+keeps the active child and its original configuration. Use `.replace`
+when signing in as another user. Explicit policy variables for shared residents use
 `Hajime.Resident.Policy`. Plans and ephemerals keep `Hajime.Policy`
 and default to `.independent`.
 
@@ -37,7 +90,7 @@ from a step. For SDKs, use the pending parameter in an ephemeral’s startup
 to install its callback before presentation.
 
 **Startup builders now take one argument.** Change `Hajime.start("app") { prepare }`
-to `Hajime.start("app") { _ in prepare }`. The same applies to both kinds of
+to `Hajime.start("app") { _ in prepare }`. The same applies to every form of
 `spawn`, including named builder functions. Omit the whole builder if there
 is no startup work. Calls such as `Hajime.start("app")` stay valid.
 
@@ -74,7 +127,7 @@ still run synchronously on the reporting task.
   `Hajime.Cycle<AppEvent>.Pending<Receipt>` to `Hajime.Ephemeral<Receipt>`.
   The declaration passed to `spawn` is now `Hajime.Ephemeral<Receipt>.Kind`.
   Inferred `.ephemeral("payment", Receipt.self)` calls stay the same.
-  Use `some Hajime.Pending<Receipt>` for helpers that only read the outcome.
+  For helpers that only read the outcome, pass `{ try await payment.value }`.
 - Remove `events: AppEvent.self` from `Hajime.start`. Replace each `onEvent:`
   closure with a typed registration. Keep your existing enum if it still fits.
 - Qualify enum cases at send sites, for example `app.send(AppEvent.foreground)`.
@@ -143,7 +196,7 @@ These mappings start from beta.7. For earlier changes to typed errors,
 plan matching and names, see the
 [beta.7 migration notes](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.7/docs/migration.md).
 
-| Previous spelling | 2.0.0-beta.9 |
+| Previous spelling | 2.0.0-beta.10 |
 | --- | --- |
 | `Bootstrap("app") { … }` then `start()` | `Hajime.start("app") { _ in … }` |
 | `Bootstrap.ready` | `Hajime.start("preview")` |
