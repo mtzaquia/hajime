@@ -45,18 +45,18 @@ extension Hajime {
             }
         }
 
-        private let result: Resumable<Output>
+        private let result: SharedResult<Output>
 
         // The synthesized generic deinitializer triggers swiftlang/swift#90385.
         @_optimize(none)
         isolated deinit {}
 
         init(_ node: CycleNode) {
-            let result = Resumable<Output>(node.name)
+            let result = SharedResult<Output>(node.name)
             self.result = result
             super.init(node)
             node.publish = { error in
-                if let error { result.resume(throwing: error) }
+                if let error { result.resolve(.failure(error)) }
             }
         }
 
@@ -116,7 +116,7 @@ extension Hajime {
                     try Task.checkCancellation()
                     let output = try await action()
                     guard !node.stopped else { return }
-                    node.publish = { _ in result.resume(returning: output) }
+                    node.publish = { _ in result.resolve(.success(output)) }
                     node.close(nil)
                 } catch {
                     node.close(error)

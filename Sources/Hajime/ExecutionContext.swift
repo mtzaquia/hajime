@@ -23,14 +23,39 @@
 import Foundation
 import os
 
-/// A standalone plan only needs timing. A bootstrap also supplies a progress
+/// A standalone plan only needs timing. Cycle startup also supplies a progress
 /// feed and a lifetime for work released from its required sequence.
 struct ExecutionContext: Sendable {
     struct Boot: Sendable {
-        let id: BootRunID
+        let id: UUID
         let progress: BootProgressFeed
         let tasks: BootTasks
-        let stepCount: Int
+
+        func start(
+            _ content: PlanBuilder<Hajime.Startup>?, name: String, instrumentation: Instrumentation,
+            after predecessor: Task<Void, Never>?,
+            settled: @escaping @MainActor @Sendable (Outcome) -> Void
+        ) -> Task<Void, Never> {
+            var names: [String] = []
+            let plan = PlanNode.sequence(content?.nodes ?? []).preparedForStartup(names: &names)
+            progress.stepCount = names.count
+            let requestedAt = ContinuousClock.now
+            return ExecutionOwner(.boot(id)).task { [names] in
+                defer { tasks.finish() }
+                let timing = RunInstrumentation(
+                    name: name, configuration: instrumentation,
+                    requestedAt: requestedAt, stepNames: names
+                )
+                await predecessor?.value
+                await withTaskCancellationHandler {
+                    let outcome = await ExecutionContext(instrumentation: timing, boot: self).run(plan)
+                    await settled(outcome)
+                    await tasks.drain()
+                } onCancel: {
+                    tasks.cancel()
+                }
+            }
+        }
     }
 
     typealias Outcome = Result<Void, any Error>
@@ -51,7 +76,7 @@ struct ExecutionContext: Sendable {
                 try Task.checkCancellation()
                 if let boot {
                     instrumentation.executionStarted()
-                    hajimeLog.hajimeDebug(.bootStarted(stepCount: boot.stepCount))
+                    hajimeLog.hajimeDebug(.bootStarted(stepCount: boot.progress.stepCount))
                 }
                 try await execute(plan)
                 try Task.checkCancellation()
@@ -140,7 +165,7 @@ struct ExecutionContext: Sendable {
 
     private func executeBackground(_ node: PlanNode, budget: Duration) async throws {
         guard let boot else {
-            preconditionFailure("Only a bootstrap can declare background work")
+            preconditionFailure("Only cycle startup can declare background work")
         }
         // Waiting on a task handle can elevate it to the waiter's priority.
         // Keep the group driver at the lowest requested step priority.
@@ -150,7 +175,7 @@ struct ExecutionContext: Sendable {
             names.append(step.name)
             priority = min(priority ?? step.priority, step.priority)
         }
-        let group = BackgroundGroup(attempt: boot.id.attempt, progress: boot.progress, budget: budget)
+        let group = BackgroundGroup(progress: boot.progress, budget: budget)
         var child = self
         child.group = group
         let span = instrumentation.start(.background(steps: names))
@@ -179,7 +204,7 @@ struct ExecutionContext: Sendable {
         }
         guard let channel else { return }
 
-        // Only the timer is disposable. The bootstrap retains the original
+        // Only the timer is disposable. The cycle retains the original
         // task across expiry and joins it during teardown.
         let timer = Task {
             try await Task.sleep(until: deadline, clock: .continuous)
@@ -241,9 +266,9 @@ struct ExecutionContext: Sendable {
         case .failure(let error):
             let failure = Hajime.Failure(error)
             report(step, .failed(failure), nonFatal: released)
-            if released, let boot {
+            if released {
                 hajimeLog.hajimeWarning(.nonFatalFailure(
-                    step: step.name, attempt: boot.id.attempt, errorType: failure.errorType
+                    step: step.name, attempt: 1, errorType: failure.errorType
                 ))
             }
         }
@@ -252,7 +277,7 @@ struct ExecutionContext: Sendable {
     private func report(_ step: Step, _ phase: BootProgress.Phase, nonFatal: Bool = false) {
         guard let boot else { return }
         boot.progress.publish(.init(
-            id: step.progressID, attempt: boot.id.attempt, name: step.name, phase: phase,
+            id: step.progressID, attempt: 1, name: step.name, phase: phase,
             isNonFatalFailure: nonFatal
         ))
     }
@@ -273,12 +298,10 @@ final class BackgroundGroup: Sendable {
     }
 
     private let lock: OSAllocatedUnfairLock<Storage>
-    private let attempt: UInt64
     private let progress: BootProgressFeed
     private let budget: Duration
 
-    init(attempt: UInt64, progress: BootProgressFeed, budget: Duration) {
-        self.attempt = attempt
+    init(progress: BootProgressFeed, budget: Duration) {
         self.progress = progress
         self.budget = budget
         lock = OSAllocatedUnfairLock(initialState: Storage(phase: budget == .zero ? .released : .waiting))
@@ -325,7 +348,7 @@ final class BackgroundGroup: Sendable {
     }
 
     private func continuing(_ id: BootProgress.ID, _ name: String) {
-        progress.publish(.init(id: id, attempt: attempt, name: name, phase: .continuing))
+        progress.publish(.init(id: id, attempt: 1, name: name, phase: .continuing))
         hajimeLog.hajimeDebug(.stepReleasedReadiness(name: name, after: budget > .zero ? budget : nil))
     }
 }
@@ -343,11 +366,9 @@ final class BootTasks: Sendable {
 
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
     private let name: String
-    private let attempt: UInt64
 
-    init(name: String, attempt: UInt64) {
+    init(name: String) {
         self.name = name
-        self.attempt = attempt
     }
 
     func enter(_ step: Step) {
@@ -357,8 +378,6 @@ final class BootTasks: Sendable {
     func leave(_ step: Step) {
         lock.withLock { $0.active[step.progressID] = nil }
     }
-
-    var hasBackgroundWork: Bool { lock.withLock { !$0.tasks.isEmpty } }
 
     func launch(
         priority: TaskPriority?, _ work: @escaping @Sendable () async -> Void
@@ -397,7 +416,7 @@ final class BootTasks: Sendable {
     func pendingWarning(after elapsed: Duration) -> HajimeWarning? {
         let active = lock.withLock { $0.watchdog == nil ? nil : $0.active }
         guard let active else { return nil }
-        return .slowTeardown(boot: name, attempt: attempt, elapsed: elapsed, steps: active.values.sorted())
+        return .slowTeardown(boot: name, attempt: 1, elapsed: elapsed, steps: active.values.sorted())
     }
 
     func finish() {

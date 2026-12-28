@@ -20,6 +20,8 @@
 //  SOFTWARE.
 //
 
+import Foundation
+
 extension Hajime {
     /// A shared outcome that can be read by multiple callers.
     ///
@@ -47,4 +49,39 @@ extension Hajime.Pending where Output == Void {
     }
 }
 
-extension Resumable: Hajime.Pending {}
+// The owning cycle drives the work. Readers only subscribe to its final result.
+@MainActor
+final class SharedResult<Output: Sendable>: Hajime.Pending {
+    nonisolated let name: String
+    let id = UUID()
+    private typealias Outcome = Result<Output, any Error>
+    private var outcome: Outcome?
+    private var readers: [UUID: CheckedContinuation<Outcome, Never>] = [:]
+
+    init(_ name: String) { self.name = name }
+
+    var value: Output {
+        get async throws {
+            if Task.isCancelled { throw CancellationReason.reader }
+            if let outcome { return try outcome.get() }
+            if ExecutionOwner.current?.id == .operation(id) { throw Hajime.DependencyCycle() }
+            let reader = UUID()
+            let result: Outcome = await withTaskCancellationHandler {
+                await withCheckedContinuation { readers[reader] = $0 }
+            } onCancel: {
+                Task { @MainActor in
+                    self.readers.removeValue(forKey: reader)?.resume(returning: .failure(CancellationReason.reader))
+                }
+            }
+            if Task.isCancelled { throw CancellationReason.reader }
+            return try result.get()
+        }
+    }
+
+    func resolve(_ result: Result<Output, any Error>) {
+        guard outcome == nil else { return }
+        outcome = result
+        for reader in readers.values { reader.resume(returning: result) }
+        readers.removeAll()
+    }
+}

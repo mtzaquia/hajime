@@ -21,7 +21,7 @@
 //
 
 import Testing
-@testable import Hajime
+import Hajime
 
 private actor ProgressProbe {
     private var startCount = 0
@@ -67,12 +67,13 @@ private enum ProgressFailure: Error, Equatable {
     case expected(code: Int)
 }
 
-@Suite("Boot progress")
+@Suite("Boot progress", .timeLimit(.minutes(1)))
+@MainActor
 struct BootProgressTests {
-    @Test("The declared count includes every occurrence across attempts")
+    @Test("The declared count includes every occurrence throughout startup")
     func countsDeclaredSteps() async throws {
         let repeated = Plan { Step("same") {} }
-        let bootstrap = Bootstrap {
+        let bootstrap = Hajime.start("app") { _ in
             Parallel {
                 repeated
                 repeated
@@ -81,37 +82,22 @@ struct BootProgressTests {
             Background { Step("cache") {} }
         }
 
-        #expect(Bootstrap.ready.stepCount == 0)
+        #expect(Hajime.start("empty").stepCount == 0)
         #expect(bootstrap.stepCount == 4)
-        try await bootstrap.startAndWait()
-        #expect(bootstrap.stepCount == 4)
-        try await bootstrap.startAndWait()
-        #expect(bootstrap.stepCount == 4)
-        await bootstrap.cancel()
-    }
-
-    @Test("Only final step phases are terminal")
-    func identifiesTerminalPhases() {
-        typealias Phase = BootProgress.Phase
-        let failure = Hajime.Failure(ProgressFailure.expected(code: 17))
-
-        #expect(!Phase.running.isTerminal)
-        #expect(!Phase.continuing.isTerminal)
-        #expect(Phase.skipped.isTerminal)
-        #expect(Phase.succeeded.isTerminal)
-        #expect(Phase.failed(failure).isTerminal)
-        #expect(Phase.cancelled.isTerminal)
+        await bootstrap.stop()
     }
 
     @Test("Sequential steps emit running and succeeded phases")
     func emitsEverySequentialPhase() async throws {
-        let bootstrap = Bootstrap {
-            Step("first") {}
+        let start = Gate()
+        let bootstrap = Hajime.start("app") { _ in
+            Step("first") {}.when { await start.wait(); return true }
             Step("second") {}
         }
         var progress = bootstrap.progress.makeAsyncIterator()
+        start.open()
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
 
         let firstRunning = try #require(await progress.next())
         let firstSucceeded = try #require(await progress.next())
@@ -133,15 +119,17 @@ struct BootProgressTests {
 
     @Test("A failed step emits its retained failure")
     func emitsFailure() async throws {
-        let bootstrap = Bootstrap {
+        let start = Gate()
+        let bootstrap = Hajime.start("app") { _ in
             Step("failing") {
                 throw ProgressFailure.expected(code: 17)
-            }
+            }.when { await start.wait(); return true }
         }
         var progress = bootstrap.progress.makeAsyncIterator()
+        start.open()
 
         await #expect(throws: ProgressFailure.self) {
-            try await bootstrap.startAndWait()
+            try await bootstrap.ready()
         }
 
         let running = try #require(await progress.next())
@@ -149,6 +137,7 @@ struct BootProgressTests {
         #expect(failed.id == running.id)
         #expect(!running.isNonFatalFailure)
         #expect(!failed.isNonFatalFailure)
+        #expect(failed.phase.isTerminal && !running.phase.isTerminal)
         guard case .failed(let failure) = failed.phase else {
             Issue.record("Expected a failed phase")
             return
@@ -162,29 +151,27 @@ struct BootProgressTests {
     @Test("Background work emits continuing before its terminal phase")
     func emitsContinuingWork() async throws {
         let probe = ProgressProbe()
-        let bootstrap = Bootstrap {
+        let start = Gate()
+        let bootstrap = Hajime.start("app") { _ in
             Background {
                 Step("background") {
                     try await probe.hold()
-                }
+                }.when { await start.wait(); return true }
             }
         }
         var progress = bootstrap.progress.makeAsyncIterator()
+        start.open()
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
 
         let running = try #require(await progress.next())
         let continuing = try #require(await progress.next())
         #expect(continuing.id == running.id)
         assertRunning(running.phase)
         assertContinuing(continuing.phase)
+        #expect(!continuing.phase.isTerminal)
 
         await probe.finish()
-        let deadline = TestDeadline("bootstrap.hasBackgroundWork")
-        while bootstrap.hasBackgroundWork {
-            try deadline.check()
-            await Task.yield()
-        }
 
         let succeeded = try #require(await progress.next())
         #expect(succeeded.id == running.id)
@@ -194,7 +181,7 @@ struct BootProgressTests {
     @Test("Concurrent progress never regresses a terminal phase")
     func preservesConcurrentPublicationOrder() async throws {
         let stepCount = 500
-        var bootstrap: Bootstrap? = Bootstrap {
+        let bootstrap = Hajime.start("app") { _ in
             for index in 0..<stepCount {
                 Background {
                     Step("background-\(index)") {
@@ -203,15 +190,8 @@ struct BootProgressTests {
                 }
             }
         }
-        let progress = bootstrap!.progress
-
-        try await bootstrap!.startAndWait()
-        let deadline = TestDeadline("bootstrap!.hasBackgroundWork")
-        while bootstrap!.hasBackgroundWork {
-            try deadline.check()
-            await Task.yield()
-        }
-        bootstrap = nil
+        let progress = bootstrap.progress
+        try await bootstrap.ready()
 
         var terminalSteps: Set<BootProgress.ID> = []
         for await update in progress {
@@ -224,6 +204,7 @@ struct BootProgressTests {
                 }
             case .succeeded, .failed, .cancelled, .skipped:
                 terminalSteps.insert(update.id)
+                if terminalSteps.count == stepCount { await bootstrap.stop() }
             }
         }
 
@@ -232,24 +213,27 @@ struct BootProgressTests {
 
     @Test("A background failure emits after readiness remains ready")
     func emitsContainedFailureAfterReadiness() async throws {
-        let event = Resumable<Void>("release-failure")
-        let bootstrap = Bootstrap {
+        let event = Gate()
+        let start = Gate()
+        let bootstrap = Hajime.start("app") { _ in
             Background {
                 Step("background") {
-                    try await event.value
+                    await event.wait()
                     throw ProgressFailure.expected(code: 42)
-                }
+                }.when { await start.wait(); return true }
             }
         }
         var progress = bootstrap.progress.makeAsyncIterator()
+        start.open()
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
         let running = try #require(await progress.next())
         let continuing = try #require(await progress.next())
         assertRunning(running.phase)
         assertContinuing(continuing.phase)
+        #expect(!continuing.phase.isTerminal)
 
-        event.resume()
+        event.open()
         let failed = try #require(await progress.next())
         #expect(!running.isNonFatalFailure)
         #expect(!continuing.isNonFatalFailure)
@@ -271,16 +255,15 @@ struct BootProgressTests {
     @Test("Explicit cancellation emits a cancelled phase")
     func emitsCancellation() async throws {
         let probe = ProgressProbe()
-        let bootstrap = Bootstrap {
+        let bootstrap = Hajime.start("app") { _ in
             Step("suspended") {
                 try await probe.hold()
             }
         }
         var progress = bootstrap.progress.makeAsyncIterator()
 
-        bootstrap.start()
         try await probe.waitForStarts(1)
-        await bootstrap.cancel()
+        await bootstrap.stop()
 
         let running = try #require(await progress.next())
         let cancelled = try #require(await progress.next())
@@ -291,12 +274,12 @@ struct BootProgressTests {
 
     @Test("Late subscribers receive the latest reached phases")
     func replaysLatestReachedPhases() async throws {
-        let bootstrap = Bootstrap {
+        let bootstrap = Hajime.start("app") { _ in
             Step("first") {}
             Step("second") {}
         }
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
         var progress = bootstrap.progress.makeAsyncIterator()
 
         let first = try #require(await progress.next())
@@ -308,12 +291,12 @@ struct BootProgressTests {
 
     @Test("Step identity distinguishes duplicate diagnostic names")
     func identifiesStepOccurrences() async throws {
-        let bootstrap = Bootstrap {
+        let bootstrap = Hajime.start("app") { _ in
             Step("configuration") {}
             Step("configuration") {}
         }
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
         var progress = bootstrap.progress.makeAsyncIterator()
         let first = try #require(await progress.next())
         let second = try #require(await progress.next())
@@ -322,71 +305,43 @@ struct BootProgressTests {
         #expect(first.id != second.id)
     }
 
-    @Test("Retries keep step identity and increment the attempt")
-    func identifiesReplacementAttempts() async throws {
-        let bootstrap = Bootstrap {
-            Step("configuration") {}
-        }
-        var progress = bootstrap.progress.makeAsyncIterator()
-
-        try await bootstrap.startAndWait()
-        let firstRunning = try #require(await progress.next())
-        let firstSucceeded = try #require(await progress.next())
-
-        try await bootstrap.startAndWait()
-        let secondRunning = try #require(await progress.next())
-        let secondSucceeded = try #require(await progress.next())
-
-        #expect(firstRunning.attempt == 1)
-        #expect(firstSucceeded.attempt == 1)
-        #expect(secondRunning.attempt == 2)
-        #expect(secondSucceeded.attempt == 2)
-        #expect(secondRunning.id == firstRunning.id)
-    }
-
-    @Test("Replacement cancels active progress before the next attempt")
-    func emitsReplacementCancellation() async throws {
+    @Test("A replacement closes its predecessor’s progress and owns distinct step identities")
+    func replacement() async throws {
+        let app = Hajime.start("app")
         let probe = ProgressProbe()
-        let bootstrap = Bootstrap {
-            Step("configuration") {
-                try await probe.hold()
-            }
-        }
-        var progress = bootstrap.progress.makeAsyncIterator()
-
-        bootstrap.start()
+        let plan = Plan { Step("prepare") { try await probe.hold() } }
+        let first = app.spawn(.resident("session")) { _ in plan }
         try await probe.waitForStarts(1)
-        bootstrap.start()
+        var progress = first.progress.makeAsyncIterator()
+        let running = try #require(await progress.next())
+        let second = app.spawn(.resident("session"), policy: .replace) { _ in plan }
         try await probe.waitForCancellations(1)
         try await probe.waitForStarts(2)
         await probe.finish()
-        try await bootstrap.waitUntilReady()
-
-        let firstRunning = try #require(await progress.next())
-        let firstCancelled = try #require(await progress.next())
-        let secondRunning = try #require(await progress.next())
-        let secondSucceeded = try #require(await progress.next())
-
-        #expect(firstRunning.attempt == 1)
-        #expect(firstCancelled.attempt == 1)
-        assertRunning(firstRunning.phase)
-        assertCancelled(firstCancelled.phase)
-        #expect(secondRunning.attempt == 2)
-        #expect(secondSucceeded.attempt == 2)
-        #expect(secondRunning.id == firstRunning.id)
-        assertRunning(secondRunning.phase)
-        assertSucceeded(secondSucceeded.phase)
+        try await second.ready()
+        let cancelled = try #require(await progress.next())
+        #expect(cancelled.id == running.id)
+        assertCancelled(cancelled.phase)
+        #expect(await progress.next() == nil)
+        var next = second.progress.makeAsyncIterator()
+        let final = try #require(await next.next())
+        #expect(final.id != running.id)
+        #expect(final.attempt == 1)
+        assertSucceeded(final.phase)
+        await app.stop()
     }
 
     @Test("Multiple progress subscribers receive the same phases")
     func broadcastsToMultipleSubscribers() async throws {
-        let bootstrap = Bootstrap {
-            Step("configuration") {}
+        let start = Gate()
+        let bootstrap = Hajime.start("app") { _ in
+            Step("configuration") {}.when { await start.wait(); return true }
         }
         var first = bootstrap.progress.makeAsyncIterator()
         var second = bootstrap.progress.makeAsyncIterator()
+        start.open()
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
 
         for phase in [
             try #require(await first.next()).phase,
@@ -404,49 +359,39 @@ struct BootProgressTests {
 
     @Test("An app task started by a released group does not extend the progress stream")
     func independentTaskLifetime() async throws {
-        let hold = Resumable<Void>("hold")
-        let spawned = Resumable<Task<Void, any Error>>("spawned")
-        var boot: Bootstrap? = Bootstrap {
+        let owner = Hajime.start("owner")
+        let hold = owner.spawn(.ephemeral("hold"))
+        let spawned = owner.spawn(.ephemeral("spawned", Task<Void, any Error>.self))
+        var boot: Hajime.Cycle? = Hajime.start("app") { _ in
             Background {
                 Step("launch") {
                     let child = Task { try await hold.value }
-                    spawned.resume(returning: child)
+                    spawned.finish(with: .success(child))
                 }
             }
         }
         let stream = try #require(boot?.progress)
-        let ended = Task {
-            for await _ in stream {}
-        }
-        boot?.start()
         let child = try await spawned.value
-        defer { hold.resume() }
-        try await boot?.waitUntilReady()
+        try await boot?.ready()
         boot = nil
-        // Bound the wait even if a future regression keeps the feed alive.
-        let watchdog = Task {
-            try await Task.sleep(for: .seconds(5))
-            hold.resume()
-        }
-        defer { watchdog.cancel() }
-        await ended.value
-        #expect(hold.state == .awaitingResume)
-        hold.resume()
+        for await _ in stream {}
+        #expect(hold.isPending)
+        hold.finish()
         try await child.value
+        await owner.stop()
     }
 
-    @Test("A progress stream finishes when Bootstrap is released")
-    func finishesOnBootstrapRelease() async throws {
+    @Test("A progress stream finishes when the root is released")
+    func finishesOnRootRelease() async throws {
         let probe = ProgressProbe()
-        var bootstrap: Bootstrap? = Bootstrap {
+        var bootstrap: Hajime.Cycle? = Hajime.start("app") { _ in
             Step("suspended") {
                 try await probe.hold()
             }
         }
-        weak let weakBootstrap = bootstrap
+        weak let weakRoot = bootstrap
         var progress = bootstrap!.progress.makeAsyncIterator()
 
-        bootstrap!.start()
         try await probe.waitForStarts(1)
         let running = try #require(await progress.next())
         assertRunning(running.phase)
@@ -456,17 +401,7 @@ struct BootProgressTests {
         let cancelled = try #require(await progress.next())
         assertCancelled(cancelled.phase)
         #expect(await progress.next() == nil)
-        #expect(weakBootstrap == nil)
-    }
-
-    @Test("Discarding a progress stream removes its subscription")
-    func discardsUnusedSubscription() {
-        let bootstrap = Bootstrap {
-            Step("complete") {}
-        }
-
-        #expect(makeAndDiscardProgress(from: bootstrap) == 1)
-        #expect(bootstrap.progressSubscriberCount == 0)
+        #expect(weakRoot == nil)
     }
 
     private func assertRunning(_ phase: BootProgress.Phase) {
@@ -497,10 +432,4 @@ struct BootProgressTests {
         }
     }
 
-    private func makeAndDiscardProgress(from bootstrap: Bootstrap) -> Int {
-        let progress = bootstrap.progress
-        let subscriberCount = bootstrap.progressSubscriberCount
-        withExtendedLifetime(progress) {}
-        return subscriberCount
-    }
 }

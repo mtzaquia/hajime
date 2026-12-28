@@ -46,11 +46,25 @@ final class CycleStatus: Observable, Sendable {
     @MainActor private var reported = Hajime.State.initializing
     @MainActor private var observers: [UUID: AsyncStream<Hajime.State>.Continuation] = [:]
 
+    // A callback can reserve .finishing before startup returns. Readiness
+    // remains observable even when that phase does not change.
+    @MainActor private var ready = false
+
+    @MainActor var isReady: Bool {
+        registrar.access(self, keyPath: \.isReady)
+        return ready
+    }
+
+    @MainActor func revokeReadiness() {
+        if ready { registrar.withMutation(of: self, keyPath: \.isReady) { ready = false } }
+    }
+
     @MainActor func markReady() {
         let current = phase.withLock {
             if $0 == .initializing { $0 = .ready }
             return $0
         }
+        registrar.withMutation(of: self, keyPath: \.isReady) { ready = true }
         report(current)
     }
 
@@ -101,8 +115,8 @@ final class CycleNode {
     private enum Decision { case pass(Plan?), handled(Plan?) }
 
     let name: String
-    let boot: Bootstrap
-    let scope: Scope
+    let progress = BootProgressFeed()
+    private var startupTask: Task<Void, Never>?
     let status = CycleStatus()
     var publish: ((Error?) -> Void)?
     var onStop: (@isolated(any) @Sendable (Hajime.State) async -> Void)?
@@ -117,7 +131,12 @@ final class CycleNode {
     private var handlers: [ObjectIdentifier: (any Sendable) -> Decision] = [:]
     private var inbox: [(event: any Sendable, remaining: Route)] = []
     private var isDraining = false
-    private var work: [UUID: Task<Void, Never>] = [:]
+    private struct Job {
+        let task: Task<Void, Never>
+        let submission: SharedResult<Void>?
+    }
+    private var work: [UUID: Job] = [:]
+    private var current: [Plan.Identity: SharedResult<Void>] = [:]
     private var teardown: Task<Void, Never>?
     private(set) var stopped = false
 
@@ -125,8 +144,6 @@ final class CycleNode {
         self.name = name
         self.instrumentation = instrumentation
         self.predecessor = predecessor
-        scope = Scope(instrumentation: instrumentation, after: predecessor)
-        boot = Bootstrap(name, instrumentation: instrumentation) {}
     }
 
     private func matching(_ name: String, kind: Handle.Type) -> Handle? {
@@ -188,11 +205,11 @@ final class CycleNode {
             }
         } ?? [:]
         if startup == nil && predecessor == nil {
-            boot.skipStartup()
             becameReady()
             return
         }
-        boot.start(startup, after: predecessor) { [weak self] result in
+        let boot = ExecutionContext.Boot(id: id, progress: progress, tasks: BootTasks(name: name))
+        startupTask = boot.start(startup, name: name, instrumentation: instrumentation, after: predecessor) { [weak self] result in
             // Draining queued events must not lend the startup task's
             // self-wait guard to tasks created by an application handler.
             ExecutionOwner.observing {
@@ -215,12 +232,11 @@ final class CycleNode {
         }
     }
 
-    var isReady: Bool {
-        switch status.state {
-        case .ready: true
-        case .finishing: !stopped && boot.isReady
-        default: false
-        }
+    var isReady: Bool { status.isReady }
+
+    private var wouldWaitForSelf: Bool {
+        guard let owner = ExecutionOwner.current else { return false }
+        return owner.id == .boot(id) && owner.group?.isReleased != true
     }
 
     private func checkActive() throws {
@@ -236,7 +252,7 @@ final class CycleNode {
         if Task.isCancelled { throw CancellationReason.reader }
         try checkActive()
         if isReady { return }
-        if boot.wouldWaitForSelf { throw Hajime.DependencyCycle() }
+        if wouldWaitForSelf { throw Hajime.DependencyCycle() }
         try await readiness.wait(for: name, timeout: timeout)
         try checkActive()
     }
@@ -246,7 +262,7 @@ final class CycleNode {
         guard !stopped else { throw CancellationReason.scopeEnded }
         if let child = activeResident(resident.name) {
             if child.isReady { return child }
-            if child.node.boot.wouldWaitForSelf { throw Hajime.DependencyCycle() }
+            if child.node.wouldWaitForSelf { throw Hajime.DependencyCycle() }
         }
         return try await residents.wait(for: resident.name, timeout: timeout) {
             self.activeResident(resident.name) == nil
@@ -339,15 +355,56 @@ final class CycleNode {
         return false
     }
 
-    func perform(_ action: @escaping @MainActor @Sendable () async -> Void) {
-        guard !stopped else { return }
-        let key = UUID()
-        work[key] = Task {
-            defer { work[key] = nil }
-            await predecessor?.value
-            guard !Task.isCancelled else { return }
-            await ExecutionOwner(.operation(id)).run { await action() }
+    func submit(_ plan: Plan, policy: Hajime.Policy) -> SharedResult<Void> {
+        if stopped || Task.isCancelled {
+            let rejected = SharedResult<Void>(plan.name)
+            rejected.resolve(.failure(stopped ? CancellationReason.scopeEnded : CancellationReason.reader))
+            return rejected
         }
+
+        let key = policy == .independent ? nil : plan.identity
+        let previous = key.flatMap { current[$0] }
+        if policy == .reuse, let previous { return previous }
+
+        let result = SharedResult<Void>(plan.name)
+        if let key { current[key] = result }
+        perform(submission: result, replacing: previous) {
+            defer {
+                if let key, self.current[key] === result { self.current[key] = nil }
+            }
+            do {
+                try await plan.run(instrumentation: self.instrumentation)
+                result.resolve(.success(()))
+            } catch {
+                guard !Task.isCancelled else { return }
+                let failure = error.operationError
+                if !Hajime.isCancellation(failure) {
+                    hajimeLog.hajimeWarning(.planFailure(name: plan.name, errorType: hajimeErrorType(failure)))
+                }
+                result.resolve(.failure(failure))
+            }
+        }
+        return result
+    }
+
+    // Event plans, completions and submissions all join the same teardown.
+    func perform(
+        submission: SharedResult<Void>? = nil, replacing previous: SharedResult<Void>? = nil,
+        _ action: @escaping @MainActor @Sendable () async -> Void
+    ) {
+        guard !stopped else { return }
+        let key = submission?.id ?? UUID()
+        let retired = previous.flatMap { work[$0.id]?.task }
+        let task = Task {
+            defer { work[key] = nil }
+            // A cancelled intermediate replacement still joins the chain.
+            await (retired ?? predecessor)?.value
+            guard !Task.isCancelled else { return }
+            await ExecutionOwner(.operation(key)).run { await action() }
+        }
+        work[key] = Job(task: task, submission: submission)
+        previous?.resolve(.failure(CancellationReason.replaced))
+        retired?.cancel()
     }
 
     var containsCaller: Bool {
@@ -357,8 +414,8 @@ final class CycleNode {
 
     private func contains(_ caller: ExecutionOwner.ID) -> Bool {
         switch caller {
-        case .boot(let run) where run.ownerID == boot.ownerID: return true
-        case .operation(let key) where key == id || scope.contains(key): return true
+        case .boot(let key) where key == id: return true
+        case .operation(let key) where key == id || work[key] != nil: return true
         default: return children.contains { $0.node.contains(caller) }
         }
     }
@@ -380,6 +437,7 @@ final class CycleNode {
     private func detach(_ reason: (any Error)?, replacing: Bool = false, pending: inout [CycleNode]) {
         guard !stopped else { return }
         stopped = true
+        status.revokeReadiness()
         let error = reason?.operationError
         let outcome: Hajime.State
         if let cause = error as? CancellationReason { outcome = .cancelled(cause) }
@@ -396,12 +454,14 @@ final class CycleNode {
         if !inbox.isEmpty && !isDraining { pending.append(self) }
         let descendants = children
         for child in descendants { child.node.detach(CancellationReason.scopeEnded, pending: &pending) }
-        let jobs = Array(work.values)
+        current.removeAll()
+        let jobs = work.values.map(\.task)
+        for job in work.values { job.submission?.resolve(.failure(CancellationReason.scopeEnded)) }
         for job in jobs { job.cancel() }
         // A replaced step may resume as soon as spawn returns. Signal all
         // cancellation now so its next cancellation check sees the replacement.
-        let startup = boot.requestCancellation()
-        let members = scope.close().values.compactMap(\.task)
+        let startup = startupTask
+        startup?.cancel()
         let prior = predecessor
         teardown = ExecutionOwner.observing {
             Task {
@@ -412,7 +472,6 @@ final class CycleNode {
                 defer { warning.cancel() }
                 for job in jobs { await job.value }
                 await startup?.value
-                for member in members { await member.value }
                 await prior?.value
                 for child in descendants { await child.node.teardown?.value }
                 if let onStop {
@@ -421,7 +480,7 @@ final class CycleNode {
                     // Treat it as owned work so it never joins itself.
                     await ExecutionOwner(.operation(id)).run { await onStop(outcome) }
                 }
-                boot.finishProgress()
+                progress.finish()
                 parent?.children.removeAll { $0.node === self }
                 if error == nil { status.end(.finished) }
                 publish?(error)

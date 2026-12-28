@@ -38,6 +38,39 @@ private actor TraceIdentifierProbe {
 
 @Suite("Hajime diagnostics", .serialized)
 struct DiagnosticsTests {
+    private enum BackgroundFailure: Error { case expected }
+
+    @Test("An observed failure wins over a deadline inside a measurement callback")
+    func failureBeforeTelemetry() async {
+        let feed = BootProgressFeed()
+        let group = BackgroundGroup(progress: feed, budget: .seconds(1))
+        let timing = RunInstrumentation(
+            name: "launch", configuration: .measurements { measurement in
+                switch measurement.scope {
+                case .operation, .step:
+                    // Simulate the timer firing synchronously, without sleeping or blocking.
+                    #expect(!group.release())
+                default: break
+                }
+            }, stepNames: ["failure"]
+        )
+        var context = ExecutionContext(instrumentation: timing, boot: .init(
+            id: UUID(), progress: feed,
+            tasks: BootTasks(name: "launch")
+        ))
+        context.group = group
+        await #expect(throws: BackgroundFailure.self) {
+            try await context.execute(Step("failure") { throw BackgroundFailure.expected })
+        }
+        #expect(feed.failures.isEmpty)
+    }
+
+    @Test("A submission warning contains only the name and concrete failure type")
+    func submissionWarning() {
+        let warning = HajimeWarning.planFailure(name: "refresh", errorType: hajimeErrorType(SensitiveFailure()))
+        #expect(warning.message == #"[cycle] submitted plan failed | name="refresh" error=SensitiveFailure"#)
+    }
+
     @Test("Readiness warnings distinguish creation from startup")
     func readinessWarning() {
         let missing = HajimeWarning.slowReadiness(name: "session", missing: true)
@@ -48,7 +81,7 @@ struct DiagnosticsTests {
 
     @Test("Teardown warnings use the retiring attempt and only outstanding occurrences")
     func teardownWarning() throws {
-        let tasks = BootTasks(name: "app", attempt: 7)
+        let tasks = BootTasks(name: "app")
         var first = Step("sync") {}
         first.progressID = BootProgress.ID()
         var second = first
@@ -59,7 +92,7 @@ struct DiagnosticsTests {
         tasks.cancel()
         tasks.cancel()
         let warning = try #require(tasks.pendingWarning(after: .seconds(5)))
-        #expect(warning.message == #"[boot] ⚠︎ teardown pending | boot="app" attempt=7 elapsed=5.000s active=["sync", "sync"]"#)
+        #expect(warning.message == #"[boot] ⚠︎ teardown pending | boot="app" attempt=1 elapsed=5.000s active=["sync", "sync"]"#)
         tasks.leave(first)
         #expect(tasks.pendingWarning(after: .seconds(6))?.message.hasSuffix(#"active=["sync"]"#) == true)
         tasks.leave(second)
@@ -103,14 +136,14 @@ struct DiagnosticsTests {
         let previous = Hajime.debug
         defer { Hajime.debug = previous }
         Hajime.debug = .normal
-        let automatic = RunInstrumentation(name: "launch", attempt: 1, configuration: .automatic, stepNames: [])
+        let automatic = RunInstrumentation(name: "launch", configuration: .automatic, stepNames: [])
         #if DEBUG
         #expect(automatic.traceID != nil)
         #expect(automatic.start(.step(name: "store", priority: .userInitiated)) != nil)
         #else
         #expect(automatic.traceID == nil)
         #endif
-        let disabled = RunInstrumentation(name: "launch", attempt: 1, configuration: .disabled, stepNames: [])
+        let disabled = RunInstrumentation(name: "launch", configuration: .disabled, stepNames: [])
         #expect(disabled.traceID == nil)
         #expect(disabled.start(.bootstrap) == nil)
     }
@@ -287,15 +320,16 @@ struct DiagnosticsTests {
     }
 
     @Test("A step inherits its run trace identifier")
+    @MainActor
     func propagatesTraceIdentifierIntoStepTask() async throws {
         let probe = TraceIdentifierProbe()
-        let bootstrap = Bootstrap {
+        let bootstrap = Hajime.start("app") { _ in
             Step("trace-probe") {
                 await probe.record(HajimeLogTrace.id)
             }
         }
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
 
         #if DEBUG
         #expect(try #require(await probe.value).count == 8)

@@ -105,7 +105,7 @@ struct ExecutionOwner: Sendable {
     }
 
     enum ID: Equatable {
-        case boot(BootRunID)
+        case boot(UUID)
         case operation(UUID)
     }
 
@@ -125,22 +125,5 @@ struct ExecutionOwner: Sendable {
 
     func task(_ work: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
         Task { await run(work) }
-    }
-}
-
-// Registration and removal must use the same owner lock. Check cancellation
-// again inside registration to cover cancellation just before insertion.
-func waitForSharedResult<Value: Sendable>(
-    register: @Sendable (UUID, CheckedContinuation<Value, any Error>) -> Result<Value, any Error>?,
-    remove: @Sendable (UUID) -> CheckedContinuation<Value, any Error>?
-) async throws -> Value {
-    if Task.isCancelled { throw CancellationReason.reader }
-    let id = UUID()
-    return try await withTaskCancellationHandler {
-        try await withCheckedThrowingContinuation { waiter in
-            if let result = register(id, waiter) { waiter.resume(with: result) }
-        }
-    } onCancel: {
-        remove(id)?.resume(throwing: CancellationReason.reader)
     }
 }

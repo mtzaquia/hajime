@@ -54,12 +54,8 @@ public struct Plan: Sendable {
     ///     Omit it to match only copies of this plan within a scope.
     ///   - content: The declarations to execute on each run.
     public init(_ name: String? = nil, @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>) {
-        self.init(name, built: content())
-    }
-
-    init(_ name: String?, built: PlanBuilder<Plan>) {
         identity = name.map(Identity.named) ?? .anonymous(UUID())
-        nodes = built.nodes
+        nodes = content().nodes
     }
 
     /// Returns a plan that checks the condition each time execution reaches it.
@@ -87,7 +83,7 @@ public struct Plan: Sendable {
     public func run(instrumentation: Instrumentation = .automatic) async throws {
         if Task.isCancelled { throw CancellationReason.reader }
         let timing = RunInstrumentation(
-            name: name, attempt: 1, configuration: instrumentation,
+            name: name, configuration: instrumentation,
             root: .plan, stepNames: node.stepNames
         )
         try await ExecutionContext(instrumentation: timing).run(node).get()
@@ -166,12 +162,6 @@ public struct PlanBuilder<Context>: Sendable {
         Self(nodes: [.step(expression)])
     }
 
-    /// Captures a single-use event as a named step. Cancelling the step
-    /// releases only its own wait on the shared event.
-    static func buildExpression(_ expression: Resumable<Void>) -> Self {
-        buildExpression(Step(expression.name) { try await expression.value })
-    }
-
     /// Includes a concurrent group as one declaration.
     public static func buildExpression(_ expression: Parallel<Context>) -> Self {
         Self(nodes: [.parallel(expression.nodes)])
@@ -223,19 +213,19 @@ indirect enum PlanNode: Sendable {
         return names
     }
 
-    func preparedForBootstrap(names: inout [String]) -> PlanNode {
+    func preparedForStartup(names: inout [String]) -> PlanNode {
         switch self {
         case .step(var step):
             names.append(step.name)
             step.progressID = BootProgress.ID()
             return .step(step)
         case .sequence(let nodes, let conditions):
-            let children = nodes.map { $0.preparedForBootstrap(names: &names) }
+            let children = nodes.map { $0.preparedForStartup(names: &names) }
             return .sequence(children, conditions)
         case .background(let node, let budget):
-            return .background(node.preparedForBootstrap(names: &names), budget)
+            return .background(node.preparedForStartup(names: &names), budget)
         case .parallel(let nodes):
-            return .parallel(nodes.map { $0.preparedForBootstrap(names: &names) })
+            return .parallel(nodes.map { $0.preparedForStartup(names: &names) })
         }
     }
 

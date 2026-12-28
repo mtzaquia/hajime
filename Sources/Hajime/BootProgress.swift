@@ -25,11 +25,11 @@ import os
 
 /// The latest execution phase emitted for one boot-step occurrence.
 ///
-/// A bootstrap emits the same step ID as its phase changes. Consumers can keep
+/// A cycle emits the same step ID as its phase changes. Consumers can keep
 /// only the latest value for each ID to render current progress, or retain every
 /// value to build an execution timeline. Distinct declarations keep separate IDs even with identical names.
 public struct BootProgress: Identifiable, Sendable {
-    /// An opaque identity for one step occurrence in a bootstrap plan.
+    /// An opaque identity for one step occurrence in cycle startup.
     public struct ID: Hashable, Sendable {
         static let unassigned = ID()
         fileprivate let rawValue: UUID
@@ -74,7 +74,7 @@ public struct BootProgress: Identifiable, Sendable {
     /// The stable identity of the step occurrence.
     public let id: ID
 
-    /// The one-based execution number within this lifetime.
+    /// Always 1. Each cycle starts once and has its own step IDs.
     public let attempt: UInt64
 
     /// The developer-authored diagnostic name of the step.
@@ -109,7 +109,7 @@ extension Hajime {
     public struct StepFailure: Sendable {
         /// The failing occurrence, even if several steps share a name.
         public let stepID: BootProgress.ID
-        /// The one-based run number.
+        /// Always 1. Each cycle starts once.
         public let attempt: UInt64
         /// The diagnostic step name.
         public let name: String
@@ -118,15 +118,15 @@ extension Hajime {
     }
 }
 
-// The run retains this feed until the last step returns, even if Bootstrap goes away.
+// A feed belongs to exactly one cycle, including its background work.
 final class BootProgressFeed: Sendable {
     private struct Storage {
-        var attempt: UInt64 = 0
+        var stepCount = 0
         var latest: [BootProgress.ID: BootProgress] = [:]
         var order: [BootProgress.ID] = []
         var failures: [Hajime.StepFailure] = []
         var finished = false
-        var subscribers: [UUID: (since: UInt64, stream: AsyncStream<BootProgress>.Continuation)] = [:]
+        var subscribers: [UUID: AsyncStream<BootProgress>.Continuation] = [:]
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
@@ -139,20 +139,13 @@ final class BootProgressFeed: Sendable {
             defer { storage.subscribers.removeAll() }
             return storage.subscribers.values
         }
-        for subscriber in subscribers { subscriber.stream.finish() }
+        for subscriber in subscribers { subscriber.finish() }
     }
 
     var failures: [Hajime.StepFailure] { lock.withLock { $0.failures } }
-    var subscriberCount: Int { lock.withLock { $0.subscribers.count } }
-    func reset(attempt: UInt64) -> [BootProgress.ID: BootProgress] {
-        lock.withLock {
-            let previous = $0.latest
-            $0.attempt = attempt
-            $0.latest = [:]
-            $0.order.removeAll(keepingCapacity: true)
-            $0.failures.removeAll(keepingCapacity: true)
-            return previous
-        }
+    var stepCount: Int {
+        get { lock.withLock { $0.stepCount } }
+        set { lock.withLock { $0.stepCount = newValue } }
     }
 
     func subscribe() -> AsyncStream<BootProgress> {
@@ -165,7 +158,7 @@ final class BootProgressFeed: Sendable {
             for id in storage.order {
                 if let progress = storage.latest[id] { continuation.yield(progress) }
             }
-            if !storage.finished { storage.subscribers[id] = (storage.attempt, continuation) }
+            if !storage.finished { storage.subscribers[id] = continuation }
             return storage.finished
         }
         if finished { continuation.finish() }
@@ -174,21 +167,16 @@ final class BootProgressFeed: Sendable {
 
     func publish(_ progress: BootProgress) {
         lock.withLock { storage in
-            if progress.attempt == storage.attempt {
-                if storage.latest.updateValue(progress, forKey: progress.id) == nil {
-                    storage.order.append(progress.id)
-                }
-                if progress.isNonFatalFailure, case .failed(let failure) = progress.phase {
-                    storage.failures.append(.init(
-                        stepID: progress.id, attempt: progress.attempt,
-                        name: progress.name, failure: failure
-                    ))
-                }
+            if storage.latest.updateValue(progress, forKey: progress.id) == nil {
+                storage.order.append(progress.id)
             }
-            // Existing subscribers still get the terminal event during teardown.
-            for subscriber in storage.subscribers.values where subscriber.since <= progress.attempt {
-                subscriber.stream.yield(progress)
+            if progress.isNonFatalFailure, case .failed(let failure) = progress.phase {
+                storage.failures.append(.init(
+                    stepID: progress.id, attempt: progress.attempt,
+                    name: progress.name, failure: failure
+                ))
             }
+            for subscriber in storage.subscribers.values { subscriber.yield(progress) }
         }
     }
 }

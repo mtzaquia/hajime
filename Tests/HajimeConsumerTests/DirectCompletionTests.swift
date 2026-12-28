@@ -275,4 +275,30 @@ struct DirectCompletionTests {
         await #expect(throws: Hajime.DependencyCycle.self) { try await pending.value }
         await app.stop()
     }
+
+    @Test("A reserved callback can become ready and then stop while the phase stays finishing")
+    func observesReadiness() async throws {
+        let app = Hajime.start("app")
+        let startup = Gate(), capture = Gate(), release = Gate()
+        let changed = Gate(), revoked = Gate()
+        let payment = app.spawn(.ephemeral("payment")) { _ in
+            Step("present") { await startup.wait() }
+        }
+        payment.finish {
+            capture.open()
+            await release.wait()
+        }
+        let before = withObservationTracking { payment.isReady } onChange: { changed.open() }
+        #expect(payment.state == .finishing && !before)
+        startup.open()
+        await capture.wait()
+        await changed.wait()
+        let during = withObservationTracking { payment.isReady } onChange: { revoked.open() }
+        #expect(payment.state == .finishing && during)
+        release.open()
+        try await payment.value
+        await revoked.wait()
+        #expect(!payment.isReady)
+        await app.stop()
+    }
 }

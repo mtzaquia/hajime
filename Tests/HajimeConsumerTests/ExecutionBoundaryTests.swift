@@ -126,4 +126,72 @@ struct ExecutionBoundaryTests {
         #expect(recorded["session"] == ["start", "handle", "submit", "inherit"])
         #expect(recorded["payment"] == ["custom"])
     }
+
+    @Test("Timing observers can wait for the startup they observe", arguments: [false, true])
+    func observer(atStart: Bool) async throws {
+        let (owners, sender) = AsyncStream.makeStream(of: Hajime.Cycle.self)
+        let (observers, tasks) = AsyncStream.makeStream(of: Task<Void, any Error>.self)
+        let pending = Gate()
+        @Sendable func observe() {
+            tasks.yield(Task {
+                let app = try #require(await owners.first { _ in true })
+                try await app.ready()
+            })
+        }
+        let app = Hajime.start("app", instrumentation: .intervals { interval in
+            guard interval.scope == .operation(step: "load") else { return nil }
+            if atStart { observe() }
+            return { _ in if !atStart { observe() } }
+        }) { _ in
+            Step("load") {}
+            Step("pending") { await pending.wait() }
+        }
+        sender.yield(app)
+        let observer = try #require(await observers.first { @Sendable _ in true })
+        pending.open()
+        try await observer.value
+        await app.stop()
+    }
+
+    @Test("A released background group can wait for readiness while required work rejects self-waits")
+    func backgroundWait() async throws {
+        let done = Gate()
+        let app = Hajime.start("app") { app in
+            Background {
+                app.ready
+                Step("complete") { done.open() }
+            }
+            Step("required") {
+                await #expect(throws: Hajime.DependencyCycle.self) { try await app.ready() }
+            }
+        }
+        try await app.ready()
+        await done.wait()
+        #expect(app.nonFatalFailures.isEmpty)
+        await app.stop()
+    }
+
+    @Test("An escaped task can await its owner once the originating step has returned")
+    func escapedWait() async throws {
+        let entered = Gate(), next = Gate()
+        let (observers, tasks) = AsyncStream.makeStream(of: Task<Void, any Error>.self)
+        let app = Hajime.start("app") { app in
+            Step("start") {
+                tasks.yield(Task {
+                    try await Plan {
+                        Step("nested") {
+                            entered.open()
+                            await next.wait()
+                            try await app.ready()
+                        }
+                    }.run()
+                })
+                await entered.wait()
+            }
+            Step("continue") { next.open() }
+        }
+        let observer = try #require(await observers.first { @Sendable _ in true })
+        try await observer.value
+        await app.stop()
+    }
 }

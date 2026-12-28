@@ -180,4 +180,107 @@ struct SubmissionTests {
         let closed = app.submit(work)
         await #expect(throws: CancellationReason.scopeEnded) { try await closed.value }
     }
+
+    @Test("An unnamed plan matches only copies within its own owner")
+    func matching() async throws {
+        let app = Hajime.start("app")
+        let session = app.spawn(.resident("session"))
+        let release = Gate()
+        let work = Task { await release.wait() }
+        var runs = 0
+        let plan = Plan {
+            Step("load") { @MainActor in
+                runs += 1
+                await work.value
+            }
+        }
+        let first = session.submit(plan, policy: .reuse)
+        let copy = session.submit(plan.when { true }, policy: .reuse)
+        let other = app.submit(plan, policy: .reuse)
+        let independent = session.submit(plan)
+        try await session.submit(Plan {}, policy: .replace).value
+        try await session.submit("plan", policy: .replace) {}.value
+        release.open()
+        try await first.value
+        try await copy.value
+        try await other.value
+        try await independent.value
+        #expect(runs == 3)
+        await app.stop()
+    }
+
+    @Test("Concurrent reuse shares one execution until it ends")
+    func concurrentReuse() async throws {
+        let app = Hajime.start("app")
+        let release = Gate()
+        let (admitted, signals) = AsyncStream.makeStream(of: Void.self)
+        var runs = 0
+        let plan = Plan("sync") {
+            Step("fetch") { @MainActor in
+                runs += 1
+                await release.wait()
+            }
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<32 {
+                group.addTask {
+                    let handle = await app.submit(plan, policy: .reuse)
+                    signals.yield(())
+                    try await handle.value
+                }
+            }
+            for await _ in admitted.prefix(32) {}
+            release.open()
+            try await group.waitForAll()
+        }
+        #expect(runs == 1)
+        try await app.submit(plan, policy: .reuse).value
+        #expect(runs == 2)
+        await app.stop()
+    }
+
+    @Test("A cancelled reader keeps its reason when replacement settles the wait on the same turn")
+    func cancellationRace() async throws {
+        let app = Hajime.start("app")
+        let entered = Gate(), started = Gate(), hold = Gate()
+        let original = app.submit("sync", policy: .reuse) {
+            Step("pending") { started.open(); await hold.wait() }
+        }
+        await started.wait()
+        let reader = Task {
+            entered.open()
+            try await original.value
+        }
+        await entered.wait()
+        reader.cancel()
+        let successor = app.submit("sync", policy: .replace) {}
+        await #expect(throws: CancellationReason.reader) { try await reader.value }
+        await #expect(throws: CancellationReason.replaced) { try await original.value }
+        try await successor.value
+        await app.stop()
+    }
+
+    @Test("Stopping an owner settles submissions before joining uncooperative work")
+    func closure() async throws {
+        let app = Hajime.start("app")
+        let entered = Gate(), release = Gate()
+        let cleanup = Task { await release.wait() }
+        var cleaned = false
+        let first = app.submit("slow") {
+            Step("work") { @MainActor in
+                entered.open()
+                await cleanup.value
+                cleaned = true
+            }
+        }
+        let second = app.submit("other") { Step("pending") { await Gate().wait() } }
+        await entered.wait()
+        let closing = Task { await app.stop() }
+        await #expect(throws: CancellationReason.scopeEnded) { try await first.value }
+        await #expect(throws: CancellationReason.scopeEnded) { try await second.value }
+        #expect(!cleaned)
+        release.open()
+        await closing.value
+        #expect(cleaned)
+    }
 }

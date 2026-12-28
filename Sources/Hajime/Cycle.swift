@@ -117,14 +117,14 @@ extension Hajime {
         }
 
         /// The total declared startup steps, including conditional steps.
-        public nonisolated var stepCount: Int { node.boot.stepCount }
+        public nonisolated var stepCount: Int { node.progress.stepCount }
 
         /// Latest reached phases followed by live startup progress, including background work.
         /// Ends after teardown. Later subscribers receive the final snapshot and then finish.
-        public nonisolated var progress: AsyncStream<BootProgress> { node.boot.progress }
+        public nonisolated var progress: AsyncStream<BootProgress> { node.progress.subscribe() }
 
         /// Failures contained after startup released background work.
-        public nonisolated var nonFatalFailures: [StepFailure] { node.boot.nonFatalFailures }
+        public nonisolated var nonFatalFailures: [StepFailure] { node.progress.failures }
 
         /// Immediately creates or reuses a resident under this parent.
         /// To start it after earlier work, call `spawn` inside a main-actor step
@@ -204,10 +204,7 @@ extension Hajime {
         /// logs its name and error type, even when a reader handles the error.
         @discardableResult
         public func submit(_ plan: Plan, policy: Policy = .independent) -> some Pending<Void> {
-            guard !node.stopped else {
-                return Resumable<Void>.rejected(plan.name, reason: .scopeEnded)
-            }
-            return node.scope.submit(plan, policy: policy)
+            node.submit(plan, policy: policy)
         }
 
         /// Offers an event to handlers for its exact runtime type in this subtree.

@@ -85,7 +85,7 @@ public struct Instrumentation: Sendable {
         /// An opaque identifier shared by measurements from one execution.
         public let runID: UUID
 
-        /// The one-based start number, or 1 for an independent plan run.
+        /// Always 1. Use `runID` to distinguish executions.
         public let attempt: UInt64
         /// Declared steps in order, including duplicates and skipped steps.
         public let stepNames: [String]
@@ -109,7 +109,7 @@ public struct Instrumentation: Sendable {
         public let name: String
         /// The identifier shared by all intervals in this attempt.
         public let runID: UUID
-        /// The one-based start number, or 1 for an independent plan run.
+        /// Always 1. Use `runID` to distinguish executions.
         public let attempt: UInt64
         /// Declared steps in order, including duplicates and skipped steps.
         public let stepNames: [String]
@@ -182,7 +182,6 @@ final class RunInstrumentation: Sendable {
 
     init(
         name: String,
-        attempt: UInt64,
         configuration: Instrumentation,
         requestedAt: ContinuousClock.Instant = .now,
         root: Instrumentation.Measurement.Scope = .bootstrap,
@@ -211,7 +210,6 @@ final class RunInstrumentation: Sendable {
         let descriptor = MeasurementDescriptor(
             name: name,
             runID: UUID(),
-            attempt: attempt,
             stepNames: stepNames(),
             requestInstant: requestedAt,
             signposter: signposter,
@@ -255,7 +253,7 @@ final class RunInstrumentation: Sendable {
 struct MeasurementDescriptor: Sendable {
     let name: String
     let runID: UUID
-    let attempt: UInt64
+    let attempt: UInt64 = 1
     let stepNames: [String]
     let requestInstant: ContinuousClock.Instant
     let signposter: OSSignposter

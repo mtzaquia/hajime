@@ -23,7 +23,7 @@
 import Foundation
 import os
 import Testing
-@testable import Hajime
+import Hajime
 
 private final class MeasurementRecorder: Sendable {
     typealias Measurement = Instrumentation.Measurement
@@ -113,42 +113,41 @@ private final class TraceHandle: Sendable {
     deinit { releases.withLock { $0 += 1 } }
 }
 
-@Suite("Execution instrumentation")
+@Suite("Execution instrumentation", .timeLimit(.minutes(1)))
+@MainActor
 struct InstrumentationTests {
     @Test("Cancellation during parallel cleanup ends the group and run as cancelled")
     func cancelDuringCleanup() async throws {
         let recorder = MeasurementRecorder()
-        let active = Resumable<Void>("active")
-        let hold = Resumable<Void>("hold")
-        let cleanup = Resumable<CheckedContinuation<Void, Never>>("cleanup")
-        let boot = Bootstrap(instrumentation: .measurements(recorder.record)) {
+        let active = Gate()
+        let hold = Gate()
+        let cleanup = Gate()
+        let release = Gate()
+        let finish = Task { await release.wait() }
+        let boot = Hajime.start("app", instrumentation: .measurements(recorder.record)) { _ in
             Parallel {
                 Step("request") {
-                    active.resume()
+                    active.open()
                     do {
-                        try await hold.value
+                        await hold.wait()
+                        try Task.checkCancellation()
                     } catch {
-                        await withCheckedContinuation { cleanup.resume(returning: $0) }
+                        cleanup.open()
+                        await finish.value
                         throw error
                     }
                 }
                 Step("fail") {
-                    try await active.value
+                    await active.wait()
                     throw InstrumentationFailure.sensitive("private")
                 }
             }
         }
-        boot.start()
-        let finish = try await cleanup.value
-        let reader = Task { try await boot.waitUntilReady() }
-        let deadline = TestDeadline("missing readiness waiter")
-        while boot.pendingReadinessCount == 0 {
-            try deadline.check()
-            await Task.yield()
-        }
-        let closing = Task { await boot.cancel() }
+        await cleanup.wait()
+        let reader = Task { try await boot.ready() }
+        let closing = Task { await boot.stop() }
         await #expect(throws: CancellationReason.explicit) { try await reader.value }
-        finish.resume()
+        release.open()
         await closing.value
 
         let measurements = recorder.measurements
@@ -158,67 +157,24 @@ struct InstrumentationTests {
         #expect(measurements.first { $0.scope == .bootstrap }?.outcome == .cancelled)
     }
 
-    @Test("A scope traces each selected phase once, including an early callback and a retry")
-    func scopedPhases() async throws {
-        let recorder = MeasurementRecorder()
-        let scope = Scope(instrumentation: .intervals { interval in
-            guard interval.scope == .plan else { return nil }
-            #expect(ExecutionOwner.current == nil)
-            return { measurement in
-                #expect(ExecutionOwner.current == nil)
-                #expect(interval.name == "payment")
-                #expect(interval.runID == measurement.runID)
-                recorder.record(measurement)
-            }
-        })
-        let release = Resumable<Void>("release")
-        let first = scope.begin(Resumable<Int>("payment") {
-            release
-        } resume: { receipt in
-            Step("capture") { #expect(receipt == 42) }
-        }, policy: .reuse)
-        let candidate = Resumable<Int>("payment") {
-            Step("unused") {}
-        }
-        let selected = scope.begin(candidate, policy: .reuse)
-        #expect(selected === first)
-        selected.resume(returning: 42)
-        release.resume()
-        #expect(try await first.value == 42)
-        // The unused candidate remains standalone and must not inherit the handler.
-        candidate.resume(returning: 5)
-        #expect(try await candidate.value == 5)
-
-        let retry = scope.begin(Resumable<Int>("payment") { _ in
-            Step("retry") { throw InstrumentationFailure.sensitive("private") }
-        }, policy: .replace)
-        retry.resume(returning: 7)
-        await #expect(throws: InstrumentationFailure.self) { try await retry.value }
-        await scope.cancel()
-        let roots = recorder.measurements
-        #expect(roots.map(\.stepNames) == [["release"], ["capture"], ["retry"]])
-        #expect(Set(roots.map(\.runID)).count == 3)
-        #expect(roots.map(\.outcome) == [.succeeded, .succeeded, .failed(errorType: "InstrumentationFailure")])
-    }
-
     @Test("Replacing a scoped plan ends its trace before the next run and rejects closed work")
     func scopedReplacement() async throws {
         let recorder = MeasurementRecorder()
-        let session = Scope(instrumentation: .measurements(recorder.record))
-        let entered = Resumable<Void>("entered")
-        let hold = Resumable<Void>("hold")
+        let session = Hajime.start("session", instrumentation: .measurements(recorder.record))
+        let entered = Gate()
+        let hold = Gate()
         let first = Task {
             try await session.submit(Plan("sync") {
                 Step("first") {
-                    entered.resume()
-                    try await hold.value
+                    entered.open()
+                    await hold.wait()
                 }
             }, policy: .replace).value
         }
-        try await entered.value
+        await entered.wait()
         try await session.submit(Plan("sync") { Step("second") {} }, policy: .replace).value
         await #expect(throws: CancellationReason.replaced) { try await first.value }
-        await session.cancel()
+        await session.stop()
         await #expect(throws: CancellationReason.scopeEnded) { try await session.submit(Plan("closed") {}).value }
         let roots = recorder.measurements.filter { $0.scope == .plan }
         #expect(roots.map(\.name) == ["sync", "sync"])
@@ -240,66 +196,41 @@ struct InstrumentationTests {
         let unnamed = Plan {}
         try await unnamed.run(instrumentation: .measurements(recorder.record))
         #expect(recorder.measurements.last?.name == "plan")
-        #expect(Bootstrap.ready.name == "application")
     }
 
     @Test("Completed root and scheduling traces release their captures before background teardown")
     func releasesCompletedTraces() async throws {
         let releases = OSAllocatedUnfairLock(initialState: 0)
         let completions = OSAllocatedUnfairLock(initialState: 0)
-        let held = Resumable<Void>("held")
-        let boot = Bootstrap(instrumentation: .intervals { interval in
+        let held = Gate()
+        let boot = Hajime.start("app", instrumentation: .intervals { interval in
             guard interval.scope == .bootstrap || interval.scope == .scheduling else { return nil }
             let trace = TraceHandle(releases)
             return { _ in
                 withExtendedLifetime(trace) { completions.withLock { $0 += 1 } }
             }
-        }) {
-            Background { held }
+        }) { _ in
+            Background { Step("held") { await held.wait() } }
         }
-        try await boot.startAndWait()
-        #expect(boot.hasBackgroundWork)
+        try await boot.ready()
         #expect(completions.withLock { $0 } == 2)
         #expect(releases.withLock { $0 } == 2)
-        await boot.cancel()
-    }
-
-    @Test("Cycle errors retain their concrete diagnostic name")
-    func concreteCycleName() {
-        let error = Hajime.DependencyCycle()
-        #expect(Hajime.Failure(error).errorType == "DependencyCycle")
-        #expect(Instrumentation.Measurement.Outcome(error) == .failed(errorType: "DependencyCycle"))
-    }
-
-    @Test("Lifecycle events share the instrumentation run identifier")
-    func correlatesTimingAndLifecycle() async throws {
-        let recorder = MeasurementRecorder()
-        let trace = OSAllocatedUnfairLock(initialState: String?.none)
-        let bootstrap = Bootstrap(instrumentation: .measurements(recorder.record)) {
-            Step("store") { trace.withLock { $0 = HajimeLogTrace.id } }
-        }
-        try await bootstrap.startAndWait()
-        let boot = try #require(recorder.measurements.first { $0.scope == .bootstrap })
-        #if DEBUG
-        #expect(trace.withLock { $0 } == String(boot.runID.uuidString.prefix(8)))
-        #else
-        #expect(boot.outcome == .succeeded)
-        #expect(trace.withLock { $0 } == nil)
-        #endif
+        await boot.stop()
     }
 
     @Test("A successful run emits every orchestration boundary")
     func emitsCanonicalSuccessfulIntervals() async throws {
         let recorder = MeasurementRecorder()
-        let pushToken = Resumable<String>("push-registration")
-        let bootstrap = Bootstrap(
+        let owner = Hajime.start("owner")
+        let pushToken = owner.spawn(.ephemeral("push-registration", String.self))
+        let bootstrap = Hajime.start(
             "app-launch",
             instrumentation: .measurements(recorder.record)
-        ) {
+        ) { _ in
             Parallel {
                 Step("configuration") {}
                 Step("register-push") {
-                    pushToken.resume(returning: "private-token")
+                    pushToken.finish(with: .success("private-token"))
                     _ = try await pushToken.value
                 }
             }
@@ -309,7 +240,7 @@ struct InstrumentationTests {
             }
         }
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
         let receivedStep = await recorder.waitFor { measurements in
             measurements.contains {
                 $0.scope == .background(steps: ["warm-cache"])
@@ -345,22 +276,19 @@ struct InstrumentationTests {
     @Test("A readiness budget separates release from eventual completion")
     func measuresReadinessDemotion() async throws {
         let recorder = MeasurementRecorder()
-        let event = Resumable<Void>("cache-restored")
-        let bootstrap = Bootstrap(
-            instrumentation: .measurements(recorder.record)
-        ) {
+        let event = Gate()
+        let bootstrap = Hajime.start(
+            "app", instrumentation: .measurements(recorder.record)
+        ) { _ in
             Background(waitingUpTo: .milliseconds(5)) {
-                Step("restore-cache") { try await event.value }
+                Step("restore-cache") { await event.wait() }
             }
         }
 
-        bootstrap.start()
-        let deadline = TestDeadline("event.pendingWaiterCount == 0")
-        while event.pendingWaiterCount == 0 {
-            try deadline.check()
-            await Task.yield()
+        for await item in bootstrap.progress {
+            if case .continuing = item.phase { break }
         }
-        try await bootstrap.waitUntilReady()
+        try await bootstrap.ready()
 
         let budget = try #require(
             recorder.measurements.first {
@@ -375,7 +303,7 @@ struct InstrumentationTests {
             )
         })
 
-        event.resume()
+        event.open()
         let completed = await recorder.waitFor { measurements in
             measurements.contains {
                 $0.scope == .background(steps: ["restore-cache"])
@@ -391,108 +319,67 @@ struct InstrumentationTests {
         })
     }
 
-    @Test("Retries receive a new run identifier and consecutive attempt")
-    func identifiesRetryAttempts() async throws {
-        let recorder = MeasurementRecorder()
-        let bootstrap = Bootstrap(
-            "app-launch",
-            instrumentation: .measurements(recorder.record)
-        ) {
-            Step("configuration") {}
-        }
-
-        try await bootstrap.startAndWait()
-        try await bootstrap.startAndWait()
-
-        let boots = recorder.measurements.filter { $0.scope == .bootstrap }
-        #expect(boots.map(\.attempt) == [1, 2])
-        #expect(Set(boots.map(\.runID)).count == 2)
-    }
-
-    @Test("Scheduling includes cooperative replacement delay")
+    @Test("Replacement starts a distinct run after cooperative cleanup")
     func measuresReplacementScheduling() async throws {
         let recorder = MeasurementRecorder()
         let probe = InstrumentationReplacementProbe()
-        let bootstrap = Bootstrap(
-            instrumentation: .measurements(recorder.record)
-        ) {
-            Step("configuration") {
-                try await probe.execute()
+        let app = Hajime.start("app", instrumentation: .measurements(recorder.record))
+        func replace() -> Hajime.Cycle {
+            app.spawn(.resident("services"), policy: .replace) { _ in
+                Step("configuration") { try await probe.execute() }
             }
         }
 
-        bootstrap.start()
+        _ = replace()
         try await probe.waitUntilFirstStarted()
-        bootstrap.start()
+        let replacement = replace()
         try await Task.sleep(for: .milliseconds(10))
         await probe.finishFirst()
-        try await bootstrap.waitUntilReady()
-
-        let secondScheduling = try #require(
-            recorder.measurements.first {
-                $0.attempt == 2 && $0.scope == .scheduling
-            }
-        )
-        #expect(secondScheduling.duration >= .milliseconds(5))
-        #expect(secondScheduling.outcome == .succeeded)
-
-        let firstBoot = try #require(
-            recorder.measurements.first {
-                $0.attempt == 1 && $0.scope == .bootstrap
-            }
-        )
-        #expect(firstBoot.outcome == .cancelled)
+        try await replacement.ready()
+        let roots = recorder.measurements.filter { $0.scope == .bootstrap }
+        #expect(roots.map(\.attempt) == [1, 1])
+        #expect(roots.map(\.outcome) == [.cancelled, .succeeded])
+        #expect(Set(roots.map(\.runID)).count == 2)
+        let scheduling = try #require(recorder.measurements.first {
+            $0.runID == roots.last?.runID && $0.scope == .scheduling
+        })
+        #expect(scheduling.duration >= .milliseconds(5))
+        #expect(scheduling.outcome == .succeeded)
+        await app.stop()
     }
 
-    @Test("A Void resumable contributes one named step including its continuation")
+    @Test("An ephemeral wait contributes one named step")
     func measuresEventAsOneStep() async throws {
         let recorder = MeasurementRecorder()
-        let event = Resumable<Void>("unlock") { _ in
-            Step("restore") {}
+        let app = Hajime.start("app")
+        let event = app.spawn(.ephemeral("unlock"))
+        let boot = app.spawn(.resident("session"), instrumentation: .measurements(recorder.record)) { _ in
+            event.wait
         }
-        let boot = Bootstrap(instrumentation: .measurements(recorder.record)) { event }
-        boot.start()
-        event.resume()
-        try await boot.waitUntilReady()
+        event.finish()
+        try await boot.ready()
         let steps = recorder.measurements.filter {
             $0.scope == .step(name: "unlock", priority: .userInitiated)
         }
         #expect(steps.count == 1)
         #expect(steps.first?.stepNames == ["unlock"])
-        #expect(event.state == .completed)
-    }
-
-    @Test("An idle cancellation does not consume an attempt")
-    func countsExecutionsRatherThanCoordinatorGenerations() async throws {
-        let recorder = MeasurementRecorder()
-        let bootstrap = Bootstrap(
-            instrumentation: .measurements(recorder.record)
-        ) {
-            Step("configuration") {}
-        }
-
-        await bootstrap.cancel()
-        try await bootstrap.startAndWait()
-
-        let boot = try #require(
-            recorder.measurements.first { $0.scope == .bootstrap }
-        )
-        #expect(boot.attempt == 1)
+        #expect(event.state == .finished)
+        await app.stop()
     }
 
     @Test("Failures expose only the concrete error type")
     func redactsFailureDetails() async throws {
         let recorder = MeasurementRecorder()
-        let bootstrap = Bootstrap(
-            instrumentation: .measurements(recorder.record)
-        ) {
+        let bootstrap = Hajime.start(
+            "app", instrumentation: .measurements(recorder.record)
+        ) { _ in
             Step("secrets") {
                 throw InstrumentationFailure.sensitive("do-not-record")
             }
         }
 
         await #expect(throws: InstrumentationFailure.self) {
-            try await bootstrap.startAndWait()
+            try await bootstrap.ready()
         }
 
         let failures = recorder.measurements.compactMap { measurement in
@@ -512,20 +399,19 @@ struct InstrumentationTests {
     func classifiesCancellation() async throws {
         let recorder = MeasurementRecorder()
         let probe = InstrumentationCancellationProbe()
-        let bootstrap = Bootstrap(
-            instrumentation: .measurements(recorder.record)
-        ) {
+        let bootstrap = Hajime.start(
+            "app", instrumentation: .measurements(recorder.record)
+        ) { _ in
             Step("configuration") {
                 try await probe.hold()
             }
         }
 
-        bootstrap.start()
         try await probe.waitUntilStarted()
-        await bootstrap.cancel()
+        await bootstrap.stop()
 
         await #expect(throws: CancellationReason.explicit) {
-            try await bootstrap.waitUntilReady()
+            try await bootstrap.ready()
         }
         let receivedRoot = await recorder.waitFor { measurements in
             measurements.contains { $0.scope == .bootstrap }
@@ -548,13 +434,13 @@ struct InstrumentationTests {
     @Test("The root measurement is delivered before readiness returns")
     func deliversRootSynchronously() async throws {
         let recorder = MeasurementRecorder()
-        let bootstrap = Bootstrap(
-            instrumentation: .measurements(recorder.record)
-        ) {
+        let bootstrap = Hajime.start(
+            "app", instrumentation: .measurements(recorder.record)
+        ) { _ in
             Step("configuration") {}
         }
 
-        try await bootstrap.startAndWait()
+        try await bootstrap.ready()
 
         #expect(recorder.measurements.contains { $0.scope == .bootstrap })
     }

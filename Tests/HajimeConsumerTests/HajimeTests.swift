@@ -21,7 +21,7 @@
 //
 
 import Testing
-@testable import Hajime
+import Hajime
 
 private actor ExecutionTrace {
     private(set) var events: [String] = []
