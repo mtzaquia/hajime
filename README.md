@@ -15,12 +15,12 @@ work, receive events and tear down its children.
 
 Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
-Pin [2.0.0-beta.9](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.9)
+Pin [2.0.0-beta.10](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.10)
 in your Swift Package Manager dependencies. If you’re upgrading, see the
 [migration guide](docs/migration.md) for changes from 1.1 and earlier betas.
 
 ```swift
-.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.9")
+.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.10")
 ```
 
 Add `.product(name: "Hajime", package: "hajime")` to your target dependencies.
@@ -58,12 +58,17 @@ If a child stops or is replaced while a link waits for readiness, the link
 can [continue to the root](docs/events.md#when-a-resident-disappears).
 Check access before opening account-specific links.
 
-A resident session stays alive until sign-out. A payment can intercept its own
-callback, complete once and share its result. Other URLs continue to the app.
+Declare shared residents once at file scope. A session stays alive until
+sign-out. A payment can intercept its own callback, complete once and
+share its result. Other URLs continue to the app.
 The app supplies the provider and validates each callback against the request.
 
 ```swift
-let session = app.spawn(.resident("session")) { _ in
+extension Hajime.Resident {
+  static let session = Self("session")
+}
+
+let session = app.spawn(.session) { _ in
   app.ready
   loadAccount
 }
@@ -83,14 +88,24 @@ let payment = session.spawn(.ephemeral("payment")) { _ in
 let receipt = try await payment.value
 ```
 
-Spawning the same resident again reuses it. **Use `policy: .replace` when
+Both `app.spawn(.session)` and `app.spawn(.resident("session"))` reuse the
+same active child. **Use `policy: .replace` when
 switching accounts.** Wait for this session with `try await session.ready()`.
 A feature that can follow replacements can instead ask the parent for
 [a ready resident](docs/bootstrap.md#wait-for-a-resident) with
-`try await app.ready(.resident("session"), timeout: .seconds(15))`.
+`try await app.ready(.session, timeout: .seconds(15))`.
+If startup failed, even a late caller receives the original error until
+another attempt starts.
 
+For separate lifetimes, pass a string. Two calls to `session.spawn("Account")`
+create two independent children. Each has its own startup, handlers and cleanup.
+[Choose a policy](docs/ownership.md#choose-a-policy) explains when to share a child.
+
+Already have a `Plan`? Pass it [directly as startup](docs/bootstrap.md#start-with-an-existing-plan)
+with `Hajime.start("app", with: launch)` or `app.spawn(.session, with: restore)`.
 The [startup builder](docs/bootstrap.md#use-the-starting-cycle) receives
-the cycle it is starting. Use `_ in` to ignore it. `session.spawn(…)` registers a child immediately.
+the cycle it is starting. Use `_ in` to ignore it.
+`session.spawn(…)` registers a child immediately.
 [Call it inside a step](docs/bootstrap.md#spawn-a-child-inside-a-step)
 when creation depends on earlier work.
 If you already have a void handle, use `gate.wait` in the builder.
@@ -110,8 +125,11 @@ let url = try await consent.value
 
 For session work that finishes on its own, [submit a plan](docs/ownership.md#submit-a-plan)
 from a synchronous callback with `let update = session.submit(refresh, policy: .reuse)`.
-Keep the result to await `try await update.value` or use `update.wait` in
-another plan. The session owns the work even if you discard the result.
+Store the handle as `Hajime.Submission`, await `try await update.value` or
+use `update.wait` in another plan. The session owns the work even if you
+discard the handle.
+An already cancelled task can still submit or replace work. Waiting for
+`update.value` in that task throws `CancellationReason.reader`.
 
 Cycle registration and event routing run on the main actor. Steps, conditions,
 completion work and cleanup preserve their declared isolation. Use
