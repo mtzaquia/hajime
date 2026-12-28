@@ -103,25 +103,8 @@ instance. Access policy and UI presentation belong to the app.
 
 ## Keep push availability across sessions
 
-Spawn a single availability child under the root. Retain its handle for late
-readers. The app stores the latest token before sending `.tokenAvailable`.
-Transient registration failure leaves the child pending. Retry from the app.
-
-```swift
-let available = app.spawn(.ephemeral("push-available")) {
-  registerForNotifications
-} onEvent: { event in
-  if case .tokenAvailable = event { return .finish {} }
-  return .pass
-}
-
-let session = app.spawn(.resident("session"), policy: .replace) {
-  Background {
-    available
-    associateLatestToken
-  }
-}
-```
-
-Replacing a session cancels only that session's wait. Later sessions can
-read the same successful availability result. Store token rotations separately.
+The [push registration example](scenarios.md#register-for-push-notifications)
+keeps the first-token wait under a resident push provider. Replacing a session
+cancels only its own wait. The app stores the latest token before sending
+success and handles rotations separately. A transient failure leaves the
+first-token wait pending until the app retries successfully or stops the owner.

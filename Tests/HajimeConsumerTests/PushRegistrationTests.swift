@@ -27,26 +27,56 @@ import Testing
 @Suite("Push token availability", .timeLimit(.minutes(1)))
 @MainActor
 struct PushRegistrationTests {
-    enum Event: Sendable { case failed, registered(Data) }
+    enum Event: Sendable { case registrationFailed, retryRegistration, tokenAvailable, tokenChanged }
 
     @Test("Only success releases current and future sessions", arguments: [false, true])
     func recoverableFailure(restart: Bool) async throws {
         var token: Data?
         var associated: [Data] = []
         var requests = 0
+        var failures = 0
+        let rotated = Gate()
+        let retried = Gate()
         let app = Hajime.start("app", events: Event.self)
-        let available = app.spawn(.ephemeral("push-available")) {
-            Step("register") { @MainActor in requests += 1 }
+        let register = Step("register") { @MainActor in
+            requests += 1
+            if requests == 2 { retried.open() }
+        }
+        let push = app.spawn(.resident("push"), onEvent: { event in
+            switch event {
+            case .retryRegistration: return .handled { register }
+            case .registrationFailed:
+                failures += 1
+                return .handled
+            default: return .pass
+            }
+        })
+        let available = push.spawn(.ephemeral("push-available")) {
+            register
         } onEvent: { event in
-            if case .registered = event { return .finish {} }
-            return .handled
+            if case .tokenAvailable = event { return .finish {} }
+            return .pass
+        }
+        func didRegister(_ newToken: Data) {
+            guard token != newToken else { return }
+            let first = token == nil
+            token = newToken
+            app.send(first ? .tokenAvailable : .tokenChanged)
         }
         func session() -> Hajime.Cycle<Event> {
-            app.spawn(.resident("session"), policy: .replace) {
+            let associate = Step("associate-device") { @MainActor in
+                associated.append(try #require(token))
+                if associated.count == 2 { rotated.open() }
+            }
+            return app.spawn(.resident("session"), policy: .replace) {
+                app.ready
                 Background {
                     available
-                    Step("associate-device") { @MainActor in associated.append(try #require(token)) }
+                    associate
                 }
+            } onEvent: { event in
+                guard case .tokenChanged = event else { return .pass }
+                return .handled { associate }
             }
         }
         func expectAssociation(_ session: Hajime.Cycle<Event>) async {
@@ -59,8 +89,8 @@ struct PushRegistrationTests {
         var current = session()
         try await current.ready()
         try await available.ready()
-        app.send(.failed)
-        #expect(requests == 1 && !available.state.isTerminal && associated.isEmpty)
+        app.send(.registrationFailed)
+        #expect(failures == 1 && requests == 1 && !available.state.isTerminal && associated.isEmpty)
         if restart {
             let previous = current
             current = session()
@@ -68,17 +98,19 @@ struct PushRegistrationTests {
             #expect(previous.state == .cancelled(.replaced))
             #expect(!available.state.isTerminal && associated.isEmpty)
         }
-        requests += 1
-        token = Data([1])
-        app.send(.registered(Data([1])))
+        app.send(.retryRegistration)
+        await retried.wait()
+        didRegister(Data([1]))
         await expectAssociation(current)
         #expect(associated == [Data([1])])
-        token = Data([2])
-        app.send(.registered(Data([2])))
+        didRegister(Data([1]))
+        didRegister(Data([2]))
+        await rotated.wait()
+        #expect(associated == [Data([1]), Data([2])])
         current = session()
         try await current.ready()
         await expectAssociation(current)
-        #expect(associated == [Data([1]), Data([2])])
+        #expect(associated == [Data([1]), Data([2]), Data([2])])
         #expect(requests == 2)
         await app.stop()
     }

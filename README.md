@@ -83,6 +83,7 @@ session subtree. The app remains available for the next session.
 ## Documentation
 
 - [App scenarios](docs/scenarios.md) cover SSO, browser payments, analytics, launch locks and deep links.
+- [Configure an SDK from a profile](docs/scenarios.md#configure-an-sdk-from-the-signed-in-profile) and [register for push notifications](docs/scenarios.md#register-for-push-notifications) across sign-ins.
 - [Initialize and observe a cycle](docs/bootstrap.md), give background work a readiness budget and retry startup.
 - [Route events and callbacks](docs/events.md), including concurrent payments, cold returns, unlocks and token availability.
 - [Choose an owner](docs/ownership.md) for plans and children, and decide when to reuse or replace pending work.

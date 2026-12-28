@@ -25,7 +25,8 @@ Bootstrap, Scope and Resumable are internal in beta.8.
 - Return `.pass`, `.handled`, `.pass { … }` or `.handled { … }`. Passing waits for its plan then continues even on failure. Handling consumes the event. Event plan failures log the error type. Keep classification repeatable. Put side effects in response plans and completion.
 - Ephemerals accept early callbacks. Startup failure wins. First finish reserves the result. While finishing, repeated matches are consumed. The app owns validation, callback correlation, stale returns, storage, browser presentation, access checks and navigation.
 - [App scenarios](docs/scenarios.md) and [compiling tests](Tests/HajimeConsumerTests/AppScenarios.swift) cover SSO, external payment, analytics, readiness-gated links and pre-readiness unlock. Keep the unlocking child independent of the readiness it releases. Later locks need fresh gates.
-- [Push availability](docs/events.md#keep-push-availability-across-sessions) belongs under a stable root. Retain its child, store the latest token before sending success and leave transient failure pending. The app decides when to retry.
+- [Push registration](docs/scenarios.md#register-for-push-notifications) belongs to a resident under the root. Retain its first-token child, store the latest token before sending success and leave transient failure pending. The app decides when to retry. Attach the latest token in a session-owned step at sign-in and on rotation.
+- [Profile-dependent SDK setup](docs/scenarios.md#configure-an-sdk-from-the-signed-in-profile) can use a local binding in a session step. Check cancellation after loading and before configuring the SDK. Clear user identity on sign-out.
 
 ## Observe and diagnose
 

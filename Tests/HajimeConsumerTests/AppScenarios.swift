@@ -39,6 +39,42 @@ struct AppScenarios {
     private struct Account: Equatable { let id: Int }
     private struct Receipt: Equatable { let id: Int }
 
+    @Test("Only the current profile configures the SDK before session readiness")
+    func profileSetup() async throws {
+        enum LoadError: Error { case offline }
+        let app = Hajime.start("app", events: Event.self)
+        let loading = Gate()
+        let release = Gate()
+        // This request can return a stale result even after caller cancellation.
+        let outstanding = Task { await release.wait(); return Account(id: 1) }
+        var configured: [Int] = []
+        func signIn(_ load: @escaping @MainActor @Sendable () async throws -> Account) -> Hajime.Cycle<Event> {
+            app.spawn(.resident("session"), policy: .replace) {
+                app.ready
+                Step("configure-sdk") { @MainActor in
+                    let profile = try await load()
+                    try Task.checkCancellation()
+                    configured.append(profile.id)
+                }
+            }
+        }
+        let first = signIn {
+            loading.open()
+            return await outstanding.value
+        }
+        await loading.wait()
+        #expect(!first.isReady && configured.isEmpty)
+        let second = signIn { Account(id: 2) }
+        release.open()
+        try await second.ready()
+        #expect(first.state == .cancelled(.replaced))
+        #expect(configured == [2])
+        let failed = signIn { throw LoadError.offline }
+        await #expect(throws: LoadError.offline) { try await failed.ready() }
+        #expect(!failed.isReady && configured == [2])
+        await app.stop()
+    }
+
     @Test("SSO and an external browser payment claim only their own return links", arguments: [true, false])
     func providerReturns(paymentFirst: Bool) async throws {
         let ssoReturn = try #require(URL(string: "sample://sso/return?state=login-1"))

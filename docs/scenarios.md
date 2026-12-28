@@ -1,8 +1,8 @@
 # Wire an app to Hajime
 
 The [executable scenarios](../Tests/HajimeConsumerTests/AppScenarios.swift)
-use local providers and real Hajime lifetimes. These examples use app services
-for authentication, browser presentation, analytics and navigation.
+and [push registration tests](../Tests/HajimeConsumerTests/PushRegistrationTests.swift)
+use local providers and real Hajime lifetimes. The app supplies the services.
 
 ## One entry point for deep links
 
@@ -12,6 +12,10 @@ enum AppEvent: Sendable {
   case foreground
   case background
   case unlocked
+  case registrationFailed
+  case retryRegistration
+  case tokenAvailable
+  case tokenChanged
 }
 
 let app = Hajime.start("app", events: AppEvent.self) {
@@ -108,6 +112,121 @@ _ = app.spawn(.resident("analytics")) {
 Delivery cascades. Have other handlers pass these events if analytics needs
 to see them. Earlier consumption stops delivery. Independent events may
 overlap, so the provider owns ordering between its calls if required.
+
+## Configure an SDK from the signed-in profile
+
+Start a resident session on sign-in. When only the SDK needs the profile,
+keep the value local to one step. A caller waiting on `session.ready()`
+can use the configured SDK as soon as the wait succeeds.
+
+```swift
+let configureSDK = Step("configure-sdk") { @MainActor in
+  let profile = try await profiles.load(for: userID)
+  try Task.checkCancellation()
+  sdk.configure(userID: profile.id)
+}
+let session = app.spawn(.resident("session"), policy: .replace) {
+  app.ready
+  configureSDK
+}
+
+try await session.ready()
+```
+
+Capture the signed-in user's ID when creating the session. A failed load
+skips configuration and the wait throws the original error. The cancellation
+check protects against an old request returning after account replacement.
+On sign-out, `await session.stop()` before clearing the SDK's user identity.
+Hajime cannot undo a configuration call that already ran.
+
+If several SDKs use the same profile, load it once into a session-owned
+service. Follow that step with a [parallel group](plans.md) of independent
+configuration steps. Give each step a name for separate progress and timing.
+
+## Register for push notifications
+
+There are three different lifetimes. A **resident push provider** survives
+sign-out. Its **ephemeral child** waits for the first usable device token.
+The **signed-in session** owns the request that attaches the device to a user.
+
+### Install the provider once
+
+Create the provider and its child on the main actor when building the app.
+Keep the returned `available` handle so later sessions can read its success.
+The app decides when to request notification permission and when to retry.
+
+```swift
+let register = Step("register") { @MainActor in
+  UIApplication.shared.registerForRemoteNotifications()
+}
+let push = app.spawn(.resident("push"), onEvent: { event in
+  switch event {
+  case .registrationFailed: return .handled { recordRegistrationFailure }
+  case .retryRegistration: return .handled { register }
+  default: return .pass
+  }
+})
+let available = push.spawn(.ephemeral("push-available")) {
+  register
+} onEvent: { event in
+  if case .tokenAvailable = event { return .finish {} }
+  return .pass
+}
+```
+
+The registration step returns after asking UIKit to register. Only a successful
+delegate callback releases the wait. From the app delegate's failure callback,
+send `app.send(.registrationFailed)`. Send `.retryRegistration` when the app's
+retry policy permits it. Neither event ends the first-token wait.
+
+### Forward the token from the app delegate
+
+Call this method from `application(_:didRegisterForRemoteNotificationsWithDeviceToken:)`.
+The app's main-actor adapter holds the latest token in memory for this launch.
+
+```swift
+func didRegister(_ newToken: Data) {
+  guard tokens.current != newToken else { return }
+  let first = tokens.current == nil
+  tokens.current = newToken
+  app.send(first ? .tokenAvailable : .tokenChanged)
+}
+```
+
+Store the token before sending. The first event releases any waiting session.
+A rotation updates the active session. Identical callbacks do nothing.
+
+### Attach the device on each sign-in
+
+Extend the session declaration from the profile example as shown below.
+Omit `configureSDK` when the app only needs device attachment. The device
+service reads `tokens.current` each time the step runs.
+
+```swift
+let associate = Step("associate-device") { @MainActor in
+  try await devices.attachLatestToken(to: userID)
+}
+let session = app.spawn(.resident("session"), policy: .replace) {
+  app.ready
+  configureSDK
+  Background {
+    available
+    associate
+  }
+} onEvent: { event in
+  guard case .tokenChanged = event else { return .pass }
+  return .handled { associate }
+}
+```
+
+The session can become ready while APNs is unavailable. Sign-out cancels
+that session's wait. A new session reads the same availability result and
+attaches the **latest** token. Make the device service serialize and deduplicate
+uploads for each user because a rotation can overlap an initial attachment.
+Handle server-side disassociation in the app's sign-out flow.
+
+An async upload already returns a result. Use a separate ephemeral child
+only if attachment needs a later external confirmation.
 
 ## Hold the whole launch behind a lock
 
