@@ -25,8 +25,8 @@ import Hajime
 import Testing
 
 private extension Hajime.Resident {
-    static let session = Self.resident("session")
-    static let services = Self.resident("services")
+    static let session = Self("session")
+    static let services = Self("services")
 }
 
 @Suite("Resident readiness", .timeLimit(.minutes(1)))
@@ -45,6 +45,56 @@ struct ReadinessTests {
         }
         await started.wait()
         return task
+    }
+
+    @Test("Repeated labels keep every startup, event handler and cleanup")
+    func independentResidents() async throws {
+        let app = Hajime.start("app")
+        var started: [Int] = []
+        var received: [Int] = []
+        var stopped: [Int] = []
+        let runs = (0..<6).map { index in
+            app.spawn("Run") { child in
+                Step("start") { @MainActor in
+                    #expect(child.name == "Run")
+                    started.append(index)
+                }
+            } events: {
+                .on(Int.self) { _ in
+                    received.append(index)
+                    return .pass
+                }
+            } onStop: { @MainActor _ in
+                stopped.append(index)
+            }
+        }
+        for run in runs { try await run.ready() }
+        #expect(started.sorted() == Array(runs.indices))
+        await runs[0].stop()
+        #expect(stopped == [0])
+        app.send(1)
+        #expect(received.sorted() == Array(1..<6))
+        await app.stop()
+        #expect(stopped.sorted() == Array(runs.indices))
+    }
+
+    @Test("Independent children never participate in shared readiness or replacement")
+    func sameLabel() async throws {
+        let app = Hajime.start("app")
+        let waiting = await reading(app)
+        let independent = app.spawn("session")
+        try await independent.ready()
+        await #expect(throws: Hajime.Timeout.self) { _ = try await app.ready(.session, timeout: .zero) }
+        await app.spawn("session").stop()
+        let failed = app.spawn("session") { _ in Step("load") { throw Failure.offline } }
+        await #expect(throws: Failure.offline) { try await failed.ready() }
+        let shared = app.spawn(.session)
+        #expect(try await waiting.value === shared)
+        let replacement = app.spawn(.session, policy: .replace)
+        #expect(try await app.ready(.session) === replacement)
+        #expect(shared.state == .cancelled(.replaced))
+        #expect(independent.isReady)
+        await app.stop()
     }
 
     @Test("Default reuse skips both closures and resolves only direct residents")
@@ -112,22 +162,65 @@ struct ReadinessTests {
         await app.stop()
     }
 
-    @Test("Stop and failure end existing waits and later callers can wait for a fresh child")
-    func endings() async throws {
+    @Test("Explicit stop ends existing waits and later callers wait for a fresh child")
+    func explicitStop() async throws {
         let app = Hajime.start("app")
         let stopped = await reading(app)
         let gate = Gate()
         let session = app.spawn(.session) { _ in Step("load") { await gate.wait() } }
         await session.stop()
         await #expect(throws: CancellationReason.explicit) { _ = try await stopped.value }
-        let failure = await reading(app)
-        let failed = app.spawn(.session) { _ in Step("offline") { throw Failure.offline } }
-        await #expect(throws: Failure.offline) { _ = try await failure.value }
-        await #expect(throws: Failure.offline) { try await failed.ready(timeout: .seconds(1)) }
         let next = await reading(app)
         let fresh = app.spawn(.session)
         #expect(try await next.value === fresh)
         await app.stop()
+    }
+
+    @Test("Startup failure reaches late readers until a fresh attempt starts",
+          arguments: [Hajime.Resident.Policy.reuse, .replace])
+    func retry(policy: Hajime.Resident.Policy) async throws {
+        final class Problem: Error {}
+        let original = Problem()
+        let app = Hajime.start("app")
+        let waiting = await reading(app)
+        let dependency = Plan { app.ready(.session, timeout: .zero) }
+        let cleanup = Gate()
+        let failed = app.spawn(.session) { _ in
+            Step("load") { throw original }
+        } onStop: { _ in await cleanup.wait() }
+        await #expect { try await waiting.value } throws: { ($0 as? Problem) === original }
+        await #expect { try await dependency.run() } throws: { ($0 as? Problem) === original }
+
+        await app.spawn("session").stop()
+        await app.spawn(.ephemeral("session"), policy: .replace).stop()
+        await #expect { try await app.ready(.session, timeout: .zero) } throws: { ($0 as? Problem) === original }
+        // The new attempt supersedes the error even while it is joining the old cleanup.
+        let fresh = app.spawn(.session, policy: policy)
+        await #expect(throws: Hajime.Timeout.self) { try await dependency.run() }
+        cleanup.open()
+        #expect(try await app.ready(.session) === fresh)
+        try await dependency.run()
+        await #expect { try await failed.ready() } throws: { ($0 as? Problem) === original }
+        await app.stop()
+    }
+
+    @Test("The parent remembers the error without retaining the failed child")
+    func failureLifetime() async throws {
+        let app = Hajime.start("app")
+        weak var previous: Hajime.Cycle?
+        do {
+            let failed = app.spawn(.session) { _ in Step("load") { throw Failure.offline } }
+            previous = failed
+            await #expect(throws: Failure.offline) { try await failed.ready() }
+            await failed.stop()
+        }
+        #expect(previous == nil)
+        let services = app.spawn(.services)
+        await #expect(throws: Hajime.Timeout.self) { _ = try await services.ready(.session, timeout: .zero) }
+        await #expect(throws: Failure.offline) { _ = try await app.ready(.session, timeout: .zero) }
+        await #expect(throws: Failure.offline) { try await Plan { app.ready(.session, timeout: .zero) }.run() }
+        await app.stop()
+        await #expect(throws: CancellationReason.scopeEnded) { _ = try await app.ready(.session) }
     }
 
     @Test("A parent ending fails missing and initializing waits")
@@ -190,6 +283,7 @@ struct ReadinessTests {
             Step("dependency") { throw CancellationReason.replaced }
         }
         await #expect(throws: CancellationReason.replaced) { _ = try await reading.value }
+        await #expect(throws: Hajime.Timeout.self) { _ = try await app.ready(.session, timeout: .zero) }
         await app.stop()
     }
 

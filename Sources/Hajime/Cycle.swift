@@ -71,7 +71,7 @@ extension Hajime {
             if ownsLifetime { node.close(CancellationReason.scopeEnded) }
         }
 
-        /// The diagnostic name used for startup and matching child lifetimes.
+        /// The diagnostic name. Only shared residents and matching ephemerals use it for lookup.
         public nonisolated var name: String { node.name }
 
         /// The current observable phase.
@@ -97,18 +97,21 @@ extension Hajime {
             Step("readiness") { [node] in try await node.waitUntilReady(timeout: timeout) }
         }
 
-        /// Return this parent’s ready resident, waiting for creation if needed.
+        /// Return this parent’s ready shared resident, waiting for creation if needed.
         /// Use `let session = try await app.ready(.resident("session"))`.
         ///
         /// Follows replacements under this parent. One optional timeout covers creation,
-        /// startup and all replacements. Explicit stop or startup failure ends the wait.
+        /// startup and all replacements. A failed startup throws its original error
+        /// to current and later callers until the next matching spawn. Explicit stop
+        /// ends current waits only. Independent residents never satisfy this wait.
         /// Cancelling this caller or reaching the timeout leaves the resident running.
         @discardableResult
         public func ready(_ resident: Resident, timeout: Duration? = nil) async throws -> Cycle {
             try await node.waitUntilReady(resident, timeout: timeout)
         }
 
-        /// Build a step that resolves a direct resident on each run, following replacements.
+        /// Resolve a shared resident on each run, following replacements and reporting
+        /// the last startup failure until a new attempt begins.
         /// For example, `app.ready(.resident("session"))` waits for the session child.
         public nonisolated func ready(_ resident: Resident, timeout: Duration? = nil) -> Step {
             Step("readiness") { [node] in
@@ -126,7 +129,27 @@ extension Hajime {
         /// Failures contained after startup released background work.
         public nonisolated var nonFatalFailures: [StepFailure] { node.progress.failures }
 
-        /// Immediately creates or reuses a resident under this parent.
+        /// Start an independent resident. Each call creates a new child, even
+        /// when another child has the same label. Wait with `try await child.ready()`.
+        ///
+        /// Startup receives the child. It inherits instrumentation unless overridden.
+        /// Stopping the parent stops every child and waits for each `onStop` closure.
+        public func spawn(
+            _ name: String,
+            instrumentation: Instrumentation? = nil,
+            @PlanBuilder<Startup> _ startup: @MainActor (Cycle) -> PlanBuilder<Startup>? = { _ in nil },
+            events: @MainActor () -> Events<Never>? = { nil },
+            onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
+        ) -> Cycle {
+            node.spawn(
+                name, policy: .independent, instrumentation: instrumentation, onStop: onStop, make: { Cycle($0) }
+            ) { child in
+                child.node.activate(startup(child), events: events())
+            }
+        }
+
+        /// Create or reuse a shared resident under this parent.
+        /// After startup failure either policy begins a fresh attempt.
         /// To start it after earlier work, call `spawn` inside a main-actor step
         /// and await `child.ready()` if the next step depends on initialization.
         /// Omit `instrumentation` to inherit timing, or override it for this

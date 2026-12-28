@@ -39,7 +39,7 @@ extension Hajime {
     /// The builder context that permits background groups during initialization.
     public enum Startup {}
 
-    /// A child that stays alive until its owner ends or explicitly stops it.
+    /// Identifies a shared resident by name under its direct parent.
     public struct Resident: Sendable {
         /// How to establish a named resident under one parent.
         public enum Policy: Sendable {
@@ -51,8 +51,12 @@ extension Hajime {
 
         let name: String
 
-        /// Declares a long-lived child using a stable diagnostic name.
-        public static func resident(_ name: String) -> Self { Self(name: name) }
+        /// Declare a dependency such as `static let session = Self("session")`
+        /// in an extension of `Hajime.Resident`. Equal names select the same dependency.
+        public init(_ name: String) { self.name = name }
+
+        /// Spell a shared dependency inline, as in `app.spawn(.resident("session"))`.
+        public static func resident(_ name: String) -> Self { Self(name) }
     }
 
     /// The observable state of a single lifetime.

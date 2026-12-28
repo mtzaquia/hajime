@@ -126,7 +126,8 @@ final class CycleNode {
     private var children: [Handle] = []
     private let readiness = Readiness<Void>()
     private let residents = Readiness<Handle>()
-    private var matches = false
+    private var residentFailures: [String: any Error] = [:]
+    private var matchingKind: Handle.Type?
     // Descendants can register before their parent starts. They share the
     // outstanding cleanup without ever waiting for their parent's readiness.
     private weak var retiring: CycleNode?
@@ -150,7 +151,7 @@ final class CycleNode {
     }
 
     private func matching(_ name: String, kind: Handle.Type) -> Handle? {
-        children.last { $0.node.matches && $0.name == name && type(of: $0) == kind }
+        children.last { $0.node.matchingKind == kind && $0.name == name }
     }
 
     private func activeResident(_ name: String) -> Handle? {
@@ -178,10 +179,11 @@ final class CycleNode {
             next.close(CancellationReason.scopeEnded)
             return child
         }
-        next.matches = policy != .independent
+        if policy != .independent { next.matchingKind = Child.self }
         next.parent = self
         next.onStop = onStop
         children.append(child)
+        if next.matchingKind == Handle.self { residentFailures[name] = nil }
         activate(child)
         return child
     }
@@ -266,6 +268,8 @@ final class CycleNode {
         if let child = activeResident(resident.name) {
             if child.isReady { return child }
             if child.node.wouldWaitForSelf { throw Hajime.DependencyCycle() }
+        } else if let failure = residentFailures[resident.name] {
+            throw failure
         }
         return try await residents.wait(for: resident.name, timeout: timeout) {
             self.activeResident(resident.name) == nil
@@ -446,13 +450,15 @@ final class CycleNode {
         if let cause = error as? CancellationReason { outcome = .cancelled(cause) }
         else if let error { outcome = .failed(Hajime.Failure(error)) }
         else { outcome = .finished }
-        if error != nil { status.end(outcome) }
         let failure = error ?? CancellationReason.scopeEnded
+        if matchingKind == Handle.self, !replacing, let parent, !parent.stopped {
+            if case .failed(let cause) = outcome { parent.residentFailures[name] = cause.error }
+            parent.residents.resolve(name, with: .failure(failure))
+        }
+        if error != nil { status.end(outcome) }
         readiness.resolve(name, with: .failure(failure))
         residents.close()
-        if !replacing, publish == nil {
-            parent?.residents.resolve(name, with: .failure(failure))
-        }
+        residentFailures.removeAll()
         handlers.removeAll()
         if !inbox.isEmpty && !isDraining { pending.append(self) }
         let descendants = children

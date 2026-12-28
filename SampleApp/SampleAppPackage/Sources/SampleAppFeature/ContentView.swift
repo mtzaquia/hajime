@@ -210,6 +210,10 @@ public struct ContentView: View {
     }
 }
 
+private extension Hajime.Resident {
+    static let appLaunch = Self("app-launch")
+}
+
 private struct OpenAccount: Sendable {}
 
 @Observable
@@ -414,7 +418,7 @@ final class BootLab {
     }
 
     private func startServices() -> Hajime.Cycle {
-        access.application.spawn(.resident("app-launch"), policy: .replace) { _ in
+        access.application.spawn(.appLaunch, policy: .replace) { _ in
             Step("configure-foundation") {
                 try await Task.sleep(for: .milliseconds(600))
             }
