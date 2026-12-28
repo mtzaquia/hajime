@@ -99,7 +99,7 @@ struct CycleTests {
         } events: {
             .on(Payments.Event.self) { event in
                 if case .confirmed(id: 42, let code) = event {
-                    return .finish {
+                    return .finish { @MainActor in
                         history.append("captured")
                         return "receipt-\(code)"
                     }
@@ -189,7 +189,7 @@ struct CycleTests {
         } events: {
             .on(AppEvent.self) { event in
                 guard case .payments(.confirmed(id: 42, let code)) = event else { return .pass }
-                return .finish {
+                return .finish { @MainActor in
                     #expect(session.isReady)
                     captures.append(code)
                     return code
@@ -212,7 +212,7 @@ struct CycleTests {
     @Test("A positive match infers the output, including an asynchronous provider result")
     func inferredOutput() async throws {
         struct Receipt: Equatable { let code: String }
-        func capture(_ code: String) async throws -> Receipt { Receipt(code: code) }
+        @Sendable func capture(_ code: String) async throws -> Receipt { Receipt(code: code) }
         let app = Hajime.start("app")
         let payment = app.spawn(.ephemeral("payment"), events: {
             .on(AppEvent.self) { event in
@@ -539,7 +539,7 @@ struct CycleTests {
         let login = app.spawn(.ephemeral("login"), events: {
             .on(URL.self) { url in
                 if url.host == "callback" {
-                    return .finish {
+                    return .finish { @MainActor in
                         try await app.ready()
                         return url
                     }
@@ -812,7 +812,7 @@ struct CycleTests {
         let app = Hajime.start("app")
         let payment = app.spawn(.ephemeral("payment"), events: {
             .on(AppEvent.self) { _ in
-                .finish {
+                .finish { @MainActor in
                     started.open()
                     await pending.wait()
                     return 42

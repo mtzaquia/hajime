@@ -105,7 +105,7 @@ final class CycleNode {
     let scope: Scope
     let status = CycleStatus()
     var publish: ((Error?) -> Void)?
-    var onStop: (@MainActor (Hajime.State) async -> Void)?
+    var onStop: (@isolated(any) @Sendable (Hajime.State) async -> Void)?
     private let id = UUID()
     private let instrumentation: Instrumentation
     private weak var parent: CycleNode?
@@ -113,7 +113,7 @@ final class CycleNode {
     private let readiness = Readiness<Void>()
     private let residents = Readiness<Handle>()
     private var matches = false
-    private var predecessor: Task<Void, Never>?
+    private let predecessor: Task<Void, Never>?
     private var handlers: [ObjectIdentifier: (any Sendable) -> Decision] = [:]
     private var inbox: [(event: any Sendable, remaining: Route)] = []
     private var isDraining = false
@@ -125,7 +125,7 @@ final class CycleNode {
         self.name = name
         self.instrumentation = instrumentation
         self.predecessor = predecessor
-        scope = Scope(instrumentation: instrumentation)
+        scope = Scope(instrumentation: instrumentation, after: predecessor)
         boot = Bootstrap(name, instrumentation: instrumentation) {}
     }
 
@@ -139,7 +139,9 @@ final class CycleNode {
     }
 
     func spawn<Child: Handle>(
-        _ name: String, policy: Hajime.Policy, make: (CycleNode) -> Child, activate: (Child) -> Void
+        _ name: String, policy: Hajime.Policy, instrumentation override: Instrumentation?,
+        onStop: (@isolated(any) @Sendable (Hajime.State) async -> Void)?,
+        make: (CycleNode) -> Child, activate: (Child) -> Void
     ) -> Child {
         let previous = policy == .independent ? nil : matching(name, kind: Child.self)
         if policy == .reuse, let existing = previous as? Child, !existing.node.stopped {
@@ -150,7 +152,7 @@ final class CycleNode {
         var pending: [CycleNode] = []
         previous?.node.detach(CancellationReason.replaced, replacing: true, pending: &pending)
         defer { for node in pending { node.drainInbox() } }
-        let next = CycleNode(name, instrumentation: instrumentation, after: previous?.node.teardown)
+        let next = CycleNode(name, instrumentation: override ?? instrumentation, after: previous?.node.teardown)
         let child = make(next)
         guard !stopped else {
             next.close(CancellationReason.scopeEnded)
@@ -158,6 +160,7 @@ final class CycleNode {
         }
         next.matches = policy != .independent
         next.parent = self
+        next.onStop = onStop
         children.append(child)
         activate(child)
         return child
@@ -189,13 +192,14 @@ final class CycleNode {
             becameReady()
             return
         }
-        boot.start(startup, after: predecessor)
-        perform {
-            do {
-                try await self.boot.waitUntilReady()
-                self.becameReady()
-            } catch {
-                self.close(error)
+        boot.start(startup, after: predecessor) { [weak self] result in
+            // Draining queued events must not lend the startup task's
+            // self-wait guard to tasks created by an application handler.
+            ExecutionOwner.observing {
+                switch result {
+                case .success: self?.becameReady()
+                case .failure(let error): self?.close(error)
+                }
             }
         }
     }

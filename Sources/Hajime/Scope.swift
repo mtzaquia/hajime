@@ -48,18 +48,22 @@ final class Scope: Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: Storage())
 
     private let instrumentation: Instrumentation
+    private let predecessor: Task<Void, Never>?
     private let warn: @Sendable (HajimeWarning) -> Void
 
     /// Creates an open scope with one timing configuration for its work.
     ///
     /// - Parameters:
     ///   - instrumentation: Shared by each selected operation and its phases.
+    ///   - predecessor: Cleanup of a replaced cycle, independent of startup readiness.
     ///   - warn: Reports a submitted plan's failure once, regardless of readers.
     init(
         instrumentation: Instrumentation = .automatic,
+        after predecessor: Task<Void, Never>? = nil,
         warn: @escaping @Sendable (HajimeWarning) -> Void = { hajimeLog.hajimeWarning($0) }
     ) {
         self.instrumentation = instrumentation
+        self.predecessor = predecessor
         self.warn = warn
     }
 
@@ -108,7 +112,7 @@ final class Scope: Sendable {
             if policy == .reuse, let previous, previous.isPending {
                 return (previous, nil)
             }
-            let publish = operation.bind(replacing: previous, instrumentation: instrumentation) {
+            let publish = operation.bind(replacing: previous, after: predecessor, instrumentation: instrumentation) {
                 [weak self, warn, name = operation.name] state in
                 self?.remove(id, key: key)
                 if case .plan = match, case .failed(let failure) = state {

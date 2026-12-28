@@ -117,9 +117,14 @@ extension Hajime {
             Self(action: .handled(Plan(nil, body)))
         }
 
-        /// Reserve one completion. Run it once after successful startup.
-        public static func finish(_ action: Completion) -> Self {
-            Self(action: .finish(action))
+        /// Reserve one completion. The operation runs after successful startup,
+        /// preserving its declared isolation just like a direct `finish` call.
+        public static func finish<Output: Sendable>(
+            _ action: @isolated(any) @escaping @Sendable () async throws -> Output
+        ) -> Self where Completion == @MainActor () async throws -> Output {
+            // Keep the isolated function out of generic metadata on iOS 17
+            // and macOS 14. The wrapper forwards to the operation's actor.
+            Self(action: .finish { try await action() })
         }
     }
 

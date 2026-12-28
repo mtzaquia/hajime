@@ -224,7 +224,10 @@ final class Bootstrap: Observable, Sendable {
     /// Schedules a new attempt. Existing waiters follow the replacement.
     /// A cycle supplies its declarations once its handle exists. Only the task
     /// retains those steps, since they can capture that very handle.
-    func start(_ content: PlanBuilder<Hajime.Startup>? = nil, after predecessor: Task<Void, Never>? = nil) {
+    func start(
+        _ content: PlanBuilder<Hajime.Startup>? = nil, after predecessor: Task<Void, Never>? = nil,
+        settled: (@MainActor @Sendable (Result<Void, any Error>) -> Void)? = nil
+    ) {
         let startup = content.map(Startup.init) ?? reusable
         let requestedAt = ContinuousClock.now
         let (prior, previous) = lock.withLock { storage in
@@ -247,7 +250,7 @@ final class Bootstrap: Observable, Sendable {
                 await prior?.task.value
                 await withTaskCancellationHandler {
                     let result = await context.run(startup.plan)
-                    self?.finish(id, result: result)
+                    if self?.finish(id, result: result) == true { await settled?(result) }
                     await tasks.drain()
                 } onCancel: {
                     tasks.cancel()
@@ -315,15 +318,16 @@ final class Bootstrap: Observable, Sendable {
         if caller == nil { await task?.value }
     }
 
-    private func finish(_ id: BootRunID, result: Outcome) {
+    private func finish(_ id: BootRunID, result: Outcome) -> Bool {
         let waiters: [Waiter]? = lock.withLock { storage in
             guard storage.run?.id == id, case .booting = storage.state else { return nil }
             return storage.settle(result)
         }
         // Live and later readiness readers must see the same cancellation.
-        guard let waiters else { return }
+        guard let waiters else { return false }
         notifyStateChanged()
         waiters.forEach { $0.resume(with: result) }
+        return true
     }
 
     func requestCancellation(caller: BootRunID? = nil, notify: Bool = true) -> Task<Void, Never>? {

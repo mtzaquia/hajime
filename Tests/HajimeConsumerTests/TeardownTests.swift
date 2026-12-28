@@ -33,12 +33,12 @@ struct TeardownTests {
         let app = Hajime.start("app")
         var history: [String] = []
         let entered = Gate(), release = Gate()
-        func dismiss() async throws { throw Failure.cleanup }
+        @MainActor func dismiss() async throws { throw Failure.cleanup }
         let payment = app.spawn(.ephemeral("payment")) { _ in
             Step("present") {}
         } events: {
             .on(Int.self) { number in .finish { number } }
-        } onStop: { outcome in
+        } onStop: { @MainActor outcome in
             #expect(outcome == .finished)
             do { try await dismiss() }
             catch { history.append("caught") }
@@ -71,7 +71,7 @@ struct TeardownTests {
         var failures: [Failure] = []
         let request = app.spawn(.ephemeral("payment", Int.self)) { _ in
             Step("present") { if duringStartup { throw Failure.startup } }
-        } onStop: { outcome in
+        } onStop: { @MainActor outcome in
             if case .failed(let failure) = outcome, let error = failure.error as? Failure {
                 failures.append(error)
             }
@@ -89,7 +89,7 @@ struct TeardownTests {
     func explicitStop() async {
         let app = Hajime.start("app")
         var outcomes: [Hajime.State] = []
-        let consent = app.spawn(.ephemeral("consent"), onStop: { outcome in
+        let consent = app.spawn(.ephemeral("consent"), onStop: { @MainActor outcome in
             outcomes.append(outcome)
         })
         await consent.stop()
@@ -108,7 +108,7 @@ struct TeardownTests {
     func selfWait() async throws {
         let app = Hajime.start("app")
         weak var current: Hajime.Ephemeral<Void>?
-        let login = app.spawn(.ephemeral("login"), onStop: { _ in
+        let login = app.spawn(.ephemeral("login"), onStop: { @MainActor _ in
             guard let current else { Issue.record("Missing login"); return }
             await current.stop()
             await #expect(throws: Hajime.DependencyCycle.self) { try await current.value }
@@ -123,12 +123,12 @@ struct TeardownTests {
     func releaseRoot() async {
         let done = Gate()
         var order: [String] = []
-        var app: Hajime.Cycle? = Hajime.start("app", onStop: { outcome in
+        var app: Hajime.Cycle? = Hajime.start("app", onStop: { @MainActor outcome in
             #expect(outcome == .cancelled(.scopeEnded))
             order.append("root")
             done.open()
         })
-        let child = app?.spawn(.resident("session"), onStop: { _ in order.append("session") })
+        let child = app?.spawn(.resident("session"), onStop: { @MainActor _ in order.append("session") })
         app = nil
         await done.wait()
         #expect(order == ["session", "root"])
@@ -139,24 +139,24 @@ struct TeardownTests {
     func hierarchy() async {
         var history: [String] = []
         let a = Gate(), b = Gate(), running = Gate(), release = Gate()
-        let app = Hajime.start("app", onStop: { outcome in
+        let app = Hajime.start("app", onStop: { @MainActor outcome in
             #expect(outcome == .cancelled(.explicit))
             #expect(!Task.isCancelled)
             history.append("root")
         })
-        let session = app.spawn(.resident("session"), onStop: { [weak app] reason in
+        let session = app.spawn(.resident("session"), onStop: { @MainActor [weak app] reason in
             #expect(reason == .cancelled(.scopeEnded))
             await app?.stop()
             history.append("session")
         })
-        let login = session.spawn(.ephemeral("login"), onStop: { outcome in
+        let login = session.spawn(.ephemeral("login"), onStop: { @MainActor outcome in
             #expect(outcome == .cancelled(.scopeEnded))
             #expect(history.contains("returned"))
             a.open()
             await b.wait()
             history.append("login")
         })
-        _ = session.spawn(.resident("other"), onStop: { _ in
+        _ = session.spawn(.resident("other"), onStop: { @MainActor _ in
             b.open()
             await a.wait()
             history.append("other")
@@ -188,7 +188,7 @@ struct TeardownTests {
         let app = Hajime.start("app")
         var history: [String] = []
         let release = Gate(), started = Gate()
-        let first = app.spawn(.resident("session"), onStop: { outcome in
+        let first = app.spawn(.resident("session"), onStop: { @MainActor outcome in
             #expect(outcome == .cancelled(.replaced))
             started.open()
             await release.wait()
@@ -200,7 +200,7 @@ struct TeardownTests {
         #expect(reused === first)
         _ = app.spawn(.resident("session"), policy: .replace) { _ in
             Step("skipped") { Issue.record("Superseded startup ran") }
-        } onStop: { _ in
+        } onStop: { @MainActor _ in
             history.append("middle")
         }
         await started.wait()

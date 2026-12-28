@@ -267,14 +267,14 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
     // Only the owning scope serializes replacement. A candidate can be
     // claimed once. Notifications and cancellation handlers may reenter it.
     func bind(
-        replacing previous: Resumable?, instrumentation: Instrumentation,
+        replacing previous: Resumable?, after predecessor: Task<Void, Never>?, instrumentation: Instrumentation,
         onFinish: @escaping @Sendable (State) -> Void
     ) -> (@Sendable () -> Void)? {
         lock.withLock { storage in
             guard storage.canBind else { return nil }
             storage.binding = Binding(instrumentation: instrumentation, onFinish: onFinish)
             let retired = previous?.prepareCancellation(.replaced)
-            let changed = startInitial(&storage, after: retired?.task)
+            let changed = startInitial(&storage, after: retired?.task ?? predecessor)
             return { [self] in
                 retired?.deliver()
                 if changed { notifyStateChanged() }
@@ -374,7 +374,7 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
     private func prepareUpdate<T: Sendable>(
         _ change: @Sendable (inout Storage) -> T
     ) -> (T, @Sendable () -> Void) {
-        let (result, changed, outcome, waiters, retained, finish, state) = lock.withLock { storage in
+        lock.withLock { storage in
             let previous = storage.state
             let result = change(&storage)
             let changed = storage.state != previous
@@ -390,16 +390,15 @@ final class Resumable<Input: Sendable>: Observable, Sendable {
             }
             let finish = storage.state.isTerminal && storage.task == nil ? storage.binding : nil
             if finish != nil { storage.binding = nil }
-            return (result, changed, outcome, waiters, retained, finish, storage.state)
+            return (result, { [self, waiters, state = storage.state] in
+                defer { withExtendedLifetime(retained) {} }
+                finish?.onFinish(state)
+                if changed { notifyStateChanged() }
+                if let outcome {
+                    for waiter in waiters.values { waiter.resume(with: outcome) }
+                }
+            })
         }
-        return (result, { [self] in
-            defer { withExtendedLifetime(retained) {} }
-            finish?.onFinish(state)
-            if changed { notifyStateChanged() }
-            if let outcome {
-                for waiter in waiters.values { waiter.resume(with: outcome) }
-            }
-        })
     }
 }
 

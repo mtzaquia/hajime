@@ -91,7 +91,7 @@ struct NestedSpawnTests {
                 let consent = app.spawn(.ephemeral("consent")) { _ in
                     Step("request") { @MainActor in app.send(1) }
                 } events: {
-                    .on(Int.self) { number in .finish { received += number } }
+                    .on(Int.self) { number in .finish { @MainActor in received += number } }
                 }
                 try await consent.value
             }

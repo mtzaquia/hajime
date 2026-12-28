@@ -138,7 +138,7 @@ struct DirectCompletionTests {
         } events: {
             .on(Int.self) { value in
                 if value > 0 {
-                    return .finish {
+                    return .finish { @MainActor in
                         captures += 1
                         return value
                     }

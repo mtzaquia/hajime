@@ -133,7 +133,7 @@ struct EventTests {
             .on(Checkout.self) { event in
                 switch event {
                 case .approved(let id):
-                    return .finish {
+                    return .finish { @MainActor in
                         captures += 1
                         return id
                     }
@@ -141,7 +141,7 @@ struct EventTests {
                 }
             }
             .on(Int.self) { id in
-                .finish {
+                .finish { @MainActor in
                     captures += 1
                     return id
                 }

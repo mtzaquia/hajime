@@ -27,12 +27,12 @@ extension Hajime {
     /// Installs the root’s event handlers and starts initialization immediately on the main actor.
     ///
     /// Keep the returned owner alive. Use stable diagnostic names without personal data.
-    /// Its instrumentation applies to startup, descendant cycles and their plans.
+    /// Descendants inherit the root's instrumentation unless a spawn overrides it.
     /// Omit `events` for an owner that only coordinates work. A cycle queues
     /// matching events during startup and lets unrelated events pass through.
-    /// Hajime calls `onStop` once on the main actor after work and children
-    /// have returned. Handle cleanup errors inside this async closure.
-    /// Its argument is the outcome that triggered teardown.
+    /// Hajime calls `onStop` once after work and children have returned. The
+    /// closure preserves its declared isolation and receives the terminal
+    /// outcome. Use `@MainActor` for UI cleanup and handle errors in the closure.
     ///
     /// Startup receives a handle to the root's state and children. Capturing
     /// it in a step does not keep the returned owner alive. Use `_ in` when
@@ -42,7 +42,7 @@ extension Hajime {
         _ name: String, instrumentation: Instrumentation = .automatic,
         @PlanBuilder<Startup> _ startup: @MainActor (Cycle) -> PlanBuilder<Startup>? = { _ in nil },
         events: @MainActor () -> Events<Never>? = { nil },
-        onStop: (@MainActor (State) async -> Void)? = nil
+        onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
     ) -> Cycle {
         let node = CycleNode(name, instrumentation: instrumentation)
         let root = Cycle(node)
@@ -129,7 +129,8 @@ extension Hajime {
         /// Immediately creates or reuses a resident under this parent.
         /// To start it after earlier work, call `spawn` inside a main-actor step
         /// and await `child.ready()` if the next step depends on initialization.
-        /// Reusing a live child keeps its original handlers and cleanup.
+        /// Omit `instrumentation` to inherit timing, or override it for this
+        /// subtree. Reuse keeps the original timing, handlers and cleanup.
         /// Choose `.replace` to change the startup work or switch accounts.
         ///
         /// Startup receives the resident. Its `onStop` closure receives the
@@ -137,20 +138,23 @@ extension Hajime {
         /// A replacement waits for cleanup before starting its own steps.
         public func spawn(
             _ kind: Resident, policy: Resident.Policy = .reuse,
+            instrumentation: Instrumentation? = nil,
             @PlanBuilder<Startup> _ startup: @MainActor (Cycle) -> PlanBuilder<Startup>? = { _ in nil },
             events: @MainActor () -> Events<Never>? = { nil },
-            onStop: (@MainActor (State) async -> Void)? = nil
+            onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
         ) -> Cycle {
             let matching: Policy = policy == .reuse ? .reuse : .replace
-            return node.spawn(kind.name, policy: matching, make: { Cycle($0) }) { child in
-                child.node.onStop = onStop
+            return node.spawn(
+                kind.name, policy: matching, instrumentation: instrumentation, onStop: onStop, make: { Cycle($0) }
+            ) { child in
                 child.node.activate(startup(child), events: events())
             }
         }
 
         /// Registers an ephemeral immediately. Omit handlers to finish it directly through its handle.
         /// The first direct finish or event response reserves the result.
-        /// Reusing a live child keeps its original handlers and cleanup.
+        /// Omit `instrumentation` to inherit timing, or override it for this
+        /// subtree. Reuse keeps the original timing, handlers and cleanup.
         ///
         /// Matching includes the output type. Keep the handler free of side effects.
         /// While finishing it still classifies duplicates but never reruns completion.
@@ -161,12 +165,14 @@ extension Hajime {
         /// in the closure. Cancelling a reader alone never triggers cleanup.
         public func spawn<Output: Sendable>(
             _ kind: Ephemeral<Output>.Kind, policy: Policy = .independent,
+            instrumentation: Instrumentation? = nil,
             @PlanBuilder<Startup> _ startup: @MainActor (Ephemeral<Output>) -> PlanBuilder<Startup>? = { _ in nil },
             events: @MainActor () -> Events<@MainActor () async throws -> Output>? = { nil },
-            onStop: (@MainActor (State) async -> Void)? = nil
+            onStop: (@isolated(any) @Sendable (State) async -> Void)? = nil
         ) -> Ephemeral<Output> {
-            node.spawn(kind.name, policy: policy, make: Ephemeral<Output>.init) { child in
-                child.node.onStop = onStop
+            node.spawn(
+                kind.name, policy: policy, instrumentation: instrumentation, onStop: onStop, make: Ephemeral<Output>.init
+            ) { child in
                 child.node.activate(startup(child), events: events()) { [weak child] action in
                     child?.finish(action)
                 }
@@ -188,6 +194,7 @@ extension Hajime {
 
         /// Selects a cycle-owned execution before returning. An explicit name
         /// matches across submissions. An unnamed plan matches only its copies.
+        /// Submissions wait for a replaced cycle's cleanup, but can run during startup.
         ///
         /// Replacement requests cancellation immediately and waits for cleanup
         /// before executing the next plan. Discarding this result or cancelling

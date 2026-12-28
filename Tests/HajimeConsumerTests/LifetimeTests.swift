@@ -73,7 +73,7 @@ struct LifetimeTests {
         let payment = app.spawn(.ephemeral("payment"), events: {
             .on(Int.self) { number in
                 if number == 10 {
-                    return .finish {
+                    return .finish { @MainActor in
                         calls += 1
                         started.open()
                         await release.wait()

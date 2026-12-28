@@ -27,6 +27,35 @@ import Testing
 @Suite("Cycle-owned plans", .timeLimit(.minutes(1)))
 @MainActor
 struct SubmissionTests {
+    @Test("Submissions join replacement cleanup without waiting for the new resident to be ready")
+    func replacementBoundary() async throws {
+        let app = Hajime.start("app")
+        let cleaning = Gate(), release = Gate(), loaded = Gate()
+        var history: [String] = []
+        _ = app.spawn(.resident("session"), onStop: { @MainActor _ in
+            cleaning.open()
+            await release.wait()
+            history.append("cleaned")
+        })
+        let session = app.spawn(.resident("session"), policy: .replace) { _ in
+            Step("wait-for-load") { await loaded.wait() }
+        }
+        await cleaning.wait()
+        let update = session.submit("load") {
+            Step("fetch") { @MainActor in
+                history.append("loaded")
+                loaded.open()
+            }
+        }
+        try await app.submit("unrelated") { Step("other") {} }.value
+        #expect(history.isEmpty)
+        release.open()
+        try await update.value
+        try await session.ready()
+        #expect(history == ["cleaned", "loaded"])
+        await app.stop()
+    }
+
     @Test("Synchronous submissions select the last request before earlier cleanup completes")
     func replaceInOrder() async throws {
         let session = Hajime.start("session")

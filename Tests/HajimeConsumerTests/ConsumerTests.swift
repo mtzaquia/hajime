@@ -152,7 +152,7 @@ struct ConsumerTests {
         var operation: Hajime.Ephemeral<Int>!
         operation = app.spawn(.ephemeral("operation", Int.self), events: {
             .on(Int.self) { _ in
-                .finish {
+                .finish { @MainActor in
                     let current = try #require(operation)
                     if structured {
                         async let value = current.value

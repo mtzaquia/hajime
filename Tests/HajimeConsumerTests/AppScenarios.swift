@@ -100,7 +100,7 @@ struct AppScenarios {
         } events: {
             .on(URL.self) { url in
                 if url == ssoReturn {
-                    return .finish {
+                    return .finish { @MainActor in
                         exchanges += 1
                         return Account(id: 1)
                     }
@@ -113,7 +113,7 @@ struct AppScenarios {
         } events: {
             .on(URL.self) { url in
                 if url == paymentReturn {
-                    return .finish {
+                    return .finish { @MainActor in
                         captures += 1
                         return Receipt(id: 2)
                     }
