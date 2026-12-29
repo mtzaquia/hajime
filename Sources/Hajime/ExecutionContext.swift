@@ -23,27 +23,24 @@
 import Foundation
 import os
 
-/// The timer and a failing branch race exactly once. Close the budget before
-/// returning an error, even if reporting or sibling cleanup takes time.
+/// Failure fixes the decision before reporting or sibling cleanup. The timer
+/// only wakes the startup task and may run later than the actual deadline.
 final class Budget: Sendable {
-    private enum State { case waiting, released, closed }
-    private let state: OSAllocatedUnfairLock<State>
+    let deadline: ContinuousClock.Instant
+    private let closedEarly = OSAllocatedUnfairLock(initialState: false)
 
     init(_ duration: Duration) {
-        state = OSAllocatedUnfairLock(initialState: duration > .zero ? .waiting : .released)
+        deadline = .now.advanced(by: duration)
     }
 
-    var released: Bool { state.withLock { $0 == .released } }
-    func release() -> Bool {
-        state.withLock {
-            guard $0 == .waiting else { return false }
-            $0 = .released
-            return true
-        }
+    var released: Bool {
+        closedEarly.withLock { !$0 && ContinuousClock.now >= deadline }
     }
 
     func close() {
-        state.withLock { if $0 == .waiting { $0 = .closed } }
+        closedEarly.withLock {
+            if ContinuousClock.now < deadline { $0 = true }
+        }
     }
 }
 
@@ -211,10 +208,9 @@ extension CycleNode {
     private func background(
         _ nodes: [Instruction], duration: Duration, owner: any Sendable
     ) async throws {
-        let budget = Budget(duration)
         let channel = AsyncStream<Result<Void, any Error>>.makeStream()
         let span = duration > .zero ? timing.begin(.readinessBudget) : nil
-        let deadline = ContinuousClock.now.advanced(by: duration)
+        let budget = Budget(duration)
         let driver = launch(priority: nodes.minimumPriority) {
             let result: Result<Void, any Error>
             do {
@@ -231,8 +227,8 @@ extension CycleNode {
         }
         guard duration > .zero else { return }
         let timer = Task {
-            try await Task.sleep(until: deadline, clock: .continuous)
-            if budget.release() {
+            try await Task.sleep(until: budget.deadline, clock: .continuous)
+            if budget.released {
                 progress.released(budget)
                 channel.continuation.finish()
             }

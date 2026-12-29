@@ -180,6 +180,9 @@ enum Phase {
     private func detach(_ outcome: Outcome, pending: inout [CycleNode]) {
         guard !closed else { return }
         phase = .stopping(outcome)
+        // Descendant subscriptions created by a parent observer will replay
+        // this phase. Publish to existing streams before notifying observers.
+        publishState?(phase)
         let descendants = children
         // Revoke callbacks before observers can act on the replacement.
         for job in jobs.values { job.withdraw?() }
@@ -221,7 +224,6 @@ enum Phase {
     }
 
     private func notifyStop() {
-        publishState?(phase)
         if predecessor != nil { admission.wake(error: phase.outcome?.error ?? CancellationReason.parentStopped) }
         waiters.wakeChildren()
         if case .stopping(let outcome) = phase, let key, let parent,

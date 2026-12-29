@@ -51,14 +51,21 @@ import os
             waiting.removeValue(forKey: id)?.continuation.resume(throwing: Timeout())
         }
         defer { alarm.cancel() }
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                waiting[id] = Waiter(key: key, deadline: deadline, continuation: continuation)
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    waiting[id] = Waiter(key: key, deadline: deadline, continuation: continuation)
+                }
+            } onCancel: {
+                Task { @MainActor in
+                    self.waiting.removeValue(forKey: id)?.continuation.resume(throwing: CancellationReason.reader)
+                }
             }
-        } onCancel: {
-            Task { @MainActor in
-                self.waiting.removeValue(forKey: id)?.continuation.resume(throwing: CancellationReason.reader)
-            }
+        } catch {
+            // Cancellation removal hops to the main actor. A synchronous stop
+            // can wake the same waiter before that removal runs.
+            if Task.isCancelled { throw CancellationReason.reader }
+            throw error
         }
     }
 
@@ -93,9 +100,9 @@ extension Outcome {
 extension CycleNode {
     func checkWait() throws {
         if Task.isCancelled { throw CancellationReason.reader }
-        if let caller = ExecutionOwner.current,
-            closed ? caller.belongs(to: id) : caller.id == id && caller.blocks
-        {
+        // A stopping execution joins every descendant before publishing its value.
+        if closed && containsCaller { throw DependencyCycle() }
+        if let caller = ExecutionOwner.current, caller.id == id, caller.blocks {
             throw DependencyCycle()
         }
     }

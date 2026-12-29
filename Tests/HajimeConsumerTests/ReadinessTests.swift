@@ -132,3 +132,73 @@ private struct Failed: Resident, Swappable {
     await #expect(throws: DependencyCycle.self) { try await work.value }
     await root.stop()
 }
+
+@Test @MainActor func cancelledReaderWinsOverConcurrentChildStop() async throws {
+    let app = Hajime.start(Root())
+    let child = app.spawn(Locked(gate: Gate()))
+    let entered = Log()
+    let reader = Task {
+        entered.entries.append(1)
+        return try await app.ready(Locked.self)
+    }
+    try await until { !entered.entries.isEmpty }
+    let stop = Task {
+        reader.cancel()
+        await child.stop()
+    }
+    await #expect(throws: CancellationReason.reader) { try await reader.value }
+    await child.definition.gate.release()
+    await stop.value
+    await app.stop()
+}
+
+@Test @MainActor func observingDescendantDuringParentReplacementReplaysStoppingOnce() async throws {
+    @MainActor final class Snapshot {
+        var stream: AsyncStream<ResidentState>?
+    }
+    let app = Hajime.start(Root())
+    let session = app.spawn(Session())
+    let child = session.spawn(Independent())
+    let snapshot = Snapshot()
+    withObservationTracking {
+        _ = session.state
+    } onChange: {
+        MainActor.assumeIsolated { snapshot.stream = child.stateUpdates }
+    }
+    app.spawn(Session())
+    let updates = try #require(snapshot.stream)
+    var stopping = 0
+    var ended = 0
+    for await state in updates {
+        switch state {
+        case .stopping(.cancelled(.parentStopped)): stopping += 1
+        case .cancelled(.parentStopped): ended += 1
+        default: Issue.record("Unexpected child transition")
+        }
+    }
+    #expect(stopping == 1)
+    #expect(ended == 1)
+    await app.stop()
+}
+
+@Test @MainActor func childCleanupCannotAwaitStoppingParentValue() async throws {
+    struct Parent: Ephemeral {
+        var steps: Steps<Int> {
+            Step("install") { @MainActor parent in
+                parent.spawn(Child(parent: parent))
+                return 7
+            }
+        }
+    }
+    struct Child: Resident {
+        let parent: Hajime<Parent>
+        func onStop(_ outcome: Outcome) async {
+            await #expect(throws: DependencyCycle.self) { try await parent.value }
+        }
+    }
+    let app = Hajime.start(Root())
+    let work = app.spawn(Parent())
+    try await until { work.isTerminal }
+    #expect(try await work.value == 7)
+    await app.stop()
+}
