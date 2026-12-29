@@ -223,16 +223,12 @@ private struct OpenAccount: Sendable {}
 @Observable
 @MainActor
 final class AccountAccess {
-    private var gate: Hajime<Unlock>?
+    fileprivate private(set) var gate: Hajime<Unlock>?
     let application: Hajime<Application>
     var isLocked: Bool { gate != nil }
 
     init(instrumentation: Instrumentation) {
         application = Hajime.start(Application(), instrumentation: instrumentation)
-    }
-
-    func waitForUnlock() async throws {
-        while let gate { try await gate.value }
     }
 
     func setLocked(_ locked: Bool) {
@@ -334,11 +330,21 @@ final class BootLab {
     private struct Navigate: Ephemeral, Swappable {
         weak var lab: BootLab?
 
+        let servicesID: UUID
+
         var steps: Steps<Void> {
-            Step("unlock") { @MainActor in if let lab { try await lab.access.waitForUnlock() } }
+            Step("unlock") { @MainActor in
+                // Retain only the current gate while suspended, never its root.
+                while lab?.services?.info.id == servicesID, let gate = lab?.access.gate {
+                    lab?.append("Waiting for unlock", kind: .plan)
+                    try await gate.value
+                }
+            }
             Step("open-account") { @MainActor in
                 try Task.checkCancellation()
-                guard let lab, !lab.access.isLocked else { throw CancellationError() }
+                guard let lab, lab.services?.info.id == servicesID, !lab.access.isLocked else {
+                    throw CancellationError()
+                }
                 lab.showAccount = true
                 lab.append("Account opened", kind: .completed)
             }
@@ -446,7 +452,7 @@ final class BootLab {
         var events: Events {
             .on(OpenAccount.self) { _ in
                 .handled { @MainActor services in
-                    services.spawn(Navigate(lab: lab))
+                    services.spawn(Navigate(lab: lab, servicesID: services.info.id))
                 }
             }
         }

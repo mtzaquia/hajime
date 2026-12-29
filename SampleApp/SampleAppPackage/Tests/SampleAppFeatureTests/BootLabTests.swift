@@ -56,6 +56,32 @@ struct BootLabTests {
         #expect(!lab.access.isLocked && !lab.showAccount && !lab.hasRun)
     }
 
+    @Test("Navigation waiting for unlock does not retain the lab or its root")
+    func releaseLockedNavigation() async {
+        var lab: BootLab? = BootLab()
+        let released = { [weak lab, weak root = lab?.access.application] in lab == nil && root == nil }
+        lab?.access.setLocked(true)
+        lab?.openAccount()
+        await wait { lab?.events.contains { $0.message == "Waiting for unlock" } == true }
+        lab = nil
+        #expect(released())
+    }
+
+    @Test("Reset discards pending navigation and releases the old locked tree")
+    func resetLockedNavigation() async {
+        let lab = BootLab()
+        lab.access.setLocked(true)
+        let released = { [weak previous = lab.access.application] in previous == nil }
+        lab.openAccount()
+        await wait { lab.events.contains { $0.message == "Waiting for unlock" } }
+        lab.access.setLocked(false)
+        lab.reset()
+        await wait { !lab.isRunning }
+        #expect(!lab.showAccount)
+        #expect(lab.events.isEmpty)
+        #expect(released())
+    }
+
     private func wait(until predicate: @MainActor () -> Bool) async {
         while !predicate() {
             let (changes, sink) = AsyncStream.makeStream(of: Void.self)
