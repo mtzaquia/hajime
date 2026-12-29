@@ -1,3 +1,25 @@
+//
+//  Copyright (c) 2026 @mtzaquia
+//
+//  Permission is hereby granted, free of charge, to any person obtaining a copy
+//  of this software and associated documentation files (the "Software"), to deal
+//  in the Software without restriction, including without limitation the rights
+//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//  copies of the Software, and to permit persons to whom the Software is
+//  furnished to do so, subject to the following conditions:
+//
+//  The above copyright notice and this permission notice shall be included in all
+//  copies or substantial portions of the Software.
+//
+//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//  SOFTWARE.
+//
+
 import Foundation
 import os
 
@@ -10,6 +32,7 @@ public struct ExecutionInfo: Sendable, Equatable, Identifiable {
 
 /// Synchronous timing hooks may overlap. Keep them short and thread-safe.
 public struct Instrumentation: Sendable {
+    /// Work measured between the beginning and end of one interval.
     public enum Scope: Sendable, Equatable {
         case startup, execution
         case step(name: String, priority: TaskPriority)
@@ -29,12 +52,14 @@ public struct Instrumentation: Sendable {
         }
     }
 
+    /// Metadata for a live interval. The offset uses this execution's registration as origin.
     public struct Interval: Sendable, Equatable {
         public let execution: ExecutionInfo
         public let scope: Scope
         public let startOffset: Duration
     }
 
+    /// The duration and classification of a completed interval. Failure payloads are excluded.
     public struct Measurement: Sendable, Equatable {
         public enum Outcome: Sendable, Equatable {
             case succeeded, failed(errorType: String), cancelled, releasedReadiness
@@ -59,6 +84,7 @@ public struct Instrumentation: Sendable {
 
     /// Emit Instruments signposts without a custom callback.
     public static let automatic = Self(enabled: true, handler: nil)
+    /// Disable signposts and custom timing for the inheriting subtree.
     public static let disabled = Self(enabled: false, handler: nil)
 
     /// The returned closure is paired with this interval, including cancellation.
@@ -66,6 +92,7 @@ public struct Instrumentation: Sendable {
         _ begin: @escaping @Sendable (Interval) -> (@Sendable (Measurement) -> Void)?
     ) -> Self { Self(enabled: true, handler: begin) }
 
+    /// Record completed intervals synchronously on the reporting task.
     public static func measurements(_ receive: @escaping @Sendable (Measurement) -> Void) -> Self {
         intervals { _ in receive }
     }

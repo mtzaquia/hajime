@@ -1,3 +1,25 @@
+//
+//  Copyright (c) 2026 @mtzaquia
+//
+//  Permission is hereby granted, free of charge, to any person obtaining a copy
+//  of this software and associated documentation files (the "Software"), to deal
+//  in the Software without restriction, including without limitation the rights
+//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//  copies of the Software, and to permit persons to whom the Software is
+//  furnished to do so, subject to the following conditions:
+//
+//  The above copyright notice and this permission notice shall be included in all
+//  copies or substantial portions of the Software.
+//
+//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//  SOFTWARE.
+//
+
 import Foundation
 import os
 
@@ -6,11 +28,15 @@ public struct EventResponse<C: Cycle>: Sendable {
     let passes: Bool
     let work: (@Sendable (Hajime<C>) async throws -> Void)?
 
+    /// Continue synchronously along the current route.
     public static var pass: Self { Self(passes: true, work: nil) }
+    /// Claim the event immediately.
     public static var handled: Self { Self(passes: false, work: nil) }
+    /// Continue after the work returns, provided the owner survives.
     public static func pass(_ body: @escaping @isolated(any) @Sendable (Hajime<C>) async throws -> Void) -> Self {
         Self(passes: true) { try await body($0) }
     }
+    /// Claim the event and schedule owned work. Later events may overlap.
     public static func handled(_ body: @escaping @isolated(any) @Sendable (Hajime<C>) async throws -> Void) -> Self {
         Self(passes: false) { try await body($0) }
     }
@@ -20,10 +46,12 @@ public struct EventResponse<C: Cycle>: Sendable {
 public struct EventHandlers<C: Cycle>: Sendable {
     var entries: [ObjectIdentifier: @MainActor @Sendable (any Sendable) -> EventResponse<C>] = [:]
 
+    /// Begin routing events of the exact runtime type on the main actor.
     public static func on<E: Sendable>(
         _ type: E.Type, _ handler: @escaping @MainActor @Sendable (E) -> EventResponse<C>
     ) -> Self { Self().on(type, handler) }
 
+    /// Add another event type. Registering the same type twice is invalid.
     public func on<E: Sendable>(
         _ type: E.Type, _ handler: @escaping @MainActor @Sendable (E) -> EventResponse<C>
     ) -> Self {

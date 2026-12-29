@@ -1,15 +1,40 @@
+//
+//  Copyright (c) 2026 @mtzaquia
+//
+//  Permission is hereby granted, free of charge, to any person obtaining a copy
+//  of this software and associated documentation files (the "Software"), to deal
+//  in the Software without restriction, including without limitation the rights
+//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//  copies of the Software, and to permit persons to whom the Software is
+//  furnished to do so, subject to the following conditions:
+//
+//  The above copyright notice and this permission notice shall be included in all
+//  copies or substantial portions of the Software.
+//
+//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//  SOFTWARE.
+//
+
 import Foundation
 import Observation
 
 /// One execution of a definition. Keep the root alive until shutdown.
 @MainActor public final class Hajime<Definition: Cycle>: Observable {
+    /// The definition installed at registration. Its business identity must stay stable.
     public nonisolated let definition: Definition
     let node: CycleNode
+    /// Timing identity shared with this execution's measurements.
     public nonisolated var info: ExecutionInfo { node.timing.info }
     private let root: Bool
     private let updates: Updates<Definition.State>
     private let map: (Phase) -> Definition.State
 
+    /// The observable state of this individual execution.
     public var state: Definition.State { map(node.observedPhase) }
     /// The current state followed by every subsequent transition through teardown.
     public var stateUpdates: AsyncStream<Definition.State> { updates.stream(replaying: [state]) }
@@ -95,6 +120,7 @@ import Observation
 }
 
 extension Hajime where Definition: Resident {
+    /// True from successful startup until stopping begins, including ongoing background work.
     public var isReady: Bool { if case .ready = state { true } else { false } }
     static func mapState(_ phase: Phase) -> ResidentState {
         switch phase {

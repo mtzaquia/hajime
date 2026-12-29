@@ -35,13 +35,13 @@ struct BootLabTests {
         lab.openAccount()
         await wait { !lab.isRunning }
         #expect(!lab.showAccount)
-        let firstRun = lab.measurements.first?.runID
+        let firstRun = lab.measurements.first?.execution.id
         #expect(firstRun != nil)
         lab.failFlags = true
         lab.run()
         await wait { lab.hasFailed }
-        #expect(Set(lab.measurements.map(\.runID)).count == 1)
-        #expect(lab.measurements.first?.runID != firstRun)
+        #expect(Set(lab.measurements.map(\.execution.id)).count == 1)
+        #expect(lab.measurements.first?.execution.id != firstRun)
         #expect(lab.access.isLocked && !lab.showAccount)
         lab.access.setLocked(false)
         lab.failFlags = false

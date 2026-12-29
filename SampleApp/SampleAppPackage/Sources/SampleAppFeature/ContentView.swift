@@ -127,7 +127,7 @@ public struct ContentView: View {
                 ContentUnavailableView(
                     "No execution yet",
                     systemImage: "point.3.connected.trianglepath.dotted",
-                    description: Text("Run the plan to populate its deterministic trace.")
+                    description: Text("Start boot to populate its deterministic trace.")
                 )
                 .frame(minHeight: 150)
             } else {
@@ -170,7 +170,7 @@ public struct ContentView: View {
                 ContentUnavailableView(
                     "No measurements yet",
                     systemImage: "gauge.with.dots.needle.50percent",
-                    description: Text("Run the plan to measure its orchestration boundaries.")
+                    description: Text("Start boot to measure its orchestration boundaries.")
                 )
                 .frame(minHeight: 120)
             } else {
@@ -210,8 +210,12 @@ public struct ContentView: View {
     }
 }
 
-private extension Hajime.Resident {
-    static let appLaunch = Self("app-launch")
+struct Application: Resident {}
+
+private struct Unlock: Ephemeral {
+    var steps: Steps<Void, Void> {
+        Awaiting { _ in Step("dismiss") {} }
+    }
 }
 
 private struct OpenAccount: Sendable {}
@@ -219,26 +223,24 @@ private struct OpenAccount: Sendable {}
 @Observable
 @MainActor
 final class AccountAccess {
-    private var gate: Hajime.Ephemeral<Void>?
-    let application: Hajime.Cycle
+    private var gate: Hajime<Unlock>?
+    let application: Hajime<Application>
     var isLocked: Bool { gate != nil }
 
     init(instrumentation: Instrumentation) {
-        application = Hajime.start("app", instrumentation: instrumentation)
+        application = Hajime.start(Application(), instrumentation: instrumentation)
     }
 
-    var unlocked: Step {
-        Step("unlock") { @MainActor in
-            while let gate = self.gate { try await gate.value }
-        }
+    func waitForUnlock() async throws {
+        while let gate { try await gate.value }
     }
 
     func setLocked(_ locked: Bool) {
         if locked {
             guard gate == nil else { return }
-            gate = application.spawn(.ephemeral("unlock"))
+            gate = application.spawn(Unlock())
         } else {
-            gate?.finish()
+            gate?.resume(with: ())
             gate = nil
         }
     }
@@ -289,11 +291,8 @@ final class BootLab {
     private var startedAt: ContinuousClock.Instant?
     private var runTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
-    private var services: Hajime.Cycle?
+    private var services: Hajime<Services>?
     private var launchNumber = 0
-    // Old background intervals may end after the next launch has cleared the lab.
-    nonisolated private static let measuringLaunch = TaskLocal<UUID?>(wrappedValue: nil)
-    private var launchID: UUID?
     @ObservationIgnored lazy var access = makeAccess()
     private var resetTask: Task<Void, Never>?
     var showAccount = false
@@ -301,11 +300,10 @@ final class BootLab {
     var failFlags = false
     private enum DemoError: Error { case flagsUnavailable }
 
-    init() {
-        Hajime.debug = .trace
+    var isRunning: Bool {
+        if case .initializing = services?.state { return true }
+        return resetTask != nil
     }
-
-    var isRunning: Bool { resetTask != nil || services?.state == .initializing }
 
     var hasFailed: Bool {
         if case .failed = services?.state { return true }
@@ -333,16 +331,16 @@ final class BootLab {
         access.application.send(OpenAccount())
     }
 
-    private func navigate() {
-        guard let services else { return }
-        services.submit("account-link", policy: .replace) {
-            access.unlocked
-            Step("open-account") { @MainActor [weak self, weak services] in
+    private struct Navigate: Ephemeral, Swappable {
+        weak var lab: BootLab?
+
+        var steps: Steps<Void> {
+            Step("unlock") { @MainActor in if let lab { try await lab.access.waitForUnlock() } }
+            Step("open-account") { @MainActor in
                 try Task.checkCancellation()
-                guard let self, let services, self.services === services,
-                      services.isReady, !access.isLocked else { throw CancellationError() }
-                showAccount = true
-                append("Account opened", kind: .completed)
+                guard let lab, !lab.access.isLocked else { throw CancellationError() }
+                lab.showAccount = true
+                lab.append("Account opened", kind: .completed)
             }
         }
     }
@@ -354,8 +352,7 @@ final class BootLab {
         startedAt = .now
         launchNumber += 1
         append("Attempt \(launchNumber)", kind: .plan)
-        launchID = UUID()
-        let current = Self.measuringLaunch.withValue(launchID) { startServices() }
+        let current = access.application.spawn(Services(lab: self))
         services = current
         let progress = current.progress
         progressTask = Task { [weak self] in
@@ -370,7 +367,7 @@ final class BootLab {
                 guard !Task.isCancelled, self?.services === current else { return }
                 self?.append("App ready", kind: .plan)
             } catch {
-                guard !Task.isCancelled, self?.services === current, !Hajime.isCancellation(error) else { return }
+                guard !Task.isCancelled, self?.services === current, !CancellationReason.isCancellation(error) else { return }
                 let flagsUnavailable = error as? DemoError == .flagsUnavailable
                 self?.append(flagsUnavailable ? "Feature flags unavailable" : "Initialization failed", kind: .failure)
             }
@@ -399,7 +396,6 @@ final class BootLab {
         hasRun = false
         events = []
         measurements = []
-        launchID = nil
         startedAt = nil
 
         for id in StepID.allCases {
@@ -409,16 +405,17 @@ final class BootLab {
 
     private func makeAccess() -> AccountAccess {
         AccountAccess(instrumentation: .measurements { [weak self] measurement in
-            guard measurement.name == "app-launch", let id = Self.measuringLaunch.get() else { return }
             Task { @MainActor [weak self] in
-                guard let self, launchID == id else { return }
+                guard let self, services?.info.id == measurement.execution.id else { return }
                 record(measurement)
             }
         })
     }
 
-    private func startServices() -> Hajime.Cycle {
-        access.application.spawn(.appLaunch, policy: .replace) { _ in
+    private struct Services: Resident, Swappable {
+        weak var lab: BootLab?
+
+        var steps: Startup {
             Step("configure-foundation") {
                 try await Task.sleep(for: .milliseconds(600))
             }
@@ -427,11 +424,11 @@ final class BootLab {
                 Step("restore-session") {
                     try await Task.sleep(for: .milliseconds(1_200))
                 }
-                .when { @MainActor [weak self] in self?.restoreSession == true }
+                .when { @MainActor in lab?.restoreSession == true }
 
-                Step("load-feature-flags") { @MainActor [weak self] in
+                Step("load-feature-flags") { @MainActor in
                     try await Task.sleep(for: .milliseconds(800))
-                    if self?.failFlags == true { throw DemoError.flagsUnavailable }
+                    if lab?.failFlags == true { throw DemoError.flagsUnavailable }
                 }
             }
 
@@ -444,15 +441,18 @@ final class BootLab {
             Step("prepare-routing") {
                 try await Task.sleep(for: .milliseconds(500))
             }
-        } events: {
-            .on(OpenAccount.self) { [weak self] _ in
-                self?.navigate()
-                return .handled
+        }
+
+        var events: Events {
+            .on(OpenAccount.self) { _ in
+                .handled { @MainActor services in
+                    services.spawn(Navigate(lab: lab))
+                }
             }
         }
     }
 
-    private func record(_ progress: BootProgress) {
+    private func record(_ progress: StepProgress) {
         guard hasRun,
               let id = StepID(rawValue: progress.name)
         else { return }
@@ -494,7 +494,7 @@ final class BootLab {
 
     private func record(_ measurement: Instrumentation.Measurement) {
         measurements.append(measurement)
-        measurements.sort { $0.startOffset < $1.startOffset }
+        measurements.sort { $0.interval.startOffset < $1.interval.startOffset }
     }
 
     private func append(_ message: String, kind: LabEvent.Kind) {
@@ -512,35 +512,21 @@ final class BootLab {
 private extension Instrumentation.Measurement {
     var scopeTitle: String {
         switch scope {
-        case .bootstrap: "Complete boot"
-        case .plan: "Complete plan"
-        case .scheduling: "Scheduling"
+        case .startup: "Complete boot"
+        case .execution: "Execution"
         case .step(let name, _): name
-        case .operation(let step): "\(step) operation"
-        case .parallel: "Parallel group"
-        case .background(let names): "\(names.joined(separator: ", ")) background"
-        case .readinessBudget(let names): "\(names.joined(separator: ", ")) readiness budget"
+        case .request(let name): name
+        case .awaiting: "Waiting for callback"
+        case .readinessBudget: "Readiness budget"
+        case .teardown: "Teardown"
         }
     }
 
     var scopeDetail: String {
         switch scope {
-        case .bootstrap:
-            "\(stepNames.count) startup steps"
-        case .plan:
-            "all steps"
-        case .scheduling:
-            "request to execution"
-        case .step(_, let priority):
-            "complete step · priority \(priority.sampleDescription)"
-        case .operation:
-            "step closure only"
-        case .parallel:
-            "all children"
-        case .background:
-            "full group duration"
-        case .readinessBudget:
-            "blocking until completion or configured budget"
+        case .step(_, let priority): "step · priority \(priority.sampleDescription)"
+        case .readinessBudget: "time before startup can continue"
+        default: execution.name
         }
     }
 

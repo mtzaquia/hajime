@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Define resident and ephemeral lifecycles as Swift types. A typed Hajime execution owns its children, readiness, progress and teardown.
+- Replace children by type or stable ID with `Swappable`. Use direct lookup or wait through replacement.
+- Route typed events after initial registration and delegate asynchronous capabilities with requests.
+- Resume live and restored operations through one typed `Awaiting` continuation.
+- Observe a fixed outcome during teardown and terminal state after cleanup. Trace executions and their parent IDs.
+- Remove standalone plans, submissions, string policies, attempt counts and the separate failure snapshot. See the [migration guide](docs/migration.md).
+
 ## 2.0.0-beta.10
 
 Hajime 2 lets one app or feature coordinate startup, route events and own work that spans an external callback.
