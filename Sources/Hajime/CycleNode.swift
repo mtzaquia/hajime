@@ -1,0 +1,130 @@
+import Foundation
+import Observation
+
+/// A key is always local to the immediate parent. Capture it once during registration.
+struct Key: Hashable {
+    let type: ObjectIdentifier
+    let id: AnyHashable
+    init<C: Swappable>(_ type: C.Type, _ id: C.ID) {
+        self.type = ObjectIdentifier(type)
+        self.id = AnyHashable(id)
+    }
+}
+
+extension Swappable {
+    fileprivate var key: Key { Key(Self.self, id) }
+}
+
+enum Phase {
+    case initializing, running, awaiting, ready
+    case stopping(Outcome), ended(Outcome)
+
+    var outcome: Outcome? {
+        switch self {
+        case .stopping(let outcome), .ended(let outcome): outcome
+        default: nil
+        }
+    }
+    var isTerminal: Bool { if case .ended = self { true } else { false } }
+}
+
+// Publish after committing the change. A synchronous observer can immediately
+// stop or replace the execution, including from its own state callback.
+@MainActor @Observable final class Revision {
+    private(set) var value: UInt = 0
+    func publish() {
+        let next = value &+ 1
+        value = next
+    }
+}
+
+@MainActor final class CycleNode {
+    struct Child {
+        let node: CycleNode
+        let handle: any Sendable
+    }
+
+    let id = UUID()
+    let key: Key?
+    weak var parent: CycleNode?
+    private(set) var children: [Child] = []
+    private let membership = Revision()
+    private let status = Revision()
+    private var cleanup: (@Sendable (Outcome) async -> Void)?
+    private(set) var phase: Phase
+    private(set) var teardown: Task<Void,Never>?
+    var predecessor: Task<Void,Never>?
+
+    init<C: Cycle>(_ definition: C, resident: Bool, parent: CycleNode? = nil) {
+        self.parent = parent
+        key = (definition as? any Swappable)?.key
+        phase = resident ? .initializing : .running
+        cleanup = { await definition.onStop($0) }
+    }
+
+    var observedPhase: Phase {
+        _ = status.value
+        return phase
+    }
+
+    var closed: Bool { phase.outcome != nil }
+    var containsCaller: Bool {
+        guard let caller = ExecutionOwner.current else { return false }
+        return caller.id == id || children.contains { $0.node.containsCaller }
+    }
+
+    func active(_ key: Key) -> Child? {
+        _ = membership.value
+        guard !closed else { return nil }
+        return children.last { $0.node.key == key && !$0.node.closed }
+    }
+
+    func install(_ child: CycleNode, handle: any Sendable) {
+        guard !closed else {
+            child.cleanup = nil
+            child.phase = .ended(.cancelled(.parentStopped))
+            return
+        }
+        let old = child.key.flatMap { key in children.last { $0.node.key == key }?.node }
+        children.append(Child(node: child, handle: handle))
+        var pending: [CycleNode] = []
+        old?.detach(.cancelled(.replaced), pending: &pending)
+        child.predecessor = old?.teardown ?? predecessor
+        // Publish only after the join chain is complete.
+        pending.forEach { $0.notifyStop() }
+        membership.publish()
+    }
+
+    func close(_ outcome: Outcome) {
+        var pending: [CycleNode] = []
+        detach(outcome, pending: &pending)
+        pending.forEach { $0.notifyStop() }
+    }
+
+    private func detach(_ outcome: Outcome, pending: inout [CycleNode]) {
+        guard !closed else { return }
+        phase = .stopping(outcome)
+        let descendants = children
+        teardown = Task {
+            await predecessor?.value
+            for child in descendants { await child.node.teardown?.value }
+            if let cleanup {
+                self.cleanup = nil
+                await ExecutionOwner(id).run { await cleanup(outcome) }
+            }
+            phase = .ended(outcome)
+            parent?.children.removeAll { $0.node === self }
+            teardown = nil
+            status.publish()
+        }
+        pending.append(self)
+        for child in descendants {
+            child.node.detach(.cancelled(.parentStopped), pending: &pending)
+        }
+    }
+
+    private func notifyStop() {
+        status.publish()
+        parent?.membership.publish()
+    }
+}

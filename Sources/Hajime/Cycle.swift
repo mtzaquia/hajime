@@ -1,0 +1,96 @@
+import Foundation
+import Observation
+
+/// One execution of a definition. Keep the root alive until shutdown.
+@MainActor public final class Hajime<Definition: Cycle>: Observable {
+    public nonisolated let definition: Definition
+    let node: CycleNode
+    private let root: Bool
+
+    init(_ definition: Definition, node: CycleNode, root: Bool = false) {
+        self.definition = definition
+        self.node = node
+        self.root = root
+    }
+
+    // Swift 6.3 can crash optimizing the isolated generic deinitializer.
+    @_optimize(none)
+    isolated deinit {
+        if root { node.close(.cancelled(.explicit)) }
+    }
+
+    /// Register a root immediately. Initialization can still be running when this returns.
+    public static func start(_ definition: Definition) -> Hajime<Definition> where Definition: Resident {
+        let node = CycleNode(definition, resident: true)
+        return Hajime(definition, node: node, root: true)
+    }
+
+    /// Register a new child. A matching swappable predecessor is stopped and joined
+    /// before the new work begins. Registration does not wait for readiness.
+    @discardableResult
+    public func spawn<C: Resident>(_ definition: C) -> Hajime<C> {
+        register(definition, resident: true)
+    }
+
+    /// Start finite work. Await the returned execution's value to observe completion.
+    @discardableResult
+    public func spawn<C: Ephemeral, T, each A>(_ definition: C) -> Hajime<C>
+    where C.Body == StepsBody<C,T,repeat each A> {
+        register(definition, resident: false)
+    }
+
+    private func register<C: Cycle>(_ definition: C, resident: Bool) -> Hajime<C> {
+        let child = CycleNode(definition, resident: resident, parent: node)
+        let handle = Hajime<C>(definition, node: child)
+        node.install(child, handle: handle)
+        return handle
+    }
+
+    /// The active direct child with this definition type, including initialization.
+    public subscript<C: Swappable>(_ type: C.Type) -> Hajime<C>? where C.ID == ByType {
+        self[type, id: ByType()]
+    }
+
+    /// The active direct child matching this business identity.
+    public subscript<C: Swappable>(_ type: C.Type, id id: C.ID) -> Hajime<C>? {
+        node.active(Key(type, id))?.handle as? Hajime<C>
+    }
+
+    /// Fixed when teardown begins.
+    public var outcome: Outcome? { node.observedPhase.outcome }
+    /// True only after work and cleanup have returned.
+    public var isTerminal: Bool { node.observedPhase.isTerminal }
+
+    /// Cancel this subtree and join it. From within the subtree, only request a stop.
+    public func stop() async {
+        let member = node.containsCaller
+        node.close(.cancelled(.explicit))
+        if !member { await node.teardown?.value }
+    }
+}
+
+extension Hajime where Definition: Resident {
+    public var isReady: Bool { if case .ready = state { true } else { false } }
+    public var state: ResidentState {
+        switch node.observedPhase {
+        case .ready: .ready
+        case .stopping(let outcome): .stopping(outcome)
+        case .ended(.failed(let failure)): .failed(failure)
+        case .ended(.cancelled(let reason)): .cancelled(reason)
+        default: .initializing
+        }
+    }
+}
+
+extension Hajime where Definition: Ephemeral {
+    public var state: EphemeralState {
+        switch node.observedPhase {
+        case .awaiting: .awaiting
+        case .stopping(let outcome): .stopping(outcome)
+        case .ended(.finished): .finished
+        case .ended(.failed(let failure)): .failed(failure)
+        case .ended(.cancelled(let reason)): .cancelled(reason)
+        default: .running
+        }
+    }
+}

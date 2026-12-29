@@ -74,7 +74,7 @@ extension Ephemeral {
 
 /// A single implicit identity per definition type and direct parent.
 public struct ByType: Hashable, Sendable {
-    fileprivate init() {}
+    init() {}
 }
 
 /// Opt into replacement. If supplied, `id` must stay stable for the entire
@@ -83,13 +83,4 @@ public protocol Swappable: Cycle, Identifiable where ID: Sendable {}
 
 extension Swappable {
     public var id: ByType { ByType() }
-}
-
-/// One execution of a definition. A new spawn always creates a new execution.
-@MainActor public final class Hajime<Definition: Cycle> {
-    public nonisolated let definition: Definition
-
-    init(_ definition: Definition) {
-        self.definition = definition
-    }
 }
