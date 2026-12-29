@@ -60,19 +60,44 @@ definition. The executable example also gates access before completion.
    through `.on` and pass them to analytics.
 4. Forward the return URL to the root. The session validates the return and claims the
    transaction. Check scheme, destination, user binding, correlation, expiry and cancellation.
-5. Call `session.resume(link, with: authorization)`. The first answer wins, even if opening
-   hasn't returned yet. A matching live execution keeps its original definition. A missing
-   execution starts directly at the continuation with the supplied dependencies.
+5. Call `session.resume(link, with: authorization)`. A matching live execution keeps its
+   original definition. A missing execution starts directly at the continuation with
+   the supplied dependencies.
 6. Ask for access inside the continuation before updating the account. Both paths execute
    the same steps. The continuation gets a typed answer, with no persisted Swift task.
 
-A live duplicate, stopping child or closed parent returns nil. Once the child has been
-removed, Hajime cannot distinguish an old answer from a cold return. The application
-must durably prevent replay and invalidate cancelled attempts. Design claims and backend
-writes to recover from interruption. A process kill does not guarantee cleanup.
+## Handle early and duplicate callbacks
 
-An independent ephemeral can also receive `execution.resume(with: answer)` directly.
-The Bool indicates acceptance. Parent-side restoration needs a swappable identity.
+**Each execution accepts at most one answer.** If the callback has the execution
+handle, call `work.resume(with: authorization)` directly on every matching return.
+Hajime makes the check and acceptance atomic, even when callbacks race. You can
+discard the result or use it to run a side effect only for the accepted answer.
+
+```swift
+@MainActor
+func receiveAuthorization(_ authorization: Authorization, for work: Execution<LinkAccount>) {
+    guard work.resume(with: authorization) else { return }
+    print("Authorization accepted")
+}
+```
+
+Avoid a separate flag or a check for `.awaiting`. An answer can arrive while the
+bank app is still opening. Hajime buffers it until execution reaches `Awaiting`.
+Earlier steps can still fail. Use `try await work.value` to observe completion.
+
+| State of the matching execution | `work.resume(with:)` | `session.resume(_:with:)` |
+| --- | --- | --- |
+| Preparing or waiting, no answer yet | `true` | Existing execution |
+| Answer already accepted, including during completion | `false` | `nil` |
+| Stopping | `false` | `nil` |
+| Removed after teardown, no replacement | `false` on the old handle | Restored execution if the parent is open |
+
+**Use parent-side resumption only after validating and claiming the transaction.**
+It looks up the current swappable child by type and ID. A closed parent returns
+`nil`. An open parent can restore a missing child, so retrying a rejected direct
+callback through the parent could start the work again. Persist claims and
+invalidate cancelled attempts to prevent replay across executions. A process
+kill does not guarantee cleanup.
 
 ## Other integrations
 

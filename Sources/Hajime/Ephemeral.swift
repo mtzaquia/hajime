@@ -55,7 +55,15 @@
 }
 
 extension Execution where Definition: Ephemeral {
-    /// Offer an answer to exactly this execution. Earlier work must still succeed.
+    /// Offer an answer to exactly this execution, even before it reaches `Awaiting`.
+    ///
+    /// Hajime atomically accepts at most one answer and buffers an early answer.
+    /// Call this directly for each matching callback, without checking `.awaiting`
+    /// or keeping a separate flag. Earlier work must still succeed. Await `value`
+    /// to observe the result.
+    ///
+    /// - Returns: `true` if this call reserved the answer. Duplicate or competing
+    ///   calls after acceptance, and calls during or after teardown, return `false`.
     @discardableResult
     public func resume<T, A: Sendable>(with answer: A) -> Bool
     where Definition.Body == StepsBody<Definition, T, A> {
@@ -66,9 +74,12 @@ extension Execution where Definition: Ephemeral {
 extension Execution {
     /// Continue a direct child or restore it at its suspension point.
     ///
-    /// The current definition wins on a live match. Returns nil for a duplicate,
-    /// a stopping child or a closed parent. After teardown, a missing child is
-    /// restorable again. Validate and claim the transaction in app storage first.
+    /// A matching child keeps its original definition and accepts at most one
+    /// answer, including early answers. After teardown, a missing child can be
+    /// restored again. Validate and claim the transaction in app storage first.
+    ///
+    /// - Returns: The execution that accepted the answer, or `nil` for a duplicate,
+    ///   a stopping child or a closed parent.
     @discardableResult
     public func resume<C: Ephemeral & Swappable, T, A: Sendable>(
         _ definition: C, with answer: A
