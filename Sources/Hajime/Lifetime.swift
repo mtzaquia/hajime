@@ -78,8 +78,10 @@ public protocol Cycle: Sendable {
     var requests: Requests { get }
     associatedtype State: Sendable
     associatedtype Body: Sendable
-    /// Declare work in order. The nested continuation is built when an answer arrives.
-    @Builder<Self, Body> var steps: Body { get }
+    /// Hajime reads this property on the main actor when registering the execution.
+    /// A builder `if` chooses declarations before their steps run. Use `.when` to
+    /// read state changed by earlier steps. Each operation keeps its own isolation.
+    @MainActor @Builder<Self, Body> var steps: Body { get }
     /// Runs once after descendants and work return, before terminal publication.
     func onStop(_ outcome: Outcome) async
 }
@@ -97,7 +99,7 @@ public protocol Resident: Cycle where State == ResidentState, Body == StartupBod
 
 extension Resident {
     public typealias Startup = StartupBody<Self>
-    public var steps: Startup { Startup(nodes: []) }
+    @MainActor public var steps: Startup { Startup(nodes: []) }
 }
 
 /// Finite work ending in the result of its last step.

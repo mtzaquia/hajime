@@ -63,10 +63,11 @@ public struct Background<Owner: Resident>: Sendable {
 public struct Awaiting<Owner: Cycle, Answer: Sendable, Output: Sendable>: Sendable {
     let node: Instruction
     /// Infer the answer from the second argument of the ephemeral's Steps type.
-    /// This continuation is built once, when execution reaches an accepted answer.
+    /// Hajime builds the continuation once on the main actor when execution
+    /// reaches this boundary with an accepted answer. Its steps retain their isolation.
     public init(
         @Builder<Owner, StepsBody<Owner, Output>>
-        _ content: @escaping @Sendable (Answer) -> StepsBody<Owner, Output>
+        _ content: @escaping @MainActor @Sendable (Answer) -> StepsBody<Owner, Output>
     ) {
         node = .awaiting { content($0 as! Answer).nodes }
     }

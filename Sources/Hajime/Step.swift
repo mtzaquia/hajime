@@ -49,7 +49,11 @@ public struct Step<Context: Sendable, Output: Sendable>: Sendable {
         self.operation = { _ in try await operation() }
     }
 
-    /// Evaluate at execution time. A required result can never be skipped.
+    /// Evaluate the condition when execution reaches this step.
+    ///
+    /// Read mutable state inside the closure to see changes from earlier steps.
+    /// A false condition reports `.skipped` and skips remaining conditions and
+    /// the operation. Only steps that return `Void` support this modifier.
     public func when(
         _ condition: @escaping @isolated(any) @Sendable () async -> Bool
     ) -> Self where Output == Void {
@@ -79,5 +83,5 @@ enum Instruction: Sendable {
     case step(Operation)
     case parallel([Instruction])
     case background(Duration, [Instruction])
-    case awaiting(@Sendable (any Sendable) -> [Instruction])
+    case awaiting(@MainActor @Sendable (any Sendable) -> [Instruction])
 }

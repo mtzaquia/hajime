@@ -21,7 +21,9 @@ covers earlier betas and 1.1.
 
 If you tried the unreleased lifecycle API, replace explicit `Hajime<Session>`
 annotations with `Execution<Session>`. Keep `Hajime.start(...)` and inferred
-`spawn` calls unchanged.
+`spawn` calls unchanged. Hajime now reads `steps` and builds `Awaiting`
+continuations on the main actor. If a helper reads `steps` through the `Cycle`
+protocol, mark the helper `@MainActor` or use `await` from another actor.
 
 Update each owner before moving its children. Keep the root alive. A new spawn
 always means a new execution. Readiness and outputs throw original failures.

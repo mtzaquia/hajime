@@ -1,6 +1,51 @@
 import Hajime
 import Testing
 
+private struct Receipt: Sendable { let id: String }
+private enum PaymentReturn: Sendable {
+    case authorized
+    case captured(receiptID: String)
+}
+
+private struct Checkout: Ephemeral, Swappable {
+    let id: String
+    let fetchReceipt: @Sendable (String) async throws -> Receipt
+    let capture: @Sendable (String) async throws -> Receipt
+
+    var steps: Steps<Receipt, PaymentReturn> {
+        Awaiting { reply in
+            if case .captured(let receiptID) = reply {
+                Step("fetch-receipt") { try await fetchReceipt(receiptID) }
+            } else {
+                Step("capture") { try await capture(id) }
+            }
+        }
+    }
+}
+
+@Test @MainActor func capturedPaymentOnlyFetchesItsReceipt() async throws {
+    let app = Hajime.start(Root())
+    func checkout(_ id: String) -> Checkout {
+        Checkout(
+            id: id,
+            fetchReceipt: { Receipt(id: $0) },
+            capture: { transaction in
+                #expect(transaction == "first")
+                return Receipt(id: "new")
+            }
+        )
+    }
+    let live = app.spawn(checkout("first"))
+    #expect(live.resume(with: .authorized))
+    #expect(try await live.value.id == "new")
+    let restored = try #require(app.resume(checkout("second"), with: .captured(receiptID: "existing")))
+    #expect(try await restored.value.id == "existing")
+    var names: [String] = []
+    for await step in restored.progress { names.append(step.name) }
+    #expect(names == ["fetch-receipt"])
+    await app.stop()
+}
+
 private struct Answer: Sendable { let code: Int }
 private struct Payment: Ephemeral, Swappable {
     let id: Int

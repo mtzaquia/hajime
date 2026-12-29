@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Define resident and ephemeral lifecycles as Swift types. `Hajime.start` returns an `Execution<Definition>` that owns its children, readiness, progress and teardown.
+- Build `steps` and lazy `Awaiting` continuations on the main actor. Step bodies and `.when` conditions keep their own isolation.
 - Keep `Hajime.debug` for process-wide debug logging. Match logs to measurements by execution ID.
 - Replace children by type or stable ID with `Swappable`. Use direct lookup or wait through replacement.
 - Route typed events after initial registration and delegate asynchronous capabilities with requests.

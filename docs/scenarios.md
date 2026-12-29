@@ -105,6 +105,7 @@ kill does not guarantee cleanup.
   Intercept its return inside that ephemeral and resume the exact handle. This lets
   it finish even when ordinary app delivery is waiting for initialization.
 - **Payments.** Use the transaction ID for independent concurrent payments.
+  [Choose a final step](plans.md#choose-a-final-step-from-a-callback) from the verified payment status.
   See [duplicate, early and cold returns](../Tests/HajimeConsumerTests/RestorationTests.swift).
 - **Push registration.** Keep token availability in a long-lived provider. A transient
   registration failure leaves availability pending. Answer on success and cache the latest

@@ -73,6 +73,10 @@ func demo() async throws {
 Use `ready()` to wait for startup or `value` to wait for completion and cleanup.
 In a real app, retain the root at your application or scene boundary.
 
+Hajime builds `steps` on the main actor. Each operation keeps its own isolation.
+Use [`.when`](docs/plans.md#choose-when-to-evaluate-a-condition) for conditions
+that depend on earlier steps, such as whether session restoration succeeded.
+
 New children are independent by default. A `Swappable` child replaces the previous execution
 of its type under the same parent. Supply a stable `id` when multiple identities can coexist.
 Keep that ID immutable even for class definitions. Lookup with `app[Session.self]` returns

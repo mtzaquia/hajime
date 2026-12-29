@@ -30,11 +30,78 @@ private struct Link: Ephemeral, Swappable {
     }
 }
 
-@Test func declarationsInferAnswerAndOwner() {
+@Test @MainActor func declarationsInferAnswerAndOwner() {
     let _: ByType = Boot().id
     let _: Int = Link(id: 1).id
     _ = Boot().steps
     _ = Link(id: 2).steps
+}
+
+@MainActor private final class Account {
+    var signedIn = false
+    var loadedProfile = false
+}
+
+private struct Restore: Resident {
+    let account: Account
+
+    var steps: Startup {
+        Step("restore") { @MainActor in account.signedIn = true }
+        Parallel {
+            if account.signedIn {
+                Step("already-signed-in") { _ = Issue.record("Unexpected declaration") }
+            }
+            Step("profile") { @MainActor in account.loadedProfile = true }
+                .when { @MainActor in account.signedIn }
+            Step("guest") { _ = Issue.record("Expected a restored account") }
+                .when { @MainActor in !account.signedIn }
+        }
+    }
+}
+
+@Test @MainActor func builderReadsAtRegistrationAndWhenReadsAtExecution() async throws {
+    let account = Account()
+    let app = Hajime.start(Restore(account: account))
+    #expect(app.stepCount == 3)
+    try await app.ready()
+    #expect(account.loadedProfile)
+    await app.stop()
+    var skipped: [String] = []
+    for await step in app.progress {
+        if case .skipped = step.phase { skipped.append(step.name) }
+    }
+    #expect(skipped == ["guest"])
+}
+
+private struct Confirm: Ephemeral, Swappable {
+    let account: Account
+
+    var steps: Steps<Int, Int> {
+        Step("prepare") { @MainActor in account.signedIn = true }
+        Awaiting { answer in
+            if account.signedIn {
+                Step("confirm") {
+                    let isolation = #isolation
+                    #expect(isolation == nil)
+                    return answer
+                }
+            } else {
+                Step("guest") { 0 }
+            }
+        }
+    }
+}
+
+@Test @MainActor func continuationReadsCurrentStateAndKeepsOperationIsolation() async throws {
+    let app = Hajime.start(Root())
+    let account = Account()
+    let live = app.spawn(Confirm(account: account))
+    #expect(live.resume(with: 7))
+    #expect(try await live.value == 7)
+
+    let restored = try #require(app.resume(Confirm(account: Account()), with: 8))
+    #expect(try await restored.value == 0)
+    await app.stop()
 }
 
 @Test @MainActor func executionIsThePublicTypeForEveryLifetime() async throws {

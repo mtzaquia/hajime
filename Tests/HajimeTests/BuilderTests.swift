@@ -2,7 +2,7 @@ import Testing
 
 @testable import Hajime
 
-@Test func continuationIsLazy() {
+@Test @MainActor func continuationIsLazy() {
     struct Link: Ephemeral {
         var steps: Steps<Int, Int> {
             Awaiting { answer in
