@@ -30,16 +30,16 @@ extension CycleNode {
     /// once registration closes, including work released from startup.
     @discardableResult
     func launch(
-        priority: TaskPriority? = nil,
+        priority: TaskPriority? = nil, onRejection: (@MainActor () -> Void)? = nil,
         _ body: @escaping @MainActor @Sendable () async -> Void
     ) -> Task<Void, Never>? {
-        guard !closed else { return nil }
+        guard !closed else { onRejection?(); return nil }
         let token = UUID()
         let prior = predecessor
         let task = Task(priority: priority) {
             defer { jobs[token] = nil }
             await prior?.value
-            guard !closed, !Task.isCancelled else { return }
+            guard !closed, !Task.isCancelled else { onRejection?(); return }
             predecessor = nil
             await body()
         }

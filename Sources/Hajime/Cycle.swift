@@ -38,6 +38,7 @@ import Observation
         // cannot keep the external root token alive.
         let root = Hajime(definition, node: node, root: true, map: mapState)
         let owner = Hajime(definition, node: node, updates: root.updates, map: mapState)
+        owner.configure()
         node.start(definition.steps.nodes, owner: owner)
         return root
     }
@@ -63,6 +64,7 @@ import Observation
     private func register<C: Cycle>(_ definition: C, resident: Bool, map: @escaping (Phase) -> C.State) -> Hajime<C> {
         let child = CycleNode(definition, resident: resident, parent: node)
         let handle = Hajime<C>(definition, node: child, map: map)
+        if !node.closed { handle.configure() }
         node.install(child, handle: handle)
         return handle
     }

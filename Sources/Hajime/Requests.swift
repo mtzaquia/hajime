@@ -1,0 +1,192 @@
+import Foundation
+import os
+
+/// An application capability with a single typed answer.
+public protocol Request: Sendable {
+    associatedtype Answer: Sendable = Void
+}
+
+/// No handler was registered, or a handler released its last responder without answering.
+public enum RequestError: Error, Equatable { case unhandled, abandoned }
+
+/// A responder can escape to an SDK callback. Only the first answer is accepted.
+public final class PendingRequest<Input: Request>: Sendable {
+    public let input: Input
+    private let channel: RequestChannel<Input.Answer>
+
+    fileprivate init(_ input: Input, _ channel: RequestChannel<Input.Answer>) {
+        self.input = input
+        self.channel = channel
+    }
+
+    deinit { channel.send(.failure(RequestError.abandoned)) }
+
+    @discardableResult public func finish(with result: Result<Input.Answer, any Error>) -> Bool {
+        channel.send(result)
+    }
+
+    @discardableResult public func finish() -> Bool where Input.Answer == Void {
+        finish(with: .success(()))
+    }
+
+    /// Install one cleanup hook, joined before the caller resumes.
+    public func onStop(_ cleanup: @escaping @isolated(any) @Sendable (Outcome) async -> Void) {
+        channel.register { await cleanup($0) }
+    }
+}
+
+/// Nearest registration wins, even during startup.
+public struct RequestHandlers<C: Cycle>: Sendable {
+    var entries: [ObjectIdentifier: @Sendable (Hajime<C>, any Sendable) async throws -> Void] = [:]
+
+    public static func handle<R: Request>(
+        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
+    ) -> Self { Self().handle(type, body) }
+
+    public static func handle<R: Request>(
+        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (PendingRequest<R>) async throws -> Void
+    ) -> Self { Self().handle(type, body) }
+
+    public func handle<R: Request>(
+        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (PendingRequest<R>) async throws -> Void
+    ) -> Self { handle(type) { _, request in try await body(request) } }
+
+    public func handle<R: Request>(
+        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
+    ) -> Self {
+        var copy = self
+        let key = ObjectIdentifier(type)
+        precondition(entries[key] == nil, "Duplicate request registration")
+        copy.entries[key] = { owner, pending in try await body(owner, pending as! PendingRequest<R>) }
+        return copy
+    }
+}
+
+private final class RequestChannel<Answer: Sendable>: Sendable {
+    typealias Reply = Result<Answer, any Error>
+    enum Signal: Sendable { case answer(Reply), returned, failed(any Error) }
+    typealias Cleanup = @Sendable (Outcome) async -> Void
+    let signals = AsyncStream<Signal>.makeStream()
+    private struct State {
+        var accepted = false
+        var closed: Outcome?
+        var lateCleanup: Task<Void, Never>?
+        var cleanup: Cleanup?
+        var installed = false
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    @discardableResult func send(_ reply: Reply) -> Bool {
+        let accepted = state.withLock {
+            guard !$0.accepted,  $0.closed == nil else { return false }
+            $0.accepted = true
+            return true
+        }
+        if accepted { signals.continuation.yield(.answer(reply)) }
+        return accepted
+    }
+
+    func register(_ cleanup: @escaping Cleanup) {
+        let late: Outcome? = state.withLock {
+            precondition(!$0.installed, "Only one request cleanup is allowed")
+            $0.installed = true
+            if $0.closed == nil { $0.cleanup = cleanup }
+            return $0.closed
+        }
+        // Cancellation may interrupt presentation before the handler has
+        // registered its cleanup. Start it promptly, then join after initiation.
+        if let late {
+            let task = Task { await cleanup(late) }
+            state.withLock { $0.lateCleanup = task }
+        }
+    }
+
+    var lateCleanup: Task<Void, Never>? { state.withLock { $0.lateCleanup } }
+
+    func takeCleanup(_ outcome: Outcome) -> Cleanup? {
+        state.withLock {
+            $0.closed = outcome
+            defer { $0.cleanup = nil }
+            return $0.cleanup
+        }
+    }
+
+    func result() async -> Reply {
+        var answer: Reply?
+        var returned = false
+        for await signal in signals.stream {
+            switch signal {
+            case .answer(let reply): answer = reply
+            case .returned: returned = true
+            case .failed(let error): return .failure(error)
+            }
+            if let answer, returned { return answer }
+        }
+        return .failure(CancellationReason.explicit)
+    }
+}
+
+extension CycleNode {
+    typealias Handler = @Sendable (any Sendable) async throws -> Void
+    func handler(_ key: ObjectIdentifier) -> Handler? {
+        requests[key] ?? parent?.handler(key)
+    }
+}
+
+extension Hajime {
+    /// Delegate to the nearest capability. Timeout withdraws the interaction.
+    public func request<R: Request>(_ input: R, timeout: Duration? = nil) async throws -> R.Answer {
+        guard !node.closed else { throw CancellationReason.parentStopped }
+        guard let handler = node.handler(ObjectIdentifier(R.self)) else { throw RequestError.unhandled }
+        try Task.checkCancellation()
+        if let timeout, timeout <= .zero { throw Timeout() }
+        let channel = RequestChannel<R.Answer>()
+        let owner = ExecutionOwner.current ?? ExecutionOwner(node.id)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                node.launch(onRejection: {
+                    continuation.resume(throwing: self.node.phase.outcome?.error ?? CancellationReason.parentStopped)
+                }) {
+                    let initiation = Task {
+                        do {
+                            try Task.checkCancellation()
+                            try await owner.run { try await handler(PendingRequest(input, channel)) }
+                            channel.signals.continuation.yield(.returned)
+                        } catch { channel.signals.continuation.yield(.failed(error)) }
+                    }
+                    let timer = timeout.map { duration in
+                        Task {
+                            try await Task.sleep(for: duration)
+                            channel.signals.continuation.yield(.failed(Timeout()))
+                        }
+                    }
+                    var reply = await channel.result()
+                    if Task.isCancelled {
+                        reply = .failure(self.node.phase.outcome?.error ?? CancellationReason.explicit)
+                    }
+                    timer?.cancel()
+                    let outcome: Outcome
+                    switch reply {
+                    case .success: outcome = .finished
+                    case .failure(let error):
+                        initiation.cancel()
+                        if let reason = error.operationError as? CancellationReason {
+                            outcome = .cancelled(reason)
+                        } else { outcome = .failed(Failure(error)) }
+                    }
+                    channel.signals.continuation.finish()
+                    let cleanup = channel.takeCleanup(outcome)
+                    let join = Task {
+                        if let cleanup { await owner.run { await cleanup(outcome) } }
+                        await initiation.value
+                        await channel.lateCleanup?.value
+                    }
+                    await join.value
+                    continuation.resume(with: reply)
+                }
+            }
+        } onCancel: {
+            channel.signals.continuation.yield(.failed(CancellationReason.explicit))
+        }
+    }
+}

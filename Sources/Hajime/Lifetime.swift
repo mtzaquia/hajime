@@ -46,6 +46,8 @@ public enum EphemeralState: Sendable {
 
 /// A sendable definition. Each execution owns its own state.
 public protocol Cycle: Sendable {
+    var events: Events { get }
+    var requests: Requests { get }
     associatedtype State: Sendable
     associatedtype Body: Sendable
     @Builder<Self, Body> var steps: Body { get }
@@ -54,6 +56,10 @@ public protocol Cycle: Sendable {
 }
 
 extension Cycle {
+    public typealias Events = EventHandlers<Self>
+    public typealias Requests = RequestHandlers<Self>
+    public var events: Events { .init() }
+    public var requests: Requests { .init() }
     public func onStop(_ outcome: Outcome) async {}
 }
 

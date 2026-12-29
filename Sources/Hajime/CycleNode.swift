@@ -44,6 +44,12 @@ enum Phase {
         let handle: any Sendable
     }
 
+    var requests: [ObjectIdentifier: Handler] = [:]
+    var events: [ObjectIdentifier: EventHandler] = [:]
+    var incoming: [any Sendable] = []
+    var inbox: [Route] = []
+    var routing = false
+    var draining = false
     let waiters = Waiters()
     let progress = ProgressFeed()
     var failures: [Key: any Error] = [:]
@@ -115,6 +121,7 @@ enum Phase {
         }
         publishState?(phase)
         status.publish()
+        if case .ready = next { drainInbox() }
     }
 
     func close(_ outcome: Outcome) {
@@ -167,6 +174,9 @@ enum Phase {
         }
         if resident { waiters.wake(all: true) }
 
+        events.removeAll()
+        requests.removeAll()
+        drainInbox()
         for task in jobs.values { task.cancel() }
         status.publish()
         parent?.membership.publish()

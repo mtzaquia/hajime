@@ -1,0 +1,195 @@
+import Hajime
+import Testing
+
+private struct Ask: Request { typealias Answer = Int }
+private struct Missing: Request {}
+private struct Prompt: Request {}
+
+@MainActor private final class UI {
+    var pending: PendingRequest<Prompt>?
+    var stopped: Outcome?
+}
+
+private struct Host: Resident {
+    let ui: UI
+    var requests: Requests {
+        .handle(Prompt.self) { @MainActor request in
+            ui.pending = request
+            request.onStop { @MainActor outcome in ui.stopped = outcome }
+        }
+        .handle(Ask.self) { _, pending in
+            pending.finish(with: .success(1))
+        }
+    }
+}
+
+@Test @MainActor func nearestRegistrationAndEarlyAnswers() async throws {
+    struct Child: Resident {
+        var requests: Requests {
+            .handle(Ask.self) { pending in
+                #expect(pending.finish(with: .success(2)))
+                #expect(!pending.finish(with: .success(3)))
+            }
+            .handle(Prompt.self) { request in
+                request.finish()
+                throw Problem.offline
+            }
+        }
+    }
+    let app = Hajime.start(Host(ui: UI()))
+    let child = app.spawn(Child())
+    #expect(try await app.request(Ask()) == 1)
+    #expect(try await child.request(Ask()) == 2)
+    await #expect(throws: Problem.offline) { try await child.request(Prompt()) }
+    await #expect(throws: RequestError.unhandled) { try await child.request(Missing()) }
+    await app.stop()
+}
+
+@Test @MainActor func replacedRequesterJoinsDismissalAndRejectsLateReply() async throws {
+    let ui = UI()
+    let app = Hajime.start(Host(ui: ui))
+    let session = app.spawn(Session())
+    let reader = Task { try await session.request(Prompt()) }
+    try await until { ui.pending != nil }
+    app.spawn(Session())
+    await #expect(throws: CancellationReason.replaced) { try await reader.value }
+    guard case .cancelled(.replaced) = ui.stopped else { Issue.record("missing cancellation"); return }
+    #expect(ui.pending?.finish() == false)
+    await app.stop()
+}
+
+@Test @MainActor func abandonedRequestAndTimeout() async throws {
+    struct Abandon: Resident { var requests: Requests { .handle(Prompt.self) { _ in } } }
+    let app = Hajime.start(Abandon())
+    await #expect(throws: RequestError.abandoned) { try await app.request(Prompt(), timeout: .seconds(1)) }
+    let host = app.spawn(Host(ui: UI()))
+    await #expect(throws: Timeout.self) { try await host.request(Prompt(), timeout: .milliseconds(20)) }
+    #expect(host.definition.ui.pending?.finish() == false)
+    await app.stop()
+}
+
+@Test @MainActor func requestCannotWaitOnItsOwnStartup() async throws {
+    struct Start: Resident {
+        var steps: Startup {
+            Step("request") { app in try await app.request(Prompt(), timeout: .seconds(1)) }
+        }
+        var requests: Requests {
+            .handle(Prompt.self) { app, pending in
+                try await app.ready()
+                pending.finish()
+            }
+        }
+    }
+    let app = Hajime.start(Start())
+    await #expect(throws: DependencyCycle.self) { try await app.ready(timeout: .seconds(2)) }
+    await app.stop()
+}
+
+private struct Listener: Resident, Swappable {
+    let log: Log
+    let gate: Gate
+    var steps: Startup { Step("hold") { await gate.wait() } }
+    var events: Events {
+        .on(Int.self) { n in log.entries.append(n); return .handled }
+    }
+}
+
+@Test @MainActor func coldAdmissionAndReentrantFIFO() async throws {
+    struct App: Resident {
+        let gate: Gate
+        let log: Log
+        var steps: Startup {
+            Step("mount") { @MainActor app in app.spawn(Listener(log: log, gate: gate)); return () }
+        }
+    }
+    let log = Log()
+    let gate = Gate()
+    let app = Hajime.start(App(gate: gate, log: log))
+    app.send(1)
+    app.send(2)
+    try await app.ready()
+    #expect(log.entries.isEmpty)
+    app.send(3)
+    await gate.release()
+    try await app.ready(Listener.self)
+    #expect(log.entries == [1,2,3])
+    await app.stop()
+}
+
+@Test @MainActor func activeInterceptionDuringStartupIsNotReplayed() async throws {
+    struct Interceptor: Ephemeral {
+        let log: Log
+        var steps: Steps<Void, Int> { Awaiting { _ in Step("done") {} } }
+        var events: Events {
+            .on(Int.self) { value in
+                log.entries.append(-value)
+                return value == 2 ? .handled : .pass
+            }
+        }
+    }
+    let log = Log()
+    let gate = Gate()
+    let app = Hajime.start(Listener(log: log, gate: gate))
+    app.spawn(Interceptor(log: log))
+    app.send(1)
+    app.send(2)
+    #expect(log.entries == [-1,-2])
+    await gate.release()
+    try await app.ready()
+    #expect(log.entries == [-1,-2,1])
+    await app.stop()
+}
+
+@Test @MainActor func cancellationCanInterruptInitiation() async throws {
+    struct Present: Resident {
+        let gate: Gate
+        let ui: UI
+        var requests: Requests {
+            .handle(Prompt.self) { @MainActor pending in
+                ui.pending = pending
+                pending.onStop { _ in await gate.release() }
+                await gate.wait()
+            }
+        }
+    }
+    let root = Hajime.start(Present(gate: Gate(), ui: UI()))
+    let t = Task { try await root.request(Prompt()) }
+    try await until { root.definition.ui.pending != nil }
+    t.cancel()
+    await #expect(throws: CancellationReason.explicit) { try await t.value }
+    await root.stop()
+}
+
+@Test @MainActor func reentrantSendsAndStableSnapshot() async throws {
+    @MainActor final class Store {
+        var send: ((Int) -> Void)?
+        var events: [Int] = []
+    }
+    struct App: Resident {
+        let store: Store
+        var events: Events {
+            .on(Int.self) { value in
+                store.events.append(value)
+                if value == 1 { store.send?(3) }
+                return .handled
+            }
+        }
+    }
+    let store = Store()
+    let app = Hajime.start(App(store: store))
+    store.send = { [weak app] in app?.send($0) }
+    app.send(1)
+    app.send(2)
+    try await app.ready()
+    #expect(store.events == [1,2,3])
+    let gate = Gate()
+    let log = Log()
+    let listener = app.spawn(Listener(log: log, gate: gate))
+    app.send(4)
+    app.spawn(listener.definition)
+    #expect(store.events.last == 4)
+    await gate.release()
+    try await app.ready(Listener.self)
+    #expect(log.entries.isEmpty)
+    await app.stop()
+}
