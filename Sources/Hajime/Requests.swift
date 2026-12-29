@@ -102,6 +102,10 @@ private final class RequestChannel<Answer: Sendable>: Sendable {
     }
     typealias Cleanup = @Sendable (Outcome) async -> Void
     let signals = AsyncStream<Signal>.makeStream()
+    let owner: ExecutionOwner
+
+    init(owner: ExecutionOwner) { self.owner = owner }
+
     private struct State {
         var accepted = false
         var closed: Outcome?
@@ -121,6 +125,8 @@ private final class RequestChannel<Answer: Sendable>: Sendable {
         return accepted
     }
 
+    var withdrawn: Bool { state.withLock { $0.accepted } }
+
     func withdraw() {
         state.withLock { $0.accepted = true }
     }
@@ -135,7 +141,7 @@ private final class RequestChannel<Answer: Sendable>: Sendable {
         // Cancellation may interrupt presentation before the handler has
         // registered its cleanup. Start it promptly, then join after initiation.
         if let late {
-            let task = Task { await cleanup(late) }
+            let task = Task { [owner] in await owner.run { await cleanup(late) } }
             state.withLock { $0.lateCleanup = task }
         }
     }
@@ -178,10 +184,22 @@ extension Hajime {
         guard !node.closed else { throw CancellationReason.parentStopped }
         guard let handler = node.handler(ObjectIdentifier(R.self)) else { throw RequestError.unhandled }
         try Task.checkCancellation()
-        if let timeout, timeout <= .zero { throw Timeout() }
+        let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
         let span = node.timing.begin(.request(name: String(describing: R.self)))
-        let channel = RequestChannel<R.Answer>()
-        let owner = ExecutionOwner.current ?? ExecutionOwner(node.id)
+        do {
+            // Registration is immediate, but initiation must respect replacement.
+            // A cancelled caller need not join the previous owner's teardown.
+            if node.predecessor != nil, !node.closed {
+                try await node.admission.wait(until: deadline)
+            }
+            if Task.isCancelled { throw CancellationReason.explicit }
+            if let deadline, deadline <= .now { throw Timeout() }
+        } catch {
+            span?.finish(.init(error))
+            throw error.operationError
+        }
+        let owner = ExecutionOwner.request(on: node.id)
+        let channel = RequestChannel<R.Answer>(owner: owner)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 node.launch(
@@ -195,13 +213,21 @@ extension Hajime {
                     let initiation = Task {
                         do {
                             try Task.checkCancellation()
-                            try await owner.run { try await handler(PendingRequest(input, channel)) }
+                            try await owner.run {
+                                if let deadline, deadline <= .now { throw Timeout() }
+                                guard !channel.withdrawn else { throw CancellationReason.explicit }
+                                try await handler(PendingRequest(input, channel))
+                            }
                             channel.signals.continuation.yield(.returned)
-                        } catch { channel.signals.continuation.yield(.failed(error)) }
+                        } catch {
+                            channel.withdraw()
+                            channel.signals.continuation.yield(.failed(error))
+                        }
                     }
-                    let timer = timeout.map { duration in
+                    let timer = deadline.map { limit in
                         Task {
-                            try await Task.sleep(for: duration)
+                            try await Task.sleep(until: limit, clock: .continuous)
+                            channel.withdraw()
                             channel.signals.continuation.yield(.failed(Timeout()))
                         }
                     }

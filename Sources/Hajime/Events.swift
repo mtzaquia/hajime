@@ -152,6 +152,9 @@ extension CycleNode {
     func admit(_ event: any Sendable) {
         guard !closed else { return }
         incoming.append(event)
+        // Ready observers may send before the first queued route reaches a child.
+        // Keep these events behind the entry point's original admissions.
+        if case .ready = phase, !inbox.isEmpty { return }
         routeIncoming()
     }
 

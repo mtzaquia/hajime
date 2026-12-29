@@ -93,7 +93,9 @@ extension Outcome {
 extension CycleNode {
     func checkWait() throws {
         if Task.isCancelled { throw CancellationReason.reader }
-        if let caller = ExecutionOwner.current, caller.id == id, caller.blocks || closed {
+        if let caller = ExecutionOwner.current,
+            closed ? caller.belongs(to: id) : caller.id == id && caller.blocks
+        {
             throw DependencyCycle()
         }
     }

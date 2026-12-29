@@ -1,4 +1,5 @@
 import Hajime
+import Observation
 import Testing
 
 private struct Ask: Request { typealias Answer = Int }
@@ -230,11 +231,12 @@ private struct Listener: Resident, Swappable {
         let ui: UI
         let gate: Gate
         var requests: Requests {
-            .handle(Prompt.self) { @MainActor pending in
+            .handle(Prompt.self) { @MainActor owner, pending in
                 ui.pending = pending
                 do { try await Task.sleep(for: .seconds(20)) } catch {
                     pending.onStop { @MainActor outcome in
                         await gate.wait()
+                        await owner.stop()
                         ui.stopped = outcome
                     }
                     throw error
@@ -249,6 +251,7 @@ private struct Listener: Resident, Swappable {
     caller.cancel()
     #expect(ui.pending?.finish() == false)
     await app.definition.gate.release()
+    try await until { ui.stopped != nil }
     await #expect(throws: CancellationReason.explicit) { try await caller.value }
     guard case .cancelled(.explicit) = ui.stopped else {
         Issue.record("Cleanup was lost")
@@ -298,5 +301,113 @@ private struct Listener: Resident, Swappable {
     await next.definition.gate.release()
     await stop.value
     #expect(app.definition.log.entries == [2, 1])
+    await app.stop()
+}
+
+@Test @MainActor func queuedRequestsCanExpireOrBeCancelledBeforePreviousCleanupEnds() async throws {
+    struct Provider: Resident, Swappable {
+        let gate: Gate
+        let log: Log
+
+        var requests: Requests {
+            .handle(Prompt.self) { @MainActor pending in
+                log.entries.append(1)
+                pending.finish()
+            }
+        }
+        func onStop(_ outcome: Outcome) async { await gate.wait() }
+    }
+    let app = Hajime.start(Root())
+    let gate = Gate()
+    let log = Log()
+    let first = app.spawn(Provider(gate: gate, log: log))
+    try await first.ready()
+    let next = app.spawn(first.definition)
+    let expired = Task {
+        await #expect(throws: Timeout.self) {
+            try await next.request(Prompt(), timeout: .milliseconds(20))
+        }
+        log.entries.append(2)
+    }
+    let cancelled = Task {
+        await #expect(throws: CancellationReason.explicit) { try await next.request(Prompt()) }
+        log.entries.append(3)
+    }
+    try await until { log.entries.contains(2) }
+    cancelled.cancel()
+    try await until { log.entries.contains(3) }
+    #expect(!first.isTerminal)
+    await gate.release()
+    try await next.ready()
+    await expired.value
+    await cancelled.value
+    #expect(log.entries == [2, 3])
+    try await next.request(Prompt())
+    #expect(log.entries == [2, 3, 1])
+    await app.stop()
+}
+
+@Test @MainActor func readyObserverCannotOvertakeQueuedEventsAtHandlerlessRoot() async throws {
+    struct Sink: Resident {
+        let log: Log
+        var events: Events {
+            .on(Int.self) { value in log.entries.append(value); return .handled }
+        }
+    }
+    struct Parent: Resident {
+        let gate: Gate
+        var steps: Startup { Step("hold") { await gate.wait() } }
+    }
+    let app = Hajime.start(Parent(gate: Gate()))
+    let log = Log()
+    try await app.spawn(Sink(log: log)).ready()
+    app.send(1)
+    withObservationTracking {
+        _ = app.isReady
+    } onChange: {
+        MainActor.assumeIsolated { app.send(2) }
+    }
+    await app.definition.gate.release()
+    try await app.ready()
+    #expect(log.entries == [1, 2])
+    await app.stop()
+}
+
+@Test @MainActor func requestHandlerMayStopItsOwnExecutionFromAnotherStartup() async throws {
+    struct Service: Resident {
+        var requests: Requests {
+            .handle(Prompt.self) { owner, _ in await owner.stop() }
+        }
+    }
+    struct Client: Resident {
+        let service: Hajime<Service>
+        var steps: Startup {
+            Step("prompt") {
+                _ = await #expect(throws: CancellationReason.explicit) { try await service.request(Prompt()) }
+            }
+        }
+    }
+    let app = Hajime.start(Root())
+    let service = app.spawn(Service())
+    let client = app.spawn(Client(service: service))
+    try await client.ready(timeout: .seconds(2))
+    try await until { service.isTerminal }
+    await app.stop()
+}
+
+@Test @MainActor func timeoutWithdrawsReplyBeforeInterruptingProvider() async throws {
+    struct Provider: Resident {
+        var requests: Requests {
+            .handle(Prompt.self) { pending in
+                try await withTaskCancellationHandler {
+                    try await Task.sleep(for: .seconds(30))
+                } onCancel: {
+                    #expect(!pending.finish())
+                }
+            }
+        }
+    }
+    let app = Hajime.start(Provider())
+    await #expect(throws: Timeout.self) { try await app.request(Prompt(), timeout: .milliseconds(50)) }
     await app.stop()
 }

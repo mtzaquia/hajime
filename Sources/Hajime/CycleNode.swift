@@ -97,6 +97,7 @@ enum Phase {
     var jobs: [UUID: Job] = [:]
     let suspension = Suspension()
     var output: (any Sendable)?
+    lazy var admission = Waiters()
     var predecessor: Task<Void, Never>?
 
     init<C: Cycle>(
@@ -121,7 +122,7 @@ enum Phase {
     var closed: Bool { phase.outcome != nil }
     var containsCaller: Bool {
         guard let caller = ExecutionOwner.current else { return false }
-        return caller.id == id || children.contains { $0.node.containsCaller }
+        return caller.belongs(to: id) || children.contains { $0.node.containsCaller }
     }
 
     func active(_ key: Key) -> Child? {
@@ -221,6 +222,7 @@ enum Phase {
 
     private func notifyStop() {
         publishState?(phase)
+        if predecessor != nil { admission.wake(error: phase.outcome?.error ?? CancellationReason.parentStopped) }
         waiters.wakeChildren()
         if case .stopping(let outcome) = phase, let key, let parent,
             !parent.closed, parent.active(key) == nil

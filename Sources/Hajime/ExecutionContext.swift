@@ -69,7 +69,10 @@ extension CycleNode {
                 onRejection?()
                 return
             }
-            predecessor = nil
+            if predecessor != nil {
+                predecessor = nil
+                admission.wake()
+            }
             await body()
         }
         jobs[token] = Job(task: task, withdraw: withdraw)

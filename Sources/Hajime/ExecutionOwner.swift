@@ -57,6 +57,18 @@ struct ExecutionOwner: Sendable {
         $scope.withValue(nil, operation: body)
     }
 
+    // Request jobs belong to their receivers as well as the originating
+    // operation. Both must avoid joining themselves during a nested stop.
+    private var requesters: Set<UUID> = []
+
+    static func request(on id: UUID) -> Self {
+        guard var owner = current else { return Self(id) }
+        if owner.id != id { owner.requesters.insert(id) }
+        return owner
+    }
+
+    func belongs(to id: UUID) -> Bool { self.id == id || requesters.contains(id) }
+
     let id: UUID
     private let required: Bool
     private let budget: Budget?

@@ -57,4 +57,6 @@ returns successfully. A thrown initiation error wins. A callback must retain its
 A second or late finish returns false. Register one `pending.onStop { outcome in … }`
 during initiation to dismiss UI or interrupt an SDK operation. It runs on every outcome.
 Cancellation can begin cleanup while initiation is still running. The caller waits for
-both to finish. Use `timeout:` for bounded requests. See [failures](errors.md).
+both to finish. A request timeout includes time queued behind predecessor cleanup.
+If the caller cancels or times out in that queue, the handler never starts.
+Once initiation starts, the caller still joins cleanup even after the timeout. See [failures](errors.md).
