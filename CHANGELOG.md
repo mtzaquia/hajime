@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Extract reusable properties and functions with `@StepBuilder`. Steps execute as if written inline.
+- Flatten directly nested `Parallel` groups so a branch failure cancels all siblings together. `Background` retains its own sequence and budget.
 - Define resident and ephemeral lifecycles as Swift types. `Hajime.start` returns an `Execution<Definition>` that owns its children, readiness, progress and teardown.
 - Build `steps` and lazy `Awaiting` continuations on the main actor. Step bodies and `.when` conditions keep their own isolation.
 - Keep `Hajime.debug` for process-wide debug logging. Match logs to measurements by execution ID.

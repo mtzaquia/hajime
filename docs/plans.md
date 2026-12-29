@@ -5,6 +5,67 @@ or `Steps<Output>`. A [restorable child](scenarios.md) also specifies its answer
 The same builder checks all three shapes. Use the optional step closure
 parameter for the typed execution.
 
+## Reuse steps
+
+Use `@StepBuilder` on a computed property or function to extract declarations.
+Put the helper on a single definition, or extend `Cycle` to share it across
+residents and ephemerals. A helper can mix plain steps with steps that take
+the current execution.
+
+```swift
+struct ProfileSDK: Sendable {
+    let loadProfile: @Sendable () async throws -> Void
+    let configure: @Sendable () async throws -> Void
+}
+
+extension Cycle {
+    @StepBuilder
+    func attachUser(to sdk: ProfileSDK) -> Steps<Void> {
+        Step("load-profile") { try await sdk.loadProfile() }
+        Step("configure-sdk") { try await sdk.configure() }
+    }
+}
+
+struct SignedInSession: Resident {
+    let sdk: ProfileSDK
+
+    var steps: Startup {
+        attachUser(to: sdk)
+        Parallel { preferences }
+    }
+
+    @StepBuilder
+    private var preferences: Steps<Void> {
+        Step("language") { print("Loading language") }
+        Step("appearance") { print("Loading appearance") }
+    }
+}
+
+struct RefreshProfile: Ephemeral {
+    let sdk: ProfileSDK
+    var steps: Steps<Void> { attachUser(to: sdk) }
+}
+```
+
+**Read the helper as if its declarations were written inline.** Both owners
+load the profile before configuring the SDK. The resident then loads language
+and appearance concurrently. Moving `attachUser(to:)` into `Parallel` would
+also run its two steps concurrently, so keep dependent steps outside that group.
+
+Each occurrence gets a fresh progress ID. Operations that run are measured under
+the enclosing execution. The helper adds no step or lifetime. If its builder
+reads main-actor state, mark the helper `@MainActor`.
+
+Use `Steps<Void>` for work followed by another declaration. A helper returning
+`Steps<Output>` can supply the final value of an ephemeral or its continuation.
+Keep `Background` in resident startup and `Awaiting` in the ephemeral's own
+`steps`. Both can contain calls to helpers.
+
+Resident steps can end with `await owner.spawn(...)` and discard the handle.
+In a helper shared across cycle types, write `_ = await owner.spawn(...)` to
+discard it explicitly. An ephemeral can return the handle, but its children
+stop when it ends. Spawn longer-lived children under a resident.
+
 ## Choose when to evaluate a condition
 
 Hajime reads `steps` on the main actor when it registers an execution. Use a
@@ -72,12 +133,15 @@ struct Checkout: Ephemeral, Swappable {
     let capture: @Sendable (String) async throws -> Receipt
 
     var steps: Steps<Receipt, PaymentReturn> {
-        Awaiting { reply in
-            if case .captured(let receiptID) = reply {
-                Step("fetch-receipt") { try await fetchReceipt(receiptID) }
-            } else {
-                Step("capture") { try await capture(id) }
-            }
+        Awaiting { reply in complete(reply) }
+    }
+
+    @StepBuilder
+    private func complete(_ reply: PaymentReturn) -> Steps<Receipt> {
+        if case .captured(let receiptID) = reply {
+            Step("fetch-receipt") { try await fetchReceipt(receiptID) }
+        } else {
+            Step("capture") { try await capture(id) }
         }
     }
 }
@@ -89,15 +153,18 @@ inside its closure if you want both paths to share one progress entry.
 
 ## Release readiness
 
-`Parallel` starts sibling declarations concurrently. A failed branch cancels
-outstanding siblings and joins them. `Background` starts an owned sequence during
-resident startup. With no positive budget, startup immediately continues. A positive
+`Parallel` starts sibling declarations concurrently. Directly nested `Parallel`
+groups flatten into one group. A failed branch cancels all outstanding siblings
+before the group waits for them to return.
+
+`Background` starts an owned sequence during resident startup. With no positive
+budget, startup immediately continues. A positive
 budget delays the next declaration until completion or expiry. Expiry leaves the
 original operation running. An earlier failure stays fatal even if reporting
 or sibling cleanup crosses the deadline. A later failure stops its group,
 appears in [progress](progress.md) and leaves readiness intact.
 
-Put independent sequences in separate background groups. Use parallel branches
-inside one background group to share a budget. Use separate background groups
-inside a parallel block for independent budgets. Directly nesting background
-groups is unsupported. Only residents can declare them.
+Flattening stops at `Background`. Use parallel branches inside one background
+group to share a budget. Use separate background groups inside a parallel block
+for independent budgets. Directly nesting background groups is unsupported.
+Only residents can declare them.

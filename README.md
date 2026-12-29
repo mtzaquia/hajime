@@ -74,6 +74,7 @@ Use `ready()` to wait for startup or `value` to wait for completion and cleanup.
 In a real app, retain the root at your application or scene boundary.
 
 Hajime builds `steps` on the main actor. Each operation keeps its own isolation.
+Extract [reusable steps](docs/plans.md#reuse-steps) with `@StepBuilder`.
 Use [`.when`](docs/plans.md#choose-when-to-evaluate-a-condition) for conditions
 that depend on earlier steps, such as whether session restoration succeeded.
 

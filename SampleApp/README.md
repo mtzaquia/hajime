@@ -5,6 +5,9 @@ iOS 17+ simulator. The [lab](SampleAppPackage/Sources/SampleAppFeature/ContentVi
 uses the parent checkout of Hajime and simulated services.
 
 The root owns a swappable services resident and independent unlock prompts.
+The services resident extracts session restoration and feature flags into
+`@StepBuilder var launchInputs`. The enclosing `Parallel` runs both steps
+concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
 
 ## Compare lifetimes
 

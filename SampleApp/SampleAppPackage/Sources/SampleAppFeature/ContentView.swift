@@ -426,17 +426,7 @@ final class BootLab {
                 try await Task.sleep(for: .milliseconds(600))
             }
 
-            Parallel {
-                Step("restore-session") {
-                    try await Task.sleep(for: .milliseconds(1_200))
-                }
-                .when { @MainActor in lab?.restoreSession == true }
-
-                Step("load-feature-flags") { @MainActor in
-                    try await Task.sleep(for: .milliseconds(800))
-                    if lab?.failFlags == true { throw DemoError.flagsUnavailable }
-                }
-            }
+            Parallel { launchInputs }
 
             Background(waitingUpTo: .milliseconds(300)) {
                 Step("warm-disk-cache", priority: .utility) {
@@ -446,6 +436,18 @@ final class BootLab {
 
             Step("prepare-routing") {
                 try await Task.sleep(for: .milliseconds(500))
+            }
+        }
+
+        @StepBuilder private var launchInputs: Steps<Void> {
+            Step("restore-session") {
+                try await Task.sleep(for: .milliseconds(1_200))
+            }
+            .when { @MainActor in lab?.restoreSession == true }
+
+            Step("load-feature-flags") { @MainActor in
+                try await Task.sleep(for: .milliseconds(800))
+                if lab?.failFlags == true { throw DemoError.flagsUnavailable }
             }
         }
 
