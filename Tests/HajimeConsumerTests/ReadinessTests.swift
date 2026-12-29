@@ -112,3 +112,16 @@ private struct Failed: Resident, Swappable {
     #expect(current === app[Session.self])
     await app.stop()
 }
+
+@Test @MainActor func ownValueFailsImmediatelyDuringStartup() async throws {
+    struct Work: Ephemeral {
+        var steps: Steps<Int> {
+            Step("loop") { work in try await work.value }
+        }
+    }
+    let root = Hajime.start(Root())
+    let work = root.spawn(Work())
+    try await until { work.isTerminal }
+    await #expect(throws: DependencyCycle.self) { try await work.value }
+    await root.stop()
+}

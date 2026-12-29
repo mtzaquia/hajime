@@ -103,3 +103,18 @@ actor Gate {
     #expect(items.allSatisfy { $0.isTerminal })
     #expect(log.entries == Array(0..<20))
 }
+
+@Test @MainActor func spawningTheSameClassDefinitionStillReplacesByType() async throws {
+    final class Service: Resident, Swappable {}
+    let app = Hajime.start(Root())
+    let instance = Service()
+    let first = app.spawn(instance)
+    try await first.ready()
+    let current = app.spawn(instance)
+    #expect(app[Service.self] === current)
+    #expect(current !== first)
+    await #expect(throws: CancellationReason.replaced) { try await first.ready() }
+    try await current.ready()
+    #expect(first.isTerminal)
+    await app.stop()
+}

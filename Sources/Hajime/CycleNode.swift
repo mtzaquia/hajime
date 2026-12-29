@@ -148,12 +148,15 @@ enum Phase {
     func transition(_ next: Phase) {
         guard !closed else { return }
         phase = next
+        // Timing hooks can synchronously replace this execution. Publish the
+        // committed state first so the stream cannot lose it or repeat stopping.
+        publishState?(next)
         if case .ready = next {
             waiters.wake()
             if let key { parent?.waiters.wake(key) }
+            endExecution(nil)
+            guard !closed else { return }
         }
-        if case .ready = next { endExecution(nil) }
-        publishState?(phase)
         status.publish()
         if case .ready = next { drainInbox() }
     }

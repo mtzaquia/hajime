@@ -80,3 +80,25 @@ private struct Pipeline: Resident {
     #expect(scopes.withLock { $0 }.contains(.awaiting))
     await app.stop()
 }
+
+@Test @MainActor func replacingFromTimingHookPublishesEachStateOnce() async throws {
+    let app = Hajime.start(Root())
+    let child = app.spawn(Session(), instrumentation: .measurements { measurement in
+        if measurement.scope == .startup {
+            MainActor.assumeIsolated { _ = app.spawn(Session()) }
+        }
+    })
+    let updates = child.stateUpdates
+    var states: [String] = []
+    for await state in updates {
+        switch state {
+        case .initializing: states.append("initializing")
+        case .ready: states.append("ready")
+        case .stopping: states.append("stopping")
+        case .cancelled(.replaced): states.append("replaced")
+        default: Issue.record("Unexpected state")
+        }
+    }
+    #expect(states == ["initializing", "ready", "stopping", "replaced"])
+    await app.stop()
+}

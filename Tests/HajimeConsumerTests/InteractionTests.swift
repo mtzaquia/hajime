@@ -218,3 +218,74 @@ private struct Listener: Resident, Swappable {
     #expect(log.entries == [1, 2, 3])
     await root.stop()
 }
+
+@Test @MainActor func cancellationBeforeCleanupRegistrationStillJoinsCleanup() async throws {
+    struct Provider: Resident {
+        let ui: UI
+        let gate: Gate
+        var requests: Requests {
+            .handle(Prompt.self) { @MainActor pending in
+                ui.pending = pending
+                do { try await Task.sleep(for: .seconds(20)) }
+                catch {
+                    pending.onStop { @MainActor outcome in
+                        await gate.wait()
+                        ui.stopped = outcome
+                    }
+                    throw error
+                }
+            }
+        }
+    }
+    let ui = UI()
+    let app = Hajime.start(Provider(ui: ui, gate: Gate()))
+    let caller = Task { try await app.request(Prompt()) }
+    try await until { ui.pending != nil }
+    caller.cancel()
+    #expect(ui.pending?.finish() == false)
+    await app.definition.gate.release()
+    await #expect(throws: CancellationReason.explicit) { try await caller.value }
+    guard case .cancelled(.explicit) = ui.stopped else { Issue.record("Cleanup was lost"); return }
+    await app.stop()
+}
+
+@Test @MainActor func overlappingEventWorkIsOwnedAndPassWaitsForCompletion() async throws {
+    struct Sink: Resident {
+        let log: Log
+        var events: Events {
+            .on(Int.self) { value in log.entries.append(value); return .handled }
+        }
+    }
+    struct Forward: Resident {
+        let gate: Gate
+        let log: Log
+        var events: Events {
+            .on(Int.self) { value in
+                .pass { @MainActor _ in
+                    log.entries.append(value)
+                    if value != 2 { await gate.wait() }
+                }
+            }
+        }
+    }
+    let app = Hajime.start(Sink(log: Log()))
+    let child = app.spawn(Forward(gate: Gate(), log: Log()))
+    try await app.ready()
+    try await child.ready()
+    app.send(1)
+    app.send(2)
+    try await until { child.definition.log.entries.count == 2 && app.definition.log.entries == [2] }
+    await child.definition.gate.release()
+    try await until { app.definition.log.entries == [2,1] }
+    let next = app.spawn(Forward(gate: Gate(), log: Log()))
+    try await next.ready()
+    app.send(3)
+    try await until { next.definition.log.entries == [3] }
+    let stop = Task { await next.stop() }
+    try await until { next.outcome != nil }
+    #expect(!next.isTerminal)
+    await next.definition.gate.release()
+    await stop.value
+    #expect(app.definition.log.entries == [2,1])
+    await app.stop()
+}
