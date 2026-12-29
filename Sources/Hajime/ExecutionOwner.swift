@@ -82,11 +82,14 @@ struct ExecutionOwner: Sendable {
     }
 
     let id: UUID
-    let required: Bool
+    private let required: Bool
+    private let budget: Budget?
+    var blocks: Bool { required && budget?.released != true }
 
-    init(_ id: UUID, required: Bool = false) {
+    init(_ id: UUID, required: Bool = false, budget: Budget? = nil) {
         self.id = id
         self.required = required
+        self.budget = budget
     }
 
     func run<T: Sendable>(_ work: @Sendable () async throws -> T) async rethrows -> T {

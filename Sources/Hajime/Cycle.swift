@@ -22,6 +22,9 @@ import Observation
     /// Register a root immediately. Initialization can still be running when this returns.
     public static func start(_ definition: Definition) -> Hajime<Definition> where Definition: Resident {
         let node = CycleNode(definition, resident: true)
+        // Work uses a non-owning facade so an indefinitely suspended step
+        // cannot keep the external root token alive.
+        node.start(definition.steps.nodes, owner: Hajime(definition, node: node))
         return Hajime(definition, node: node, root: true)
     }
 
@@ -29,14 +32,18 @@ import Observation
     /// before the new work begins. Registration does not wait for readiness.
     @discardableResult
     public func spawn<C: Resident>(_ definition: C) -> Hajime<C> {
-        register(definition, resident: true)
+        let child = register(definition, resident: true)
+        if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
+        return child
     }
 
     /// Start finite work. Await the returned execution's value to observe completion.
     @discardableResult
     public func spawn<C: Ephemeral, T, each A>(_ definition: C) -> Hajime<C>
     where C.Body == StepsBody<C,T,repeat each A> {
-        register(definition, resident: false)
+        let child = register(definition, resident: false)
+        if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
+        return child
     }
 
     private func register<C: Cycle>(_ definition: C, resident: Bool) -> Hajime<C> {

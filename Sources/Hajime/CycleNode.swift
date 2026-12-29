@@ -53,6 +53,9 @@ enum Phase {
     private var cleanup: (@Sendable (Outcome) async -> Void)?
     private(set) var phase: Phase
     private(set) var teardown: Task<Void,Never>?
+    var jobs: [UUID: Task<Void,Never>] = [:]
+    lazy var answers = AsyncStream<any Sendable>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    var output: (any Sendable)?
     var predecessor: Task<Void,Never>?
 
     init<C: Cycle>(_ definition: C, resident: Bool, parent: CycleNode? = nil) {
@@ -95,6 +98,12 @@ enum Phase {
         membership.publish()
     }
 
+    func transition(_ next: Phase) {
+        guard !closed else { return }
+        phase = next
+        status.publish()
+    }
+
     func close(_ outcome: Outcome) {
         var pending: [CycleNode] = []
         detach(outcome, pending: &pending)
@@ -105,7 +114,9 @@ enum Phase {
         guard !closed else { return }
         phase = .stopping(outcome)
         let descendants = children
+        let tasks = Array(jobs.values)
         teardown = Task {
+            for task in tasks { await task.value }
             await predecessor?.value
             for child in descendants { await child.node.teardown?.value }
             if let cleanup {
@@ -124,6 +135,7 @@ enum Phase {
     }
 
     private func notifyStop() {
+        for task in jobs.values { task.cancel() }
         status.publish()
         parent?.membership.publish()
     }
