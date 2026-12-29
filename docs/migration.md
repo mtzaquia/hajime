@@ -7,7 +7,7 @@ covers earlier betas and 1.1.
 | Previous | Current |
 | --- | --- |
 | `Hajime.start("app") { … }` | `Hajime.start(Application())` with a resident definition |
-| `Hajime.Cycle` | `Hajime<Application>` or the relevant definition |
+| `Hajime.Cycle` | `Execution<Application>` or the relevant definition |
 | `Plan.run`, `submit`, `Submission` | Spawn an ephemeral and await its value |
 | Named descriptors, explicit policies | Independent by default, opt into `Swappable` |
 | Reuse on spawn | Read `app[Session.self]` or await `app.ready(Session.self)` |
@@ -16,7 +16,12 @@ covers earlier betas and 1.1.
 | Single state enum | Resident and ephemeral states with shared `Outcome` |
 | `BootProgress`, attempt, failure snapshot | `StepProgress`, execution ID and replayed failure classification |
 | `Hajime.isCancellation`, `.scopeEnded` | `CancellationReason.isCancellation`, `.parentStopped` |
-| `Hajime.debug`, plan and group timings | [Execution instrumentation](diagnostics.md) |
+| `Hajime.debug` | Keep `.off`, `.normal` or `.trace` for [debug logging](diagnostics.md) |
+| Plan and group timings | [Execution instrumentation](diagnostics.md#measure-intervals) |
+
+If you tried the unreleased lifecycle API, replace explicit `Hajime<Session>`
+annotations with `Execution<Session>`. Keep `Hajime.start(...)` and inferred
+`spawn` calls unchanged.
 
 Update each owner before moving its children. Keep the root alive. A new spawn
 always means a new execution. Readiness and outputs throw original failures.

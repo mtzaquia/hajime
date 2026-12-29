@@ -1,6 +1,6 @@
 # Own and replace executions
 
-Definitions can be values or classes. A `Hajime<Definition>` holds one execution.
+Definitions can be values or classes. A `Execution<Definition>` holds one execution.
 Calling `spawn` twice starts two executions even with the same definition instance.
 
 ## Choose an identity

@@ -119,7 +119,7 @@ private struct Work: Resident, Swappable {
     struct Waiting: Ephemeral {
         var steps: Steps<Void, Int> { Awaiting { _ in Step("end") {} } }
     }
-    var root: Hajime<Root>? = Hajime.start(Root())
+    var root: Execution<Root>? = Hajime.start(Root())
     let child = root!.spawn(Waiting())
     try await until { if case .awaiting = child.state { true } else { false } }
     root = nil

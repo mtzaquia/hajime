@@ -6,7 +6,7 @@
 
 ## Start here
 
-- [Quick start](README.md#five-minute-start). A definition is a Sendable value or class. Hajime<Definition> owns one execution. Keep the root alive. Use Hajime.start(Application()) on the main actor.
+- [Quick start](README.md#five-minute-start). A definition is a Sendable value or class. Execution<Definition> owns one execution. Keep the root alive. Use Hajime.start(Application()) on the main actor.
 - [Ownership](docs/ownership.md). Spawn children. Each spawn registers a fresh execution synchronously. From other actors await the hop. A Swappable child replaces its predecessor by parent, concrete type and stable id. Omit id for one per parent. Use a subscript to retrieve an active child.
 - [Readiness](docs/bootstrap.md). session.ready() waits for that exact resident. app.ready(Session.self) waits for creation and follows replacements. Keyed lookup requires id:. Failure is replayed. No implicit child readiness.
 - [Work](docs/plans.md). Resident steps use Startup. Ephemeral steps use Steps<Void> or Steps<Output>. Return the output from the final step. Only void steps can use .when. Parallel branches join. Only resident startup supports Background. Expiry releases readiness without cancelling work.
@@ -14,8 +14,8 @@
 - [Scenarios](Tests/HajimeConsumerTests/AppScenarios.swift). A restorable ephemeral uses Steps<Output, Answer> with one final Awaiting containing nested steps. Resume the handle with resume(with:) or call parent.resume(definition, with: answer) for a swappable child. The discardable optional execution is nil on rejection. Storage, matching, replay prevention and access belong to the app.
 - [Progress](docs/progress.md). state and stateUpdates describe the lifecycle. stepCount grows at discovery. progress replays latest phases then streams changes. Key by step ID. Inspect isNonFatalFailure. A stopping outcome is fixed before isTerminal.
 - [Errors](docs/errors.md). Throw original application errors. CancellationReason.isCancellation recognises Swift and Hajime cancellation. One cancelled reader leaves shared work active. Await stop outside the subtree to join.
-- [Timing](docs/diagnostics.md). Inherit instrumentation or override it on spawn. Preserve synchronous thread-safe hooks and redact application data.
-- [Migration](docs/migration.md). Do not generate Plan, submit, Scope, Resumable, BootSignal, Bootstrap, a single shared event enum requirement or string policies.
+- [Diagnostics](docs/diagnostics.md). Set Hajime.debug once per process to .normal or .trace for debug logs. The default is .off. Inherit instrumentation or override it on spawn. Preserve synchronous thread-safe hooks and redact application data.
+- [Migration](docs/migration.md). Use Execution<Definition> for the wrapper and Hajime for start and debug. Do not generate Plan, submit, Scope, Resumable, BootSignal, Bootstrap, a single shared event enum requirement or string policies.
 
 ## Verify
 

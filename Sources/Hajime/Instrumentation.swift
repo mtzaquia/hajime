@@ -112,12 +112,19 @@ struct Timing: Sendable {
     private let origin = ContinuousClock.now
 
     func begin(_ scope: Instrumentation.Scope) -> Span? {
-        guard configuration.enabled, signposter.isEnabled || configuration.handler != nil else { return nil }
+        let signposting = configuration.enabled && signposter.isEnabled
+        #if DEBUG
+        let logging = Hajime.debug != .off
+        #else
+        let logging = false
+        #endif
+        guard signposting || configuration.handler != nil || logging else { return nil }
+        info.log(.began(scope))
         let interval = Instrumentation.Interval(
             execution: info, scope: scope, startOffset: origin.duration(to: .now))
         let completion = ExecutionOwner.observing { configuration.handler?(interval) }
         let signpost =
-            signposter.isEnabled
+            signposting
             ? signposter.beginInterval(
                 scope.label, id: signposter.makeSignpostID(),
                 "\(info.name, privacy: .public) \(info.id.uuidString, privacy: .public) \(String(describing: scope), privacy: .public)"
@@ -136,6 +143,7 @@ struct Span: Sendable {
     func finish(_ outcome: Instrumentation.Measurement.Outcome) {
         let duration = start.duration(to: .now)
         if let signpost { signposter.endInterval(interval.scope.label, signpost) }
+        interval.execution.log(.ended(interval.scope, outcome, duration))
         ExecutionOwner.observing { completion?(.init(interval: interval, duration: duration, outcome: outcome)) }
     }
 }

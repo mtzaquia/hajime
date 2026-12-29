@@ -32,7 +32,7 @@ public struct Step<Context: Sendable, Output: Sendable>: Sendable {
     public init<C: Cycle>(
         _ name: String, priority: TaskPriority = .userInitiated,
         _ operation: @escaping @isolated(any) @Sendable (Context) async throws -> Output
-    ) where Context == Hajime<C> {
+    ) where Context == Execution<C> {
         self.name = name
         self.priority = priority
         self.operation = operation

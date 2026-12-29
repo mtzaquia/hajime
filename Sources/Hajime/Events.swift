@@ -26,19 +26,19 @@ import os
 /// Decide synchronously. Optional work belongs to the handler's execution.
 public struct EventResponse<C: Cycle>: Sendable {
     let passes: Bool
-    let work: (@Sendable (Hajime<C>) async throws -> Void)?
+    let work: (@Sendable (Execution<C>) async throws -> Void)?
 
     /// Continue synchronously along the current route.
     public static var pass: Self { Self(passes: true, work: nil) }
     /// Claim the event immediately.
     public static var handled: Self { Self(passes: false, work: nil) }
     /// Continue after the work returns, provided the owner survives.
-    public static func pass(_ body: @escaping @isolated(any) @Sendable (Hajime<C>) async throws -> Void) -> Self {
+    public static func pass(_ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void) -> Self {
         Self(passes: true) { try await body($0) }
     }
     /// Claim the event and schedule owned work. Later events may overlap.
     public static func handled(
-        _ body: @escaping @isolated(any) @Sendable (Hajime<C>) async throws -> Void
+        _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
     ) -> Self {
         Self(passes: false) { try await body($0) }
     }
@@ -65,7 +65,7 @@ public struct EventHandlers<C: Cycle>: Sendable {
     }
 }
 
-extension Hajime {
+extension Execution {
     /// Active ephemerals can intercept immediately. Initializing residents defer
     /// ordinary admission until startup has established their initial subtree.
     public func send<E: Sendable>(_ event: E) {
@@ -79,6 +79,7 @@ extension Hajime {
         node.events = definition.events.entries.mapValues { handler in
             { [self] event, rest in
                 let response = handler(event)
+                node.timing.info.log(.routed(passes: response.passes))
                 guard let work = response.work else { return response.passes }
                 node.launch {
                     do { try await ExecutionOwner(self.node.id).run { try await work(self) } } catch {
@@ -113,6 +114,7 @@ extension Hajime {
             if receiver !== node && node.defersDelivery {
                 var waiting = self
                 waiting.remaining = [recipient] + tail
+                node.timing.info.log(.queued)
                 node.inbox.append(waiting)
                 return
             }
@@ -188,6 +190,7 @@ extension CycleNode {
         var route = Route(event: event, type: type, remaining: [])
         if case .initializing = phase {
             route.deferred = excluding
+            timing.info.log(.queued)
             inbox.append(route)
             return
         }

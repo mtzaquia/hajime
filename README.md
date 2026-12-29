@@ -60,7 +60,7 @@ struct Greeting: Ephemeral {
 
 @MainActor
 func demo() async throws {
-    let app = Hajime.start(Application())
+    let app: Execution<Application> = Hajime.start(Application())
     let session = app.spawn(Session(user: "Ada"))
     try await session.ready()
     let greeting = session.spawn(Greeting(user: session.definition.user))
@@ -77,6 +77,13 @@ New children are independent by default. A `Swappable` child replaces the previo
 of its type under the same parent. Supply a stable `id` when multiple identities can coexist.
 Keep that ID immutable even for class definitions. Lookup with `app[Session.self]` returns
 the current execution immediately. `try await app.ready(Session.self)` follows replacements.
+
+## Debug a lifecycle
+
+Set `Hajime.debug = .normal` before starting the root to see startup, step timings,
+requests and cleanup in Console. Use `.trace` to follow event routing and parallel
+branches. The default is `.off`. See [diagnostics](docs/diagnostics.md) for log
+filters, privacy and release behaviour.
 
 ## Documentation
 

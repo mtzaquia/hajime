@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Define resident and ephemeral lifecycles as Swift types. A typed Hajime execution owns its children, readiness, progress and teardown.
+- Define resident and ephemeral lifecycles as Swift types. `Hajime.start` returns an `Execution<Definition>` that owns its children, readiness, progress and teardown.
+- Keep `Hajime.debug` for process-wide debug logging. Match logs to measurements by execution ID.
 - Replace children by type or stable ID with `Swappable`. Use direct lookup or wait through replacement.
 - Route typed events after initial registration and delegate asynchronous capabilities with requests.
 - Resume live and restored operations through one typed `Awaiting` continuation.

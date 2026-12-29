@@ -54,7 +54,7 @@
     }
 }
 
-extension Hajime where Definition: Ephemeral {
+extension Execution where Definition: Ephemeral {
     /// Offer an answer to exactly this execution. Earlier work must still succeed.
     @discardableResult
     public func resume<T, A: Sendable>(with answer: A) -> Bool
@@ -63,7 +63,7 @@ extension Hajime where Definition: Ephemeral {
     }
 }
 
-extension Hajime {
+extension Execution {
     /// Continue a direct child or restore it at its suspension point.
     ///
     /// The current definition wins on a live match. Returns nil for a duplicate,
@@ -72,14 +72,14 @@ extension Hajime {
     @discardableResult
     public func resume<C: Ephemeral & Swappable, T, A: Sendable>(
         _ definition: C, with answer: A
-    ) -> Hajime<C>? where C.Body == StepsBody<C, T, A> {
+    ) -> Execution<C>? where C.Body == StepsBody<C, T, A> {
         guard !node.closed else { return nil }
         let key = Key(C.self, definition.id)
         if let current = node.children.last(where: { $0.node.key == key }) {
-            guard let handle = current.handle as? Hajime<C>, handle.resume(with: answer) else { return nil }
+            guard let handle = current.handle as? Execution<C>, handle.resume(with: answer) else { return nil }
             return handle
         }
-        let child = register(definition, resident: false, map: Hajime<C>.mapState, answer: answer)
+        let child = register(definition, resident: false, map: Execution<C>.mapState, answer: answer)
         guard !child.node.closed else { return nil }
         child.node.start(definition.steps.nodes, owner: child, restoring: true)
         return child

@@ -223,8 +223,8 @@ private struct OpenAccount: Sendable {}
 @Observable
 @MainActor
 final class AccountAccess {
-    fileprivate private(set) var gate: Hajime<Unlock>?
-    let application: Hajime<Application>
+    fileprivate private(set) var gate: Execution<Unlock>?
+    let application: Execution<Application>
     var isLocked: Bool { gate != nil }
 
     init(instrumentation: Instrumentation) {
@@ -287,7 +287,7 @@ final class BootLab {
     private var startedAt: ContinuousClock.Instant?
     private var runTask: Task<Void, Never>?
     private var progressTask: Task<Void, Never>?
-    private var services: Hajime<Services>?
+    private var services: Execution<Services>?
     private var launchNumber = 0
     @ObservationIgnored lazy var access = makeAccess()
     private var resetTask: Task<Void, Never>?

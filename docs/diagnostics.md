@@ -1,5 +1,46 @@
 # Trace execution
 
+## Follow a lifecycle in Console
+
+Enable optional debug logs before starting the root. The setting applies to the
+whole process and can be read or changed from any actor.
+
+```swift
+@MainActor
+func startApplication() -> Execution<Application> {
+    Hajime.debug = .normal
+    return Hajime.start(Application())
+}
+```
+
+This example uses the [quick start's Application](../README.md#five-minute-start).
+In Console, include debug messages and filter by subsystem `eu.lelfe.hajime`
+and category `Hajime`.
+
+| `Hajime.DebugLogLevel` | What appears in a debug build |
+| --- | --- |
+| `.off` | No optional logging. This is the default. |
+| `.normal` | Lifecycle and step starts, skips, outcomes, elapsed times, requests, suspension, restoration, budget expiry and teardown |
+| `.trace` | All normal logs plus parallel boundaries, replacement and event queuing and routing decisions |
+
+Each line includes the first eight characters of the execution's `info.id`.
+Match this ID to `measurement.execution.id` to distinguish overlapping sessions.
+A replacement gets a new ID. If startup appears stuck, look for a request or
+step that began without a matching completion.
+
+```text
+[startup][12345678] → started cycle="Session"
+[request][12345678] → started request="Unlock" cycle="Session"
+```
+
+The switch is independent of instrumentation. `.disabled` silences signposts and
+custom timing hooks. Optional logs compile out of release builds. Background
+failure, event error, prolonged wait and teardown diagnostics remain active at
+every level. Keep sensitive data out of step names. Neither level prints business
+IDs, callback values, request contents or error descriptions.
+
+## Measure intervals
+
 Instruments signposts are enabled by default. Pass `instrumentation:` to start
 or spawn. The nearest override applies to its descendants. Use `.disabled` to
 silence timing and `.automatic` to restore signposts.

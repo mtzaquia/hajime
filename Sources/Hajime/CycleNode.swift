@@ -142,6 +142,7 @@ enum Phase {
         if let key = child.key { failures[key] = nil }
         children.append(Child(node: child, handle: handle))
         var pending: [CycleNode] = []
+        if let old { child.timing.info.log(.replacing(old.id)) }
         old?.detach(.cancelled(.replaced), pending: &pending)
         child.predecessor = old?.teardown ?? predecessor
         // Publish only after the join chain is complete.
@@ -179,6 +180,7 @@ enum Phase {
 
     private func detach(_ outcome: Outcome, pending: inout [CycleNode]) {
         guard !closed else { return }
+        if case .cancelled(let reason) = outcome { timing.info.log(.stopping(reason)) }
         phase = .stopping(outcome)
         // Descendant subscriptions created by a parent observer will replay
         // this phase. Publish to existing streams before notifying observers.

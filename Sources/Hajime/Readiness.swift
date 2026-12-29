@@ -108,7 +108,7 @@ extension CycleNode {
     }
 }
 
-extension Hajime {
+extension Execution {
     /// Wait for this exact resident. Replacement ends this wait.
     public func ready(timeout: Duration? = nil) async throws where Definition: Resident {
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
@@ -125,7 +125,7 @@ extension Hajime {
     @discardableResult
     public func ready<C: Resident & Swappable>(
         _ type: C.Type, timeout: Duration? = nil
-    ) async throws -> Hajime<C> where C.ID == ByType {
+    ) async throws -> Execution<C> where C.ID == ByType {
         try await ready(type, id: ByType(), timeout: timeout)
     }
 
@@ -133,7 +133,7 @@ extension Hajime {
     @discardableResult
     public func ready<C: Resident & Swappable>(
         _ type: C.Type, id: C.ID, timeout: Duration? = nil
-    ) async throws -> Hajime<C> {
+    ) async throws -> Execution<C> {
         let key = Key(type, id)
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
         while true {
@@ -151,7 +151,7 @@ extension Hajime {
     }
 }
 
-extension Hajime where Definition: Ephemeral {
+extension Execution where Definition: Ephemeral {
     /// Wait for the result after cleanup. Cancelling this reader leaves the execution alone.
     public var value: Definition.Body.Output {
         get async throws {

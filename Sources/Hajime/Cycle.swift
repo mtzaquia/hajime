@@ -23,8 +23,30 @@
 import Foundation
 import Observation
 
+/// Starts resident lifecycles and configures process-wide diagnostics.
+public enum Hajime {
+    /// Register a root and begin startup on the main actor.
+    ///
+    /// Keep the returned execution alive. Registration returns before startup
+    /// completes. Call `ready()` to wait for required work.
+    @MainActor public static func start<Definition: Resident>(
+        _ definition: Definition, instrumentation: Instrumentation = .automatic
+    ) -> Execution<Definition> {
+        let node = CycleNode(definition, resident: true, instrumentation: instrumentation)
+        // Work uses a non-owning facade so an indefinitely suspended step
+        // cannot keep the external root token alive.
+        let updates = Updates<ResidentState>()
+        let map = Execution<Definition>.mapState
+        let root = Execution(definition, node: node, root: true, updates: updates, map: map)
+        let owner = Execution(definition, node: node, updates: updates, map: map)
+        owner.configure()
+        node.start(definition.steps.nodes, owner: owner)
+        return root
+    }
+}
+
 /// One execution of a definition. Keep the root alive until shutdown.
-@MainActor public final class Hajime<Definition: Cycle>: Observable {
+@MainActor public final class Execution<Definition: Cycle>: Observable {
     /// The definition installed at registration. Its business identity must stay stable.
     public nonisolated let definition: Definition
     let node: CycleNode
@@ -60,25 +82,11 @@ import Observation
         if root { node.close(.cancelled(.explicit)) }
     }
 
-    /// Register a root immediately. Initialization can still be running when this returns.
-    public static func start(
-        _ definition: Definition, instrumentation: Instrumentation = .automatic
-    ) -> Hajime<Definition> where Definition: Resident {
-        let node = CycleNode(definition, resident: true, instrumentation: instrumentation)
-        // Work uses a non-owning facade so an indefinitely suspended step
-        // cannot keep the external root token alive.
-        let root = Hajime(definition, node: node, root: true, map: mapState)
-        let owner = Hajime(definition, node: node, updates: root.updates, map: mapState)
-        owner.configure()
-        node.start(definition.steps.nodes, owner: owner)
-        return root
-    }
-
     /// Register a new child. A matching swappable predecessor is stopped and joined
     /// before the new work begins. Registration does not wait for readiness.
     @discardableResult
-    public func spawn<C: Resident>(_ definition: C, instrumentation: Instrumentation? = nil) -> Hajime<C> {
-        let child = register(definition, resident: true, map: Hajime<C>.mapState, instrumentation: instrumentation)
+    public func spawn<C: Resident>(_ definition: C, instrumentation: Instrumentation? = nil) -> Execution<C> {
+        let child = register(definition, resident: true, map: Execution<C>.mapState, instrumentation: instrumentation)
         if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
         return child
     }
@@ -87,10 +95,10 @@ import Observation
     @discardableResult
     public func spawn<C: Ephemeral, T, each A>(
         _ definition: C, instrumentation: Instrumentation? = nil
-    ) -> Hajime<C>
+    ) -> Execution<C>
     where C.Body == StepsBody<C, T, repeat each A> {
         let child = register(
-            definition, resident: false, map: Hajime<C>.mapState, instrumentation: instrumentation)
+            definition, resident: false, map: Execution<C>.mapState, instrumentation: instrumentation)
         if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
         return child
     }
@@ -98,9 +106,9 @@ import Observation
     func register<C: Cycle>(
         _ definition: C, resident: Bool, map: @escaping (Phase) -> C.State, answer: (any Sendable)? = nil,
         instrumentation: Instrumentation? = nil
-    ) -> Hajime<C> {
+    ) -> Execution<C> {
         let child = CycleNode(definition, resident: resident, parent: node, instrumentation: instrumentation)
-        let handle = Hajime<C>(definition, node: child, map: map)
+        let handle = Execution<C>(definition, node: child, map: map)
         if let answer { _ = child.suspension.offer(answer) }
         if !node.closed { handle.configure() }
         node.install(child, handle: handle)
@@ -108,13 +116,13 @@ import Observation
     }
 
     /// The active direct child with this definition type, including initialization.
-    public subscript<C: Swappable>(_ type: C.Type) -> Hajime<C>? where C.ID == ByType {
+    public subscript<C: Swappable>(_ type: C.Type) -> Execution<C>? where C.ID == ByType {
         self[type, id: ByType()]
     }
 
     /// The active direct child matching this business identity.
-    public subscript<C: Swappable>(_ type: C.Type, id id: C.ID) -> Hajime<C>? {
-        node.active(Key(type, id))?.handle as? Hajime<C>
+    public subscript<C: Swappable>(_ type: C.Type, id id: C.ID) -> Execution<C>? {
+        node.active(Key(type, id))?.handle as? Execution<C>
     }
 
     /// Fixed when teardown begins.
@@ -130,7 +138,7 @@ import Observation
     }
 }
 
-extension Hajime where Definition: Resident {
+extension Execution where Definition: Resident {
     /// True from successful startup until stopping begins, including ongoing background work.
     public var isReady: Bool { if case .ready = state { true } else { false } }
     static func mapState(_ phase: Phase) -> ResidentState {
@@ -144,7 +152,7 @@ extension Hajime where Definition: Resident {
     }
 }
 
-extension Hajime where Definition: Ephemeral {
+extension Execution where Definition: Ephemeral {
     static func mapState(_ phase: Phase) -> EphemeralState {
         switch phase {
         case .awaiting: .awaiting

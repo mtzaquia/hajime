@@ -33,7 +33,7 @@ counts a skipped milestone as complete and ignores unweighted background work.
 
 ```swift
 @MainActor
-func track(_ session: Hajime<Session>, display: (Double) -> Void) async {
+func track(_ session: Execution<Session>, display: (Double) -> Void) async {
     let weights = ["restore": 75, "routing": 25]
     var done: Set<String> = []
     for await step in session.progress {

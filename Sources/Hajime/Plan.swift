@@ -79,14 +79,14 @@ public struct Block<Owner: Cycle, Output: Sendable>: Sendable {
 
 /// One result builder checks owner, output, background eligibility and suspension placement.
 @resultBuilder public enum Builder<C: Cycle, Body: Sendable> {
-    public static func buildExpression<T>(_ step: Step<Hajime<C>, T>) -> Block<C, T> {
-        Block(nodes: [.step(Operation(step) { $0 as! Hajime<C> })])
+    public static func buildExpression<T>(_ step: Step<Execution<C>, T>) -> Block<C, T> {
+        Block(nodes: [.step(Operation(step) { $0 as! Execution<C> })])
     }
 
     // A single-expression startup step may end in a discardable spawn.
-    public static func buildExpression<D: Cycle>(_ step: Step<Hajime<C>, Hajime<D>>) -> Block<C, Void>
+    public static func buildExpression<D: Cycle>(_ step: Step<Execution<C>, Execution<D>>) -> Block<C, Void>
     where C: Resident, Body == StartupBody<C> {
-        Block(nodes: [.step(Operation(step) { $0 as! Hajime<C> })])
+        Block(nodes: [.step(Operation(step) { $0 as! Execution<C> })])
     }
 
     public static func buildExpression<T>(_ step: Step<Void, T>) -> Block<C, T> {

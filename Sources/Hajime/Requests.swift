@@ -62,12 +62,12 @@ public final class PendingRequest<Input: Request>: Sendable {
 
 /// Nearest registration wins, even during startup.
 public struct RequestHandlers<C: Cycle>: Sendable {
-    var entries: [ObjectIdentifier: @Sendable (Hajime<C>, any Sendable) async throws -> Void] = [:]
+    var entries: [ObjectIdentifier: @Sendable (Execution<C>, any Sendable) async throws -> Void] = [:]
 
     /// Start a chain. Resolve each request at its nearest registered provider.
     public static func handle<R: Request>(
         _ type: R.Type,
-        _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
+        _ body: @escaping @isolated(any) @Sendable (Execution<C>, PendingRequest<R>) async throws -> Void
     ) -> Self { Self().handle(type, body) }
 
     /// Start a chain. Resolve each request at its nearest registered provider.
@@ -83,7 +83,7 @@ public struct RequestHandlers<C: Cycle>: Sendable {
     /// Append a distinct request type. A second registration of the same type is invalid.
     public func handle<R: Request>(
         _ type: R.Type,
-        _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
+        _ body: @escaping @isolated(any) @Sendable (Execution<C>, PendingRequest<R>) async throws -> Void
     ) -> Self {
         var copy = self
         let key = ObjectIdentifier(type)
@@ -179,7 +179,7 @@ extension CycleNode {
     }
 }
 
-extension Hajime {
+extension Execution {
     /// Delegate to the nearest capability. Timeout withdraws the interaction.
     public func request<R: Request>(_ input: R, timeout: Duration? = nil) async throws -> R.Answer {
         guard !node.closed else { throw CancellationReason.parentStopped }

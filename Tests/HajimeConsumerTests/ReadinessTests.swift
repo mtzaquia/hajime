@@ -191,7 +191,7 @@ private struct Failed: Resident, Swappable {
         }
     }
     struct Child: Resident {
-        let parent: Hajime<Parent>
+        let parent: Execution<Parent>
         func onStop(_ outcome: Outcome) async {
             await #expect(throws: DependencyCycle.self) { try await parent.value }
         }

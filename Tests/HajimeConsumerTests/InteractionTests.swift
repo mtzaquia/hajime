@@ -205,7 +205,7 @@ private struct Listener: Resident, Swappable {
 @Test @MainActor func childDrainsQueuedEventsBeforeReentrantParentSend() async throws {
     struct Root: Resident {}
     struct Sink: Resident {
-        let root: Hajime<Root>
+        let root: Execution<Root>
         let log: Log
         var events: Events {
             .on(Int.self) { value in
@@ -380,7 +380,7 @@ private struct Listener: Resident, Swappable {
         }
     }
     struct Client: Resident {
-        let service: Hajime<Service>
+        let service: Execution<Service>
         var steps: Startup {
             Step("prompt") {
                 _ = await #expect(throws: CancellationReason.explicit) { try await service.request(Prompt()) }

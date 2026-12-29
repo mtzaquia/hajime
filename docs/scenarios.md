@@ -42,7 +42,7 @@ struct LinkAccount: Ephemeral, Swappable {
 
 @MainActor
 func acceptClaimedReturn(
-    session: Hajime<Session>, link: LinkAccount, authorization: Authorization
+    session: Execution<Session>, link: LinkAccount, authorization: Authorization
 ) async throws -> String? {
     guard let work = session.resume(link, with: authorization) else { return nil }
     return try await work.value

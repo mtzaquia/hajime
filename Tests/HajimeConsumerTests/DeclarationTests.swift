@@ -36,3 +36,17 @@ private struct Link: Ephemeral, Swappable {
     _ = Boot().steps
     _ = Link(id: 2).steps
 }
+
+@Test @MainActor func executionIsThePublicTypeForEveryLifetime() async throws {
+    let level: Hajime.DebugLogLevel = Hajime.debug
+    Hajime.debug = level
+    let app: Execution<Root> = Hajime.start(Root())
+    let session: Execution<Session> = app.spawn(Session())
+    let active: Execution<Session>? = app[Session.self]
+    #expect(active === session)
+    let pending: Execution<Link> = session.spawn(Link(id: 1))
+    let resumed: Execution<Link>? = session.resume(Link(id: 1), with: Reply(code: 7))
+    #expect(resumed === pending)
+    #expect(try await pending.value == 7)
+    await app.stop()
+}

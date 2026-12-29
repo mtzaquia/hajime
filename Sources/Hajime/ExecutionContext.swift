@@ -82,6 +82,7 @@ extension CycleNode {
         launch {
             do {
                 if restoring {
+                    self.timing.info.log(.restored)
                     for op in instructions.operations { self.progress.report(UUID(), op.name, .skipped) }
                 }
                 let work = restoring ? Array(instructions.suffix(1)) : instructions
@@ -115,6 +116,8 @@ extension CycleNode {
             case .step(let op):
                 output = try await perform(op, owner: owner, budget: budget)
             case .parallel(let branches):
+                timing.info.log(.parallel(count: branches.count, started: true))
+                defer { timing.info.log(.parallel(count: branches.count, started: false)) }
                 try await withThrowingDiscardingTaskGroup { group in
                     for branch in branches {
                         group.addTask {
@@ -163,6 +166,7 @@ extension CycleNode {
                 for condition in op.conditions {
                     try Task.checkCancellation()
                     guard await condition() else {
+                        timing.info.log(.skipped(op.name))
                         await progress.report(occurrence, op.name, .skipped)
                         return () as any Sendable
                     }
