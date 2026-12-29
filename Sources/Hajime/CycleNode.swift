@@ -65,7 +65,7 @@ enum Phase {
     private(set) var phase: Phase
     private(set) var teardown: Task<Void,Never>?
     var jobs: [UUID: Task<Void,Never>] = [:]
-    lazy var answers = AsyncStream<any Sendable>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    let suspension = Suspension()
     var output: (any Sendable)?
     var predecessor: Task<Void,Never>?
 
@@ -174,6 +174,7 @@ enum Phase {
         }
         if resident { waiters.wake(all: true) }
 
+        suspension.cancel()
         events.removeAll()
         requests.removeAll()
         drainInbox()

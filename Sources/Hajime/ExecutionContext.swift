@@ -47,11 +47,15 @@ extension CycleNode {
         return task
     }
 
-    func start(_ instructions: [Instruction], owner: any Sendable) {
+    func start(_ instructions: [Instruction], owner: any Sendable, restoring: Bool = false) {
         progress.discover(instructions)
         launch {
             do {
-                let result = try await self.execute(instructions, owner: owner)
+                if restoring {
+                    for op in instructions.operations { self.progress.report(UUID(), op.name, .skipped) }
+                }
+                let work = restoring ? Array(instructions.suffix(1)) : instructions
+                let result = try await self.execute(work, owner: owner)
                 guard !self.closed else { return }
                 if case .initializing = self.phase {
                     self.transition(.ready)
@@ -88,10 +92,11 @@ extension CycleNode {
             case .background(let duration, let nodes):
                 try await background(nodes, duration: duration, owner: owner)
             case .awaiting(let build):
-                transition(.awaiting)
-                var iterator = answers.stream.makeAsyncIterator()
-                guard let answer = await iterator.next(), !closed else { throw CancellationError() }
-                transition(.running)
+                if !suspension.accepted { transition(.awaiting) }
+                guard !closed else { throw CancellationError() }
+                let answer = try await suspension.wait()
+                guard !closed else { throw CancellationError() }
+                if case .awaiting = phase { transition(.running) }
                 let continuation = build(answer)
                 progress.discover(continuation)
                 return try await execute(continuation, owner: owner)

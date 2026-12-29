@@ -61,9 +61,10 @@ import Observation
         return child
     }
 
-    private func register<C: Cycle>(_ definition: C, resident: Bool, map: @escaping (Phase) -> C.State) -> Hajime<C> {
+    func register<C: Cycle>(_ definition: C, resident: Bool, map: @escaping (Phase) -> C.State, answer: (any Sendable)? = nil) -> Hajime<C> {
         let child = CycleNode(definition, resident: resident, parent: node)
         let handle = Hajime<C>(definition, node: child, map: map)
+        if let answer { _ = child.suspension.offer(answer) }
         if !node.closed { handle.configure() }
         node.install(child, handle: handle)
         return handle
@@ -94,7 +95,7 @@ import Observation
 
 extension Hajime where Definition: Resident {
     public var isReady: Bool { if case .ready = state { true } else { false } }
-    private static func mapState(_ phase: Phase) -> ResidentState {
+    static func mapState(_ phase: Phase) -> ResidentState {
         switch phase {
         case .ready: .ready
         case .stopping(let outcome): .stopping(outcome)
@@ -106,7 +107,7 @@ extension Hajime where Definition: Resident {
 }
 
 extension Hajime where Definition: Ephemeral {
-    private static func mapState(_ phase: Phase) -> EphemeralState {
+    static func mapState(_ phase: Phase) -> EphemeralState {
         switch phase {
         case .awaiting: .awaiting
         case .stopping(let outcome): .stopping(outcome)
