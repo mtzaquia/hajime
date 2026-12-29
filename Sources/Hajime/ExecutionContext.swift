@@ -52,7 +52,8 @@ extension CycleNode {
     /// once registration closes, including work released from startup.
     @discardableResult
     func launch(
-        priority: TaskPriority? = nil, onRejection: (@MainActor () -> Void)? = nil,
+        priority: TaskPriority? = nil, withdraw: (@Sendable () -> Void)? = nil,
+        onRejection: (@MainActor () -> Void)? = nil,
         _ body: @escaping @MainActor @Sendable () async -> Void
     ) -> Task<Void, Never>? {
         guard !closed else { onRejection?(); return nil }
@@ -65,7 +66,7 @@ extension CycleNode {
             predecessor = nil
             await body()
         }
-        jobs[token] = task
+        jobs[token] = Job(task: task, withdraw: withdraw)
         return task
     }
 
@@ -108,7 +109,7 @@ extension CycleNode {
                 try await withThrowingDiscardingTaskGroup { group in
                     for branch in branches {
                         group.addTask {
-                            _ = try await self.execute(branch, owner: owner, budget: budget)
+                            _ = try await self.execute([branch], owner: owner, budget: budget)
                         }
                     }
                 }
@@ -165,6 +166,7 @@ extension CycleNode {
                     let result = try await op.run(owner)
                     try Task.checkCancellation()
                     span?.finish(.succeeded)
+                    await progress.report(occurrence, op.name, .succeeded)
                     return result
                 } catch {
                     budget?.close()
@@ -174,11 +176,9 @@ extension CycleNode {
             }
         }
         do {
-            let result = try await withTaskCancellationHandler {
+            return try await withTaskCancellationHandler {
                 try await task.value
             } onCancel: { task.cancel() }
-            if !progress.isSkipped(occurrence) { progress.report(occurrence, op.name, .succeeded) }
-            return result
         } catch {
             if CancellationReason.isCancellation(error) {
                 progress.report(occurrence, op.name, .cancelled)

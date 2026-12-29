@@ -52,6 +52,7 @@ private struct Host: Resident {
     let reader = Task { try await session.request(Prompt()) }
     try await until { ui.pending != nil }
     app.spawn(Session())
+    #expect(ui.pending?.finish() == false)
     await #expect(throws: CancellationReason.replaced) { try await reader.value }
     guard case .cancelled(.replaced) = ui.stopped else { Issue.record("missing cancellation"); return }
     #expect(ui.pending?.finish() == false)
@@ -99,7 +100,7 @@ private struct Listener: Resident, Swappable {
         let gate: Gate
         let log: Log
         var steps: Startup {
-            Step("mount") { @MainActor app in app.spawn(Listener(log: log, gate: gate)); return () }
+            Step("mount") { @MainActor app in app.spawn(Listener(log: log, gate: gate)) }
         }
     }
     let log = Log()
@@ -192,4 +193,28 @@ private struct Listener: Resident, Swappable {
     try await app.ready(Listener.self)
     #expect(log.entries.isEmpty)
     await app.stop()
+}
+
+@Test @MainActor func childDrainsQueuedEventsBeforeReentrantParentSend() async throws {
+    struct Root: Resident {}
+    struct Sink: Resident {
+        let root: Hajime<Root>
+        let log: Log
+        var events: Events {
+            .on(Int.self) { value in
+                log.entries.append(value)
+                if value == 1 { root.send(3) }
+                return .handled
+            }
+        }
+    }
+    let root = Hajime.start(Root())
+    try await root.ready()
+    let log = Log()
+    let child = root.spawn(Sink(root: root, log: log))
+    root.send(1)
+    root.send(2)
+    try await child.ready()
+    #expect(log.entries == [1, 2, 3])
+    await root.stop()
 }

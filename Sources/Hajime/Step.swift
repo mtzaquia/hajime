@@ -73,7 +73,7 @@ struct Operation: Sendable {
 
 enum Instruction: Sendable {
     case step(Operation)
-    case parallel([[Instruction]])
+    case parallel([Instruction])
     case background(Duration, [Instruction])
     case awaiting(@Sendable (any Sendable) -> [Instruction])
 }

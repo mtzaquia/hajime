@@ -37,9 +37,9 @@ public struct StepsBody<Owner: Cycle, Output: Sendable, each Answer: Sendable>: 
 
 /// Independent child branches. Failure cancels unfinished siblings.
 public struct Parallel<Owner: Cycle, Body: Sendable>: Sendable {
-    let branches: [[Instruction]]
+    let branches: [Instruction]
     public init(@Builder<Owner, Body> _ content: () -> Block<Owner, Void>) {
-        branches = content().nodes.map { [$0] }
+        branches = content().nodes
     }
 }
 
@@ -74,6 +74,12 @@ public struct Block<Owner: Cycle, Output: Sendable>: Sendable {
 /// One result builder checks owner, output, background eligibility and suspension placement.
 @resultBuilder public enum Builder<C: Cycle, Body: Sendable> {
     public static func buildExpression<T>(_ step: Step<Hajime<C>,T>) -> Block<C,T> {
+        Block(nodes: [.step(Operation(step) { $0 as! Hajime<C> })])
+    }
+
+    // A single-expression startup step may end in a discardable spawn.
+    public static func buildExpression<D: Cycle>(_ step: Step<Hajime<C>, Hajime<D>>) -> Block<C, Void>
+    where C: Resident, Body == StartupBody<C> {
         Block(nodes: [.step(Operation(step) { $0 as! Hajime<C> })])
     }
 

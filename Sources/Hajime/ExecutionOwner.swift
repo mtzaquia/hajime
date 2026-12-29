@@ -34,31 +34,20 @@ extension Error {
     }
 }
 
-// A new owner replaces the caller's identity. Inline plans inherit it.
-// Released groups still belong to their boot attempt for cancellation.
+// A child task inherits task locals. Expire the self-wait guard when
+// the originating operation returns, including for escaped tasks.
 struct ExecutionOwner: Sendable {
-    // A Task created by app code copies task locals. Its self-wait guard
-    // expires when the originating closure returns, even if it entered a
-    // nested plan in the meantime. Structured children finish within the scope.
     private final class Invocation: Sendable {
         let owner: ExecutionOwner
-        let parent: Invocation?
         let active = OSAllocatedUnfairLock(initialState: true)
 
-        init(_ owner: ExecutionOwner, parent: Invocation?) {
-            self.owner = owner
-            self.parent = parent
-        }
-
-        var isActive: Bool {
-            active.withLock { $0 } && (parent?.isActive ?? true)
-        }
+        init(_ owner: ExecutionOwner) { self.owner = owner }
     }
 
     @TaskLocal private static var scope: Invocation?
 
     static var current: ExecutionOwner? {
-        guard let scope, scope.isActive else { return nil }
+        guard let scope, scope.active.withLock({ $0 }) else { return nil }
         return scope.owner
     }
 
@@ -66,19 +55,6 @@ struct ExecutionOwner: Sendable {
     // participate in the work that the observer is measuring.
     static func observing<T>(_ body: () -> T) -> T {
         $scope.withValue(nil, operation: body)
-    }
-
-    static func scoped<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
-        guard let owner = current else { return try await operation() }
-        return try await owner.run(parent: scope, operation)
-    }
-
-    private func run<T: Sendable>(
-        parent: Invocation?, _ operation: @Sendable () async throws -> T
-    ) async rethrows -> T {
-        let scope = Invocation(self, parent: parent)
-        defer { scope.active.withLock { $0 = false } }
-        return try await Self.$scope.withValue(scope) { try await operation() }
     }
 
     let id: UUID
@@ -93,6 +69,8 @@ struct ExecutionOwner: Sendable {
     }
 
     func run<T: Sendable>(_ work: @Sendable () async throws -> T) async rethrows -> T {
-        try await run(parent: nil, work)
+        let invocation = Invocation(self)
+        defer { invocation.active.withLock { $0 = false } }
+        return try await Self.$scope.withValue(invocation) { try await work() }
     }
 }

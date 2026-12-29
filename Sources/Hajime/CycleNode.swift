@@ -89,7 +89,11 @@ enum Phase {
     private var cleanup: (@Sendable (Outcome) async -> Void)?
     private(set) var phase: Phase
     private(set) var teardown: Task<Void,Never>?
-    var jobs: [UUID: Task<Void,Never>] = [:]
+    struct Job {
+        let task: Task<Void, Never>
+        let withdraw: (@Sendable () -> Void)?
+    }
+    var jobs: [UUID: Job] = [:]
     let suspension = Suspension()
     var output: (any Sendable)?
     var predecessor: Task<Void,Never>?
@@ -170,7 +174,9 @@ enum Phase {
         guard !closed else { return }
         phase = .stopping(outcome)
         let descendants = children
-        let tasks = Array(jobs.values)
+        // Revoke callbacks before observers can act on the replacement.
+        for job in jobs.values { job.withdraw?() }
+        let tasks = jobs.values.map(\.task)
         teardown = Task {
             if resident { endExecution(outcome.error) }
             let span = timing.begin(.teardown)
@@ -223,7 +229,7 @@ enum Phase {
         events.removeAll()
         requests.removeAll()
         drainInbox()
-        for task in jobs.values { task.cancel() }
+        for job in jobs.values { job.task.cancel() }
         status.publish()
         parent?.membership.publish()
     }

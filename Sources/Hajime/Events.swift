@@ -104,11 +104,11 @@ extension Hajime {
     var remaining: ArraySlice<Recipient>
     var deferred: Set<UUID>?
 
-    func deliver() {
+    func deliver(draining receiver: CycleNode? = nil) {
         var tail = remaining
         while let recipient = tail.popFirst() {
             guard let node = recipient.node, !node.closed else { continue }
-            if case .initializing = node.phase {
+            if receiver !== node && node.defersDelivery {
                 var waiting = self
                 waiting.remaining = [recipient] + tail
                 node.inbox.append(waiting)
@@ -129,6 +129,11 @@ extension Hajime {
 extension CycleNode {
     typealias EventHandler = @MainActor (any Sendable, @escaping @MainActor () -> Void) -> Bool
 
+    fileprivate var defersDelivery: Bool {
+        if case .initializing = phase { return true }
+        return draining || !inbox.isEmpty
+    }
+
     private func snapshot(_ type: ObjectIdentifier, excluding: Set<UUID> = []) -> [Recipient] {
         var result: [Recipient] = []
         func visit(_ node: CycleNode) {
@@ -145,6 +150,10 @@ extension CycleNode {
     func admit(_ event: any Sendable) {
         guard !closed else { return }
         incoming.append(event)
+        routeIncoming()
+    }
+
+    private func routeIncoming() {
         guard !routing else { return }
         routing = true
         defer { routing = false; incoming.removeAll() }
@@ -163,7 +172,7 @@ extension CycleNode {
         }
     }
 
-    func admitOrdinary(_ event: any Sendable, type: ObjectIdentifier, excluding: Set<UUID>) {
+    func admitOrdinary(_ event: any Sendable, type: ObjectIdentifier, excluding: Set<UUID>, fromInbox: Bool = false) {
         var route = Route(event: event, type: type, remaining: [])
         if case .initializing = phase {
             route.deferred = excluding
@@ -174,7 +183,7 @@ extension CycleNode {
         // A ready branch must not block an active interceptor behind an unready resident.
         let ordered = candidates.filter { $0.node?.resident == false } + candidates.filter { $0.node?.resident == true }
         route.remaining = ordered[...]
-        route.deliver()
+        route.deliver(draining: fromInbox ? self : nil)
     }
 
     func drainInbox() {
@@ -182,18 +191,19 @@ extension CycleNode {
         draining = true
         let wasRouting = routing
         routing = true
-        let queued = inbox
-        inbox.removeAll()
-        for route in queued {
+        // A handler may synchronously send through a different entry point.
+        // Those routes join the tail even when this node is already ready.
+        var index = 0
+        while index < inbox.count {
+            let route = inbox[index]
+            index += 1
             if let excluded = route.deferred {
-                if !closed { admitOrdinary(route.event, type: route.type, excluding: excluded) }
-            } else { route.deliver() }
+                if !closed { admitOrdinary(route.event, type: route.type, excluding: excluded, fromInbox: true) }
+            } else { route.deliver(draining: self) }
         }
+        inbox.removeAll()
         routing = wasRouting
         draining = false
-        if !routing, !incoming.isEmpty {
-            let last = incoming.removeLast()
-            admit(last)
-        }
+        if !incoming.isEmpty { routeIncoming() }
     }
 }

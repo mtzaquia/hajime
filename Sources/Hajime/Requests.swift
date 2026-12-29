@@ -107,12 +107,16 @@ private final class RequestChannel<Answer: Sendable>: Sendable {
 
     @discardableResult func send(_ reply: Reply) -> Bool {
         let accepted = state.withLock {
-            guard !$0.accepted,  $0.closed == nil else { return false }
+            guard !$0.accepted, $0.closed == nil else { return false }
             $0.accepted = true
             return true
         }
         if accepted { signals.continuation.yield(.answer(reply)) }
         return accepted
+    }
+
+    func withdraw() {
+        state.withLock { $0.accepted = true }
     }
 
     func register(_ cleanup: @escaping Cleanup) {
@@ -174,7 +178,7 @@ extension Hajime {
         let owner = ExecutionOwner.current ?? ExecutionOwner(node.id)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                node.launch(onRejection: {
+                node.launch(withdraw: channel.withdraw, onRejection: {
                     span?.finish(.cancelled)
                     continuation.resume(throwing: self.node.phase.outcome?.error ?? CancellationReason.parentStopped)
                 }) {
@@ -218,6 +222,7 @@ extension Hajime {
                 }
             }
         } onCancel: {
+            channel.withdraw()
             channel.signals.continuation.yield(.failed(CancellationReason.explicit))
         }
     }

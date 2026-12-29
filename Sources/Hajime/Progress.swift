@@ -100,11 +100,6 @@ public struct StepProgress: Identifiable, Sendable {
         updates.send(step)
     }
 
-    func isSkipped(_ id: UUID) -> Bool {
-        if case .skipped = latest[id]?.phase { return true }
-        return false
-    }
-
     func begin(_ id: UUID, _ name: String, _ budget: Budget?) {
         report(id, name, .running)
         guard let budget else { return }
@@ -127,7 +122,7 @@ extension Array where Element == Instruction {
         flatMap { node -> [Operation] in
             switch node {
             case .step(let op): [op]
-            case .parallel(let branches): branches.flatMap(\.operations)
+            case .parallel(let branches): branches.operations
             case .background(_, let group): group.operations
             case .awaiting: []
             }
