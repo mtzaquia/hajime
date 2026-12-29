@@ -6,11 +6,12 @@ import os
 private struct Consent: Request {}
 private struct Pipeline: Resident {
     var requests: Requests { .handle(Consent.self) { request in request.finish() } }
+    @StepBuilder var inputs: Steps<Void> {
+        Step("same") { _ in await Task.yield() }
+        Step("same") { app in try await app.request(Consent()) }
+    }
     var steps: Startup {
-        Parallel {
-            Step("same") { _ in await Task.yield() }
-            Step("same") { app in try await app.request(Consent()) }
-        }
+        Parallel { inputs }
         Background(waitingUpTo: .seconds(1)) { Step("optional") {}.when { false } }
     }
 }

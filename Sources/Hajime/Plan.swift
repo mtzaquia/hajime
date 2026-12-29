@@ -38,9 +38,18 @@ public struct StepsBody<Owner: Cycle, Output: Sendable, each Answer: Sendable>: 
 /// Independent child branches. Failure cancels unfinished siblings.
 public struct Parallel<Owner: Cycle, Body: Sendable>: Sendable {
     let branches: [Instruction]
-    /// Each declaration is a branch. The next step waits for all required branches.
-    public init(@Builder<Owner, Body> _ content: () -> Block<Owner, Void>) {
-        branches = content().nodes
+    /// Each declaration is a branch, including those in reusable steps and
+    /// directly nested parallel groups. A background sequence keeps its own
+    /// budget. The next step waits for all required branches.
+    public init(@Builder<Owner, Body> _ content: () -> Builder<Owner, Body>.Block<Void>) {
+        // Inner groups already flattened their children at construction.
+        branches = content().nodes.reduce(into: []) { result, node in
+            if case .parallel(let children) = node {
+                result.append(contentsOf: children)
+            } else {
+                result.append(node)
+            }
+        }
     }
 }
 
@@ -73,32 +82,41 @@ public struct Awaiting<Owner: Cycle, Answer: Sendable, Output: Sendable>: Sendab
     }
 }
 
-/// An intermediate builder result, preserving the last step's output.
-public struct Block<Owner: Cycle, Output: Sendable>: Sendable {
-    let nodes: [Instruction]
-}
+/// An intermediate result for the owner's lifecycle declaration.
+public typealias Block<Owner: Cycle, Output: Sendable> = Builder<Owner, Owner.Body>.Block<Output>
 
 /// One result builder checks owner, output, background eligibility and suspension placement.
 @resultBuilder public enum Builder<C: Cycle, Body: Sendable> {
-    public static func buildExpression<T>(_ step: Step<Execution<C>, T>) -> Block<C, T> {
+    /// An intermediate result bound to this builder's owner and declaration context.
+    public struct Block<Output: Sendable>: Sendable {
+        let nodes: [Instruction]
+    }
+
+    public static func buildExpression<T>(_ step: Step<Execution<C>, T>) -> Block<T> {
         Block(nodes: [.step(Operation(step) { $0 as! Execution<C> })])
     }
 
-    // A single-expression startup step may end in a discardable spawn.
-    public static func buildExpression<D: Cycle>(_ step: Step<Execution<C>, Execution<D>>) -> Block<C, Void>
-    where C: Resident, Body == StartupBody<C> {
+    // Resident steps can discard a spawn both inline and in helpers. An
+    // ephemeral can return the child handle as its value, so preserve it there.
+    public static func buildExpression<D: Cycle>(_ step: Step<Execution<C>, Execution<D>>) -> Block<Void>
+    where C: Resident {
         Block(nodes: [.step(Operation(step) { $0 as! Execution<C> })])
     }
 
-    public static func buildExpression<T>(_ step: Step<Void, T>) -> Block<C, T> {
+    public static func buildExpression<T>(_ step: Step<Void, T>) -> Block<T> {
         Block(nodes: [.step(Operation(step) { _ in () })])
     }
 
-    public static func buildExpression(_ group: Parallel<C, Body>) -> Block<C, Void> {
+    /// Insert the owner's steps inline. The empty answer pack excludes suspension points.
+    public static func buildExpression<T>(_ steps: StepsBody<C, T>) -> Block<T> {
+        Block(nodes: steps.nodes)
+    }
+
+    public static func buildExpression(_ group: Parallel<C, Body>) -> Block<Void> {
         Block(nodes: [.parallel(group.branches)])
     }
 
-    public static func buildExpression(_ group: Background<C>) -> Block<C, Void>
+    public static func buildExpression(_ group: Background<C>) -> Block<Void>
     where C: Resident, Body == StartupBody<C> {
         Block(nodes: [group.node])
     }
@@ -106,32 +124,33 @@ public struct Block<Owner: Cycle, Output: Sendable>: Sendable {
     public static func buildExpression<A, T>(_ wait: Awaiting<C, A, T>) -> Awaiting<C, A, T>
     where Body == StepsBody<C, T, A> { wait }
 
-    public static func buildBlock() -> Block<C, Void> { Block(nodes: []) }
-    public static func buildPartialBlock<T>(first: Block<C, T>) -> Block<C, T> { first }
-    public static func buildPartialBlock<T>(accumulated: Block<C, Void>, next: Block<C, T>) -> Block<C, T> {
+    public static func buildBlock() -> Block<Void> { Block(nodes: []) }
+    public static func buildPartialBlock<T>(first: Block<T>) -> Block<T> { first }
+    public static func buildPartialBlock<T>(accumulated: Block<Void>, next: Block<T>) -> Block<T> {
         Block(nodes: accumulated.nodes + next.nodes)
     }
     public static func buildPartialBlock<A, T>(first: Awaiting<C, A, T>) -> StepsBody<C, T, A> {
         StepsBody(nodes: [first.node])
     }
     public static func buildPartialBlock<A, T>(
-        accumulated: Block<C, Void>, next: Awaiting<C, A, T>
+        accumulated: Block<Void>, next: Awaiting<C, A, T>
     ) -> StepsBody<C, T, A> {
         StepsBody(nodes: accumulated.nodes + [next.node])
     }
-    public static func buildOptional(_ block: Block<C, Void>?) -> Block<C, Void> {
+    public static func buildOptional(_ block: Block<Void>?) -> Block<Void> {
         block ?? buildBlock()
     }
-    public static func buildEither<T>(first: Block<C, T>) -> Block<C, T> { first }
-    public static func buildEither<T>(second: Block<C, T>) -> Block<C, T> { second }
-    public static func buildArray(_ blocks: [Block<C, Void>]) -> Block<C, Void> {
+    public static func buildEither<T>(first: Block<T>) -> Block<T> { first }
+    public static func buildEither<T>(second: Block<T>) -> Block<T> { second }
+    public static func buildArray(_ blocks: [Block<Void>]) -> Block<Void> {
         Block(nodes: blocks.flatMap(\.nodes))
     }
-    public static func buildFinalResult(_ body: Block<C, Void>) -> Block<C, Void> { body }
-    public static func buildFinalResult(_ body: Block<C, Void>) -> StartupBody<C> where C: Resident {
+    public static func buildFinalResult(_ body: Block<Void>) -> Block<Void> { body }
+    public static func buildFinalResult(_ body: Block<Void>) -> StartupBody<C>
+    where C: Resident, Body == StartupBody<C> {
         StartupBody(nodes: body.nodes)
     }
-    public static func buildFinalResult<T>(_ body: Block<C, T>) -> StepsBody<C, T> {
+    public static func buildFinalResult<T>(_ body: Block<T>) -> StepsBody<C, T> where Body: StepList {
         StepsBody(nodes: body.nodes)
     }
     public static func buildFinalResult<A, T>(_ body: StepsBody<C, T, A>) -> StepsBody<C, T, A> { body }

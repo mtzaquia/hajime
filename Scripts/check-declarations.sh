@@ -16,7 +16,7 @@ awk '
 typecheck || { cat "$dir/log"; exit 1; }
 
 check() {
-    printf 'import Hajime\nstruct Probe: Ephemeral { var steps: %s { %s } }\n' "$1" "$2" > "$dir/Probe.swift"
+    printf 'import Hajime\nstruct Probe: %s { %s var steps: %s { %s } }\n' "${4:-Ephemeral}" "${3:-}" "$1" "$2" > "$dir/Probe.swift"
     typecheck
 }
 reject() {
@@ -38,3 +38,17 @@ reject 'Steps<Void, Int>' 'Step("missing") {}'
 reject 'Steps<Void, Int>' 'Awaiting { (reply: String) in Step("bad") {} }'
 reject 'Steps<Void, Int>' 'if Bool.random() { Awaiting { _ in Step("bad") {} } }'
 reject 'Steps<Void, Int>' 'Parallel { Awaiting { _ in Step("bad") {} } }'
+
+# Reusable declarations are inline and must match their owner and output.
+check 'Steps<Int>' 'answer' '@StepBuilder var answer: Steps<Int> { Step("value") { 1 } };' || { cat "$dir/log"; exit 1; }
+reject 'Steps<Void>' 'answer; Step("after") {}' '@StepBuilder var answer: Steps<Int> { Step("value") { 1 } };'
+reject 'Steps<Void>' 'Other().helper' 'struct Other: Resident { @StepBuilder var helper: Steps<Void> { Step("other") {} } };'
+reject 'Startup' 'helper' '@StepBuilder var helper: Steps<Void> { Background { Step("cache") {} } };' Resident
+reject 'Startup' 'helper' '@StepBuilder var helper: Steps<Void> { Parallel { Background { Step("cache") {} } } };' Resident
+reject 'Steps<Void, Int>' 'helper' '@StepBuilder var helper: Steps<Void, Int> { Awaiting { _ in Step("end") {} } };'
+reject 'Steps<Void>' 'helper' '@Builder<Self, Steps<Void, Int>> var helper: Steps<Void, Int> { Awaiting { _ in Step("end") {} } };'
+reject 'Startup' 'Background { helper }' '@Builder<Self, Startup> var helper: Steps<Void> { Background { Step("bad") {} } };' Resident
+startup='@Builder<Self, Startup> func cache() -> Block<Self, Void> { Background { Step("cache") {} } };'
+check 'Startup' 'Parallel(cache)' "$startup" Resident || { cat "$dir/log"; exit 1; }
+reject 'Startup' 'Background { Parallel(cache) }' "$startup" Resident
+reject 'Startup' 'helper' "$startup @StepBuilder var helper: Steps<Void> { Parallel(cache) };" Resident

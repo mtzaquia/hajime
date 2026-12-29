@@ -89,6 +89,17 @@ public protocol Cycle: Sendable {
 extension Cycle {
     public typealias Events = EventHandlers<Self>
     public typealias Requests = RequestHandlers<Self>
+    /// A helper returns `Steps<Output>`. Only an ephemeral's own `steps`
+    /// declaration can add an answer type for ``Awaiting``.
+    public typealias Steps<T: Sendable, each Answer: Sendable> = StepsBody<Self, T, repeat each Answer>
+    /// Extract steps into a computed property or function on a cycle.
+    ///
+    /// Hajime inserts the declarations inline. Inside ``Parallel``, each
+    /// top-level step becomes a separate branch. Keep ``Background`` and
+    /// ``Awaiting`` in the enclosing lifecycle. Annotate helpers that read
+    /// main-actor state with `@MainActor`.
+    public typealias StepBuilder = Builder<Self, Steps<Void>>
+
     public var events: Events { .init() }
     public var requests: Requests { .init() }
     public func onStop(_ outcome: Outcome) async {}
@@ -104,10 +115,6 @@ extension Resident {
 
 /// Finite work ending in the result of its last step.
 public protocol Ephemeral: Cycle where State == EphemeralState, Body: StepList {}
-
-extension Ephemeral {
-    public typealias Steps<T: Sendable, each Answer: Sendable> = StepsBody<Self, T, repeat each Answer>
-}
 
 /// A single implicit identity per definition type and direct parent.
 public struct ByType: Hashable, Sendable {

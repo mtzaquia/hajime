@@ -13,12 +13,15 @@ private struct Checkout: Ephemeral, Swappable {
     let capture: @Sendable (String) async throws -> Receipt
 
     var steps: Steps<Receipt, PaymentReturn> {
-        Awaiting { reply in
-            if case .captured(let receiptID) = reply {
-                Step("fetch-receipt") { try await fetchReceipt(receiptID) }
-            } else {
-                Step("capture") { try await capture(id) }
-            }
+        Awaiting { reply in complete(reply) }
+    }
+
+    @StepBuilder
+    private func complete(_ reply: PaymentReturn) -> Steps<Receipt> {
+        if case .captured(let receiptID) = reply {
+            Step("fetch-receipt") { try await fetchReceipt(receiptID) }
+        } else {
+            Step("capture") { try await capture(id) }
         }
     }
 }
