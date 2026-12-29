@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 /// A key is always local to the immediate parent. Capture it once during registration.
 struct Key: Hashable {
@@ -54,7 +55,9 @@ enum Phase {
     let progress = ProgressFeed()
     var failures: [Key: any Error] = [:]
     var publishState: ((Phase) -> Void)?
-    let id = UUID()
+    nonisolated let timing: Timing
+    nonisolated var id: UUID { timing.info.id }
+    var executionSpan: Span?
     let key: Key?
     let resident: Bool
     weak var parent: CycleNode?
@@ -69,7 +72,11 @@ enum Phase {
     var output: (any Sendable)?
     var predecessor: Task<Void,Never>?
 
-    init<C: Cycle>(_ definition: C, resident: Bool, parent: CycleNode? = nil) {
+    init<C: Cycle>(_ definition: C, resident: Bool, parent: CycleNode? = nil, instrumentation: Instrumentation? = nil) {
+        timing = Timing(
+            info: ExecutionInfo(id: UUID(), parentID: parent?.id, name: String(describing: C.self)),
+            configuration: instrumentation ?? parent?.timing.configuration ?? .automatic
+        )
         self.parent = parent
         self.resident = resident
         key = (definition as? any Swappable)?.key
@@ -119,9 +126,16 @@ enum Phase {
             waiters.wake()
             if let key { parent?.waiters.wake(key) }
         }
+        if case .ready = next { endExecution(nil) }
         publishState?(phase)
         status.publish()
         if case .ready = next { drainInbox() }
+    }
+
+    private func endExecution(_ error: (any Error)?) {
+        let span = executionSpan
+        executionSpan = nil
+        span?.finish(.init(error))
     }
 
     func close(_ outcome: Outcome) {
@@ -136,6 +150,13 @@ enum Phase {
         let descendants = children
         let tasks = Array(jobs.values)
         teardown = Task {
+            if resident { endExecution(outcome.error) }
+            let span = timing.begin(.teardown)
+            let warning = Task.detached(priority: .utility) {
+                try await Task.sleep(for: .seconds(5))
+                logger.warning("Teardown still waiting after 5s")
+            }
+            defer { warning.cancel() }
             for task in tasks { await task.value }
             await predecessor?.value
             for child in descendants { await child.node.teardown?.value }
@@ -143,6 +164,8 @@ enum Phase {
                 self.cleanup = nil
                 await ExecutionOwner(id).run { await cleanup(outcome) }
             }
+            span?.finish(.succeeded)
+            if !resident { endExecution(outcome.error) }
             phase = .ended(outcome)
             parent?.children.removeAll { $0.node === self }
             waiters.wake()

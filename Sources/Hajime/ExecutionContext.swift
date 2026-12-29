@@ -48,6 +48,7 @@ extension CycleNode {
     }
 
     func start(_ instructions: [Instruction], owner: any Sendable, restoring: Bool = false) {
+        executionSpan = timing.begin(resident ? .startup : .execution)
         progress.discover(instructions)
         launch {
             do {
@@ -92,9 +93,7 @@ extension CycleNode {
             case .background(let duration, let nodes):
                 try await background(nodes, duration: duration, owner: owner)
             case .awaiting(let build):
-                if !suspension.accepted { transition(.awaiting) }
-                guard !closed else { throw CancellationError() }
-                let answer = try await suspension.wait()
+                let answer = try await waitForAnswer()
                 guard !closed else { throw CancellationError() }
                 if case .awaiting = phase { transition(.running) }
                 let continuation = build(answer)
@@ -106,10 +105,25 @@ extension CycleNode {
         return output
     }
 
+    private func waitForAnswer() async throws -> any Sendable {
+        let span = suspension.accepted ? nil : timing.begin(.awaiting)
+        if !suspension.accepted { transition(.awaiting) }
+        do {
+            guard !closed else { throw CancellationError() }
+            let answer = try await suspension.wait()
+            span?.finish(.succeeded)
+            return answer
+        } catch {
+            span?.finish(.cancelled)
+            throw error
+        }
+    }
+
     private func perform(
         _ op: Operation, owner: any Sendable, budget: Budget?
     ) async throws -> any Sendable {
         let execution = ExecutionOwner(id, required: true, budget: budget)
+        let timing = self.timing
         let occurrence = UUID()
         let progress = self.progress
         let task = Task(priority: op.priority) {
@@ -122,14 +136,17 @@ extension CycleNode {
                     }
                 }
                 try Task.checkCancellation()
+                await progress.begin(occurrence, op.name, budget)
+                let span = timing.begin(.step(name: op.name, priority: op.priority))
                 do {
-                    await progress.begin(occurrence, op.name, budget)
                     try Task.checkCancellation()
                     let result = try await op.run(owner)
                     try Task.checkCancellation()
+                    span?.finish(.succeeded)
                     return result
                 } catch {
                     budget?.close()
+                    span?.finish(.init(Task.isCancelled ? CancellationError() : error))
                     throw Task.isCancelled ? CancellationError() : error
                 }
             }
@@ -144,6 +161,9 @@ extension CycleNode {
             if CancellationReason.isCancellation(error) {
                 progress.report(occurrence, op.name, .cancelled)
             } else {
+                if budget?.released == true {
+                    logger.warning("Background step failed: \(op.name, privacy: .public) \(String(reflecting: type(of: error)), privacy: .public)")
+                }
                 progress.report(occurrence, op.name, .failed(Failure(error)), nonFatal: budget?.released == true)
             }
             throw error
@@ -155,6 +175,7 @@ extension CycleNode {
     ) async throws {
         let budget = Budget(duration)
         let channel = AsyncStream<Result<Void, any Error>>.makeStream()
+        let span = duration > .zero ? timing.begin(.readinessBudget) : nil
         let deadline = ContinuousClock.now.advanced(by: duration)
         let driver = launch(priority: nodes.minimumPriority) {
             let result: Result<Void, any Error>
@@ -166,7 +187,7 @@ extension CycleNode {
             if !budget.released { channel.continuation.yield(result) }
             channel.continuation.finish()
         }
-        guard let driver else { throw CancellationError() }
+        guard let driver else { span?.finish(.cancelled); throw CancellationError() }
         guard duration > .zero else { return }
         let timer = Task {
             try await Task.sleep(until: deadline, clock: .continuous)
@@ -179,8 +200,12 @@ extension CycleNode {
         } onCancel: {
             driver.cancel()
         }
-        try Task.checkCancellation()
-        try result?.get()
+        if Task.isCancelled { span?.finish(.cancelled); throw CancellationError() }
+        switch result {
+        case .failure(let error): span?.finish(.init(error)); throw error
+        case .success: span?.finish(.succeeded)
+        case nil: span?.finish(.releasedReadiness)
+        }
     }
 }
 

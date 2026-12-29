@@ -5,10 +5,10 @@ public struct Step<Context: Sendable, Output: Sendable>: Sendable {
     let operation: @isolated(any) @Sendable (Context) async throws -> Output
     var conditions: [@Sendable () async -> Bool] = []
 
-    public init(
+    public init<C: Cycle>(
         _ name: String, priority: TaskPriority = .userInitiated,
         _ operation: @escaping @isolated(any) @Sendable (Context) async throws -> Output
-    ) {
+    ) where Context == Hajime<C> {
         self.name = name
         self.priority = priority
         self.operation = operation
@@ -18,7 +18,9 @@ public struct Step<Context: Sendable, Output: Sendable>: Sendable {
         _ name: String, priority: TaskPriority = .userInitiated,
         _ operation: @escaping @isolated(any) @Sendable () async throws -> Output
     ) where Context == Void {
-        self.init(name, priority: priority) { _ in try await operation() }
+        self.name = name
+        self.priority = priority
+        self.operation = { _ in try await operation() }
     }
 
     /// Evaluate at execution time. A required result can never be skipped.

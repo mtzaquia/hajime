@@ -140,11 +140,13 @@ extension Hajime {
         guard let handler = node.handler(ObjectIdentifier(R.self)) else { throw RequestError.unhandled }
         try Task.checkCancellation()
         if let timeout, timeout <= .zero { throw Timeout() }
+        let span = node.timing.begin(.request(name: String(describing: R.self)))
         let channel = RequestChannel<R.Answer>()
         let owner = ExecutionOwner.current ?? ExecutionOwner(node.id)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 node.launch(onRejection: {
+                    span?.finish(.cancelled)
                     continuation.resume(throwing: self.node.phase.outcome?.error ?? CancellationReason.parentStopped)
                 }) {
                     let initiation = Task {
@@ -182,6 +184,7 @@ extension Hajime {
                         await channel.lateCleanup?.value
                     }
                     await join.value
+                    span?.finish(.init(outcome.error))
                     continuation.resume(with: reply)
                 }
             }

@@ -1,0 +1,82 @@
+import Foundation
+import Hajime
+import os
+import Testing
+
+private struct Consent: Request {}
+private struct Pipeline: Resident {
+    var requests: Requests { .handle(Consent.self) { request in request.finish() } }
+    var steps: Startup {
+        Parallel {
+            Step("same") { _ in await Task.yield() }
+            Step("same") { app in try await app.request(Consent()) }
+        }
+        Background(waitingUpTo: .seconds(1)) { Step("optional") {}.when { false } }
+    }
+}
+
+@Test @MainActor func intervalsPairAndIdentifyTheirOwners() async throws {
+    let traces = OSAllocatedUnfairLock(initialState: [UUID: Instrumentation.Interval]())
+    let measurements = OSAllocatedUnfairLock(initialState: [Instrumentation.Measurement]())
+    let app = Hajime.start(Root(), instrumentation: .intervals { interval in
+        let id = UUID()
+        traces.withLock { $0[id] = interval }
+        return { measurement in
+            let start = traces.withLock { $0.removeValue(forKey: id) }
+            #expect(start == measurement.interval)
+            measurements.withLock { $0.append(measurement) }
+        }
+    })
+    let pipeline = app.spawn(Pipeline())
+    try await pipeline.ready()
+    let silent = app.spawn(Pipeline(), instrumentation: .disabled)
+    try await silent.ready()
+    await app.stop()
+    #expect(traces.withLock { $0.isEmpty })
+    let records = measurements.withLock { $0 }
+    #expect(!records.contains { $0.execution == silent.info })
+    #expect(pipeline.info.parentID == app.info.id)
+    let scopes = records.filter { $0.execution == pipeline.info }.map(\.scope)
+    #expect(scopes.count == 6)
+    #expect(scopes.filter { $0 == .step(name: "same", priority: .userInitiated) }.count == 2)
+    #expect(scopes.contains(.request(name: "Consent")))
+    #expect(scopes.contains(.readinessBudget))
+    #expect(scopes.contains(.teardown))
+}
+
+@Test @MainActor func failureIsFixedBeforeReportingAcrossDeadline() async throws {
+    struct Failing: Resident {
+        var steps: Startup {
+            Background(waitingUpTo: .milliseconds(150)) {
+                Step("fail") { throw Problem.offline }
+            }
+        }
+    }
+    let app = Hajime.start(Failing(), instrumentation: .measurements { measurement in
+        if case .step = measurement.scope { Thread.sleep(forTimeInterval: 0.25) }
+    })
+    await #expect(throws: Problem.offline) { try await app.ready(timeout: .seconds(2)) }
+    await app.stop()
+}
+
+@Test @MainActor func restoredStepDoesNotGenerateIntervals() async throws {
+    struct Pending: Ephemeral, Swappable {
+        var steps: Steps<Int, Int> {
+            Step("prepare") {}
+            Awaiting { answer in Step("answer") { answer } }
+        }
+    }
+    let scopes = OSAllocatedUnfairLock(initialState: [Instrumentation.Scope]())
+    let app = Hajime.start(Root(), instrumentation: .measurements { value in
+        if value.execution.parentID != nil { scopes.withLock { $0.append(value.scope) } }
+    })
+    let cold = try #require(app.resume(Pending(), with: 1))
+    #expect(try await cold.value == 1)
+    #expect(scopes.withLock { $0 } == [.step(name: "answer", priority: .userInitiated), .teardown, .execution])
+    let warm = app.spawn(Pending())
+    try await until { if case .awaiting = warm.state { true } else { false } }
+    #expect(warm.resume(with: 2))
+    #expect(try await warm.value == 2)
+    #expect(scopes.withLock { $0 }.contains(.awaiting))
+    await app.stop()
+}
