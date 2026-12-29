@@ -1,40 +1,94 @@
-# Migrate from beta.10
+# Migrate from 1.1.0 to Hajime 2
 
-This branch changes the public API. Keep the [published guide](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.10)
-for apps pinned to beta.10. Its [migration history](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.10/docs/migration.md)
-covers earlier betas and 1.1.
+In 1.1.0 a `Bootstrap` could run the same plan repeatedly. In Hajime 2 a
+`Resident` describes startup and each `Execution` owns one lifetime. Start a
+root once. Put work that restarts on sign-in or sign-out in a replaceable child.
 
-| Previous | Current |
+[Pin the package](../README.md#install) and keep `import Hajime`. Swift 6.3,
+iOS 17 and macOS 14 remain the minimum versions.
+
+## Move the boot plan into a resident
+
+| 1.1.0 | Hajime 2 |
 | --- | --- |
-| `Hajime.start("app") { … }` | `Hajime.start(Application())` with a resident definition |
-| `Hajime.Cycle` | `Execution<Application>` or the relevant definition |
-| `Plan.run`, `submit`, `Submission` | Spawn an ephemeral and await its value |
-| Reusable step arrays or plan fragments | Extract a [`@StepBuilder` helper](plans.md#reuse-steps) returning `Steps<Void>` or `Steps<Output>` |
-| Named descriptors, explicit policies | Independent by default, opt into `Swappable` |
-| Reuse on spawn | Read `app[Session.self]` or await `app.ready(Session.self)` |
-| Callback completion on ephemeral | `Awaiting` with `resume(with:)`, or a request with `finish` |
-| Event plan | Plain async work inside `.handled` or `.pass` |
-| Single state enum | Resident and ephemeral states with shared `Outcome` |
-| `BootProgress`, attempt, failure snapshot | `StepProgress`, execution ID and replayed failure classification |
-| `Hajime.isCancellation`, `.scopeEnded` | `CancellationReason.isCancellation`, `.parentStopped` |
-| `Hajime.debug` | Keep `.off`, `.normal` or `.trace` for [debug logging](diagnostics.md) |
-| Plan and group timings | [Execution instrumentation](diagnostics.md#measure-intervals) |
+| `Bootstrap { … }` or `Bootstrap(plan:)` | Declare `var steps: Startup` on a `Resident`. Call `Hajime.start(Application())` and retain the returned execution. |
+| `BootStep("name") { … }` | Use `Step("name") { … }`. Take an optional closure parameter to access the owning execution. |
+| Reusable `BootPlan` | Extract a [`@StepBuilder` property or function](plans.md#reuse-steps) returning `Steps<Void>`. |
+| `step.nonBlocking()` | Put the step inside `Background { … }`. |
+| `step.nonBlocking(after: delay)` | Use `Background(waitingUpTo: delay) { … }`. Expiry lets startup continue while the work runs. |
 
-If you tried the unreleased lifecycle API, replace explicit `Hajime<Session>`
-annotations with `Execution<Session>`. Keep `Hajime.start(...)` and inferred
-`spawn` calls unchanged. Hajime now reads `steps` and builds `Awaiting`
-continuations on the main actor. If a helper reads `steps` through the `Cycle`
-protocol, mark the helper `@MainActor` or use `await` from another actor.
+Hajime reads `steps` on the main actor at registration. Use a builder `if` to
+choose declarations then. Use [`.when`](plans.md#choose-when-to-evaluate-a-condition)
+on a `Void` step to read state that an earlier step changes. Operations keep
+their own isolation.
 
-Directly nested `Parallel` groups now share one cancellation boundary. A failure
-in an inner branch can cancel outer siblings while another inner branch is
-still cleaning up. `Background` keeps its own sequence and readiness budget.
-If you used a raw `Block` to share declarations across builder contexts,
-move the shared steps into a `@StepBuilder` helper. A startup block can no
-longer introduce a nested `Background` through `Parallel`.
+Keep dependent steps in sequence. Inside `Parallel`, each top-level declaration
+in a helper becomes a branch. Directly nested parallel groups share cancellation.
+To preserve independent non-blocking steps, give each its own `Background`.
+Steps in one background group share a budget and a failure ends that group.
 
-Update each owner before moving its children. Keep the root alive. A new spawn
-always means a new execution. Readiness and outputs throw original failures.
-Cancellation now passes through a stopping phase until cleanup returns.
-On cold entry the ordinary event snapshot waits for the receiving resident's startup.
-Review handlers that previously depended on an immediate snapshot.
+## Replace a run and choose what to await
+
+Using the [quick start's definitions](../README.md#five-minute-start), make
+`Session` conform to `Swappable`. Each spawn under the same parent replaces
+the previous session. Without `Swappable`, both sessions run independently.
+
+```swift
+@MainActor
+func switchUser(_ user: String, in app: Execution<Application>) async throws {
+    app.spawn(Session(user: user))
+    try await app.ready(Session.self)
+}
+```
+
+- To preserve `waitUntilReady()` across restarts, wait on the parent with
+  `app.ready(Session.self)`. It can wait before creation and follows replacements.
+- To wait for one attempt, keep the handle from `spawn` and call `session.ready()`.
+  Replacement ends that wait with `CancellationReason.replaced`.
+- If several sessions can coexist, give each a stable `id` and pass it to
+  [lookup and readiness](bootstrap.md#choose-the-right-wait).
+
+`start` and `spawn` return after registration. A parent waits for a child's
+readiness only when its startup explicitly awaits it.
+
+## Update cancellation and cleanup
+
+Replace `bootstrap.cancel()` with `await execution.stop()`. Stopping revokes
+readiness even after successful startup. A replacement waits for the previous
+execution's work, including background steps and child cleanup, before starting
+its own work. Move teardown into [`onStop(_:)`](ownership.md#stop-and-clean-up).
+
+Cancelling the task that called `Bootstrap.run()` used to cancel boot. Cancelling
+a task awaiting `ready()` or `value` now ends only that wait. Have the owner
+call `stop()` when the whole operation should end.
+
+Review `catch is CancellationError` sites. Use `CancellationReason.isCancellation(error)`
+for both Swift and Hajime cancellation, or inspect the [specific reason](errors.md).
+Application failures still propagate as the original error.
+
+## Replace signals according to who supplies the answer
+
+For each `BootSignal` or `.waiting(for:)`, choose the lifetime of the answer.
+
+| Situation | Use |
+| --- | --- |
+| A step needs an answer from a host or SDK | Call `try await owner.request(…)`. Register [a handler](events.md#request-an-answer) on the nearest owner that can fulfill it. |
+| A callback completes a single operation | Spawn an `Ephemeral` with `Steps<Output, Answer>` and a final `Awaiting`. Call `work.resume(with: answer)` and await `work.value`. |
+| The app might relaunch during that operation | Use a stable transaction ID and [validate and claim the callback](scenarios.md#link-an-account) before calling `parent.resume(_:with:)`. |
+| A value such as a push token must survive session replacement | Keep it in an app-owned service and answer [availability requests](scenarios.md#other-integrations) from that service. |
+
+An execution accepts at most one answer. For a new attempt, spawn a new
+execution. Use `send` for events that can travel through the tree. It returns
+`Void` and routing may continue after the call returns.
+
+## Reconnect observers and timing
+
+- Read `state` and `isReady` on the main actor. A resident starts in
+  `.initializing`. Handle `.stopping(outcome)` before the terminal state.
+- Subscribe to `stateUpdates` and `progress` on each new execution. Their
+  streams end at teardown. Replace `BootProgress.attempt` with `execution.info.id`
+  for correlation. Track [`StepProgress.id`](progress.md) within that lifetime.
+- Replace `BootInstrumentation` with [`Instrumentation`](diagnostics.md#measure-intervals).
+  Filter with `measurement.execution.is(Session.self)` across replacements or
+  compare execution IDs for one run. Update switches over timing scopes.
+  `Hajime.debug` retains `.off`, `.normal` and `.trace`.

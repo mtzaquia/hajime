@@ -18,23 +18,19 @@ Hajime coordinates application and feature lifetimes in Swift. A **resident** st
 
 Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
-**This branch documents the unreleased lifecycle API.** Use a local checkout for the examples below.
+Pin [Hajime 2.0.0-beta.11](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.11)
+in your Swift package dependencies.
 
 ```swift
-.package(path: "../Hajime")
+.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.11")
 ```
 
-Add `.product(name: "Hajime", package: "Hajime")` to your target. For the
-[published beta.10](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.10),
-use [its guide](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.10#readme) with this dependency instead.
-
-```swift
-.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.10")
-```
+Add `.product(name: "Hajime", package: "hajime")` to your target. Upgrading
+from 1.1.0? Start with the [migration guide](docs/migration.md).
 
 ## Five-minute start
 
-An app restores a session, then a finite child loads a greeting. The parent owns both operations.
+The app owns a session. Once the session is ready, it starts a child that returns a greeting.
 
 ```swift
 import Hajime
@@ -85,10 +81,12 @@ the current execution immediately. `try await app.ready(Session.self)` follows r
 
 ## Debug a lifecycle
 
-Set `Hajime.debug = .normal` before starting the root to see startup, step timings,
+Set `Hajime.debug = .normal` before starting the root to see step timings,
 requests and cleanup in Console. Use `.trace` to follow event routing and parallel
-branches. The default is `.off`. See [diagnostics](docs/diagnostics.md) for log
-filters, privacy and release behaviour.
+branches. The default is `.off`.
+
+Filter [measurements](docs/diagnostics.md#measure-intervals) with
+`measurement.execution.is(Session.self)` to follow sessions across replacements.
 
 ## Documentation
 
@@ -98,7 +96,7 @@ filters, privacy and release behaviour.
 - [Route events and requests](docs/events.md) through the hierarchy.
 - [Resume an external flow](docs/scenarios.md) or integrate an SDK.
 - [Observe progress](docs/progress.md), [handle errors](docs/errors.md) and [measure timings](docs/diagnostics.md).
-- [Migrate from beta.10](docs/migration.md) or consult the [LLM guide](llms.txt).
+- Consult the [LLM guide](llms.txt) for API choices and examples.
 
 ## Sample app
 

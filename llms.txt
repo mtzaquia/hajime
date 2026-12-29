@@ -1,26 +1,31 @@
 # Hajime
 
-> Unreleased typed lifecycle API. Check Package.resolved first.
-> For 2.0.0-beta.10 use https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.10/llms.txt
-> Swift 6.3+, iOS 17+, macOS 14+. Plain import Hajime. No dependencies or macros.
+> Swift lifecycle orchestration for iOS 17+ and macOS 14+. Swift 6.3+, no package dependencies. Use plain import Hajime.
+> Pin 2.0.0-beta.11. For a 1.1.0 checkout, use the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
 
-## Start here
+## Choose an owner
 
-- [Quick start](README.md#five-minute-start). A definition is a Sendable value or class. Execution<Definition> owns one execution. Keep the root alive. Use Hajime.start(Application()) on the main actor.
-- [Ownership](docs/ownership.md). Spawn children. Each spawn registers a fresh execution synchronously. From other actors await the hop. A Swappable child replaces its predecessor by parent, concrete type and stable id. Omit id for one per parent. Use a subscript to retrieve an active child.
-- [Readiness](docs/bootstrap.md). session.ready() waits for that exact resident. app.ready(Session.self) waits for creation and follows replacements. Keyed lookup requires id:. Failure is replayed. No implicit child readiness.
-- [Work](docs/plans.md). Resident steps use Startup. Ephemeral steps use Steps<Void> or Steps<Output>. Return the output from the final step. Parallel branches join. Only resident startup supports Background. Expiry releases readiness without cancelling work.
-- [Reuse steps](docs/plans.md#reuse-steps). Use @StepBuilder on a cycle property or function returning Steps<Void> or Steps<Output>. Extend Cycle to share across definitions. Mark helpers that read main-actor state @MainActor. Helpers expand inline. Inside Parallel each top-level declaration becomes a branch. Directly nested Parallel groups flatten until a Background boundary. Keep Background and Awaiting in the enclosing lifecycle.
-- [Conditions](docs/plans.md#choose-when-to-evaluate-a-condition). Hajime reads steps on the main actor at registration and builds the Awaiting continuation there when it reaches an accepted answer. Operations and predicates keep their isolation. A builder if selects declarations at build time. For sign-in restored by an earlier step, read the current value inside .when on a Void step. A false predicate emits .skipped.
-- [Events and requests](docs/events.md). Use synchronous .on decisions with async .pass or .handled work. Requests travel to the nearest handler and can run before readiness. Explicitly finish every request or throw. Register at most one onStop hook per request. Keep the responder alive for callbacks.
-- [Scenarios](Tests/HajimeConsumerTests/AppScenarios.swift). A restorable ephemeral uses Steps<Output, Answer> with one final Awaiting containing nested steps. Storage, matching, replay prevention and access belong to the app.
-- [Early and duplicate callbacks](docs/scenarios.md#handle-early-and-duplicate-callbacks). Call handle.resume(with:) directly. It atomically accepts at most one answer per execution, even early. Use the Bool for acceptance and value for completion. Duplicate rejection needs no flag or .awaiting check. Never retry a rejected answer through parent.resume(definition, with:). That overload can restore a missing swappable child, so validate and durably claim the transaction first.
-- [Prevent a late SDK start](docs/ownership.md#prevent-a-late-sdk-start). An accepted answer can coexist with a nil outcome, even for an app-defined cancellation value. Scheduling Task { await execution.stop() } leaves a window before stop runs. If the app starts the SDK separately, record cancellation synchronously and check it before starting.
-- [Progress](docs/progress.md). state and stateUpdates describe the lifecycle. stepCount grows at discovery. progress replays latest phases then streams changes. Key by step ID. Inspect isNonFatalFailure. A stopping outcome is fixed before isTerminal.
-- [Errors](docs/errors.md). Throw original application errors. CancellationReason.isCancellation recognises Swift and Hajime cancellation. One cancelled reader leaves shared work active. Await stop outside the subtree to join.
-- [Diagnostics](docs/diagnostics.md). Set Hajime.debug once per process to .normal or .trace for debug logs. The default is .off. Inherit instrumentation or override it on spawn. Preserve synchronous thread-safe hooks and redact application data.
-- [Migration](docs/migration.md). Use Execution<Definition> for the wrapper and Hajime for start and debug. Do not generate Plan, submit, Scope, Resumable, BootSignal, Bootstrap, a single shared event enum requirement or string policies.
+- [Quick start](README.md#five-minute-start). Define a Sendable resident for services or an ephemeral for finite work. Retain the root from Hajime.start(Application()). Each Execution<Definition> owns one lifetime.
+- [Registration](docs/ownership.md). spawn registers a fresh child on the main actor. Await the hop from other actors. Swappable replaces by parent, concrete type and stable id. Omit id for one per parent. Read the current child with app[Session.self].
+- [Readiness](docs/bootstrap.md). session.ready() waits for that exact resident. app.ready(Session.self) waits for creation and follows replacements. Keyed waits require id:. Failed startup is replayed until replacement. A child only delays parent readiness if explicitly awaited.
+- [Cancellation](docs/errors.md). Await stop() outside the subtree to join it. Cancelling a reader leaves shared work active. Catch domain errors directly. CancellationReason.isCancellation(error) covers Swift and Hajime cancellation.
 
-## Verify
+## Declare work
 
-Use the consumer tests, Scripts/check-declarations.sh after a debug build, debug and release swift test, and the [Boot Lab](SampleApp/README.md). Keep examples on the public API.
+- [Steps](docs/plans.md). Use Startup for residents and Steps<Output> for ephemerals. The last step supplies the value. Parallel joins sibling branches. Only resident startup supports Background. Expiry releases readiness while work continues.
+- [Reuse](docs/plans.md#reuse-steps). Extract @StepBuilder helpers returning Steps<Void> or Steps<Output>. Extend Cycle to share them. Helpers expand inline. Directly nested Parallel groups flatten until a Background boundary. Keep Background and Awaiting in the enclosing lifecycle.
+- [Conditions](docs/plans.md#choose-when-to-evaluate-a-condition). Hajime reads steps on the main actor at registration and builds the Awaiting continuation there once it reaches an accepted answer. A builder if chooses declarations then. Use .when on Void steps for state changed by earlier steps. A false predicate emits .skipped. Operations and predicates keep their isolation.
+- [Result inference](docs/plans.md#infer-the-result-in-a-custom-protocol). For F: Ephemeral use F.Body.Output. In an app protocol constraining Body == Steps<Value, Reply>, default the associated type with associatedtype Value: Sendable = Body.Output.
+
+## Route events and callbacks
+
+- [Events and requests](docs/events.md). Decide synchronously in .on and attach async work to .pass or .handled. send returns Void. Put fallback handling at the root. Use request for an answer from the nearest handler. Finish the request or throw. Retain the responder for callbacks.
+- [External operations](docs/scenarios.md). Use Steps<Output, Answer> with one final Awaiting. Call work.resume(with:) directly. Its Bool reports acceptance. Await value for completion. An early answer is buffered. Duplicate rejection needs no flag.
+- [Cold recovery](docs/scenarios.md#handle-early-and-duplicate-callbacks). The app owns validation, storage, replay prevention and access. Only call parent.resume(_:with:) after claiming the transaction. Never retry a rejected direct answer through the parent, which can restore a missing swappable child.
+- [SDK cancellation](docs/ownership.md#prevent-a-late-sdk-start). Accepting an answer or scheduling stop in a Task can leave outcome nil. If the app starts an SDK separately, record cancellation synchronously and check it before starting.
+
+## Observe and verify
+
+- [Progress](docs/progress.md). Subscribe per execution. progress replays latest phases then streams changes. Key by step ID. stepCount grows as work is discovered. Check isNonFatalFailure and phase.isTerminal. A stopping outcome is fixed before execution.isTerminal.
+- [Diagnostics](docs/diagnostics.md). Set Hajime.debug to .normal or .trace for debug logs. Timing hooks are synchronous and can overlap. Use measurement.execution.is(Session.self) for the exact type, id for one execution and parentID for direct children. Keep sensitive data out of labels.
+- [Executable examples](Tests/HajimeConsumerTests/AppScenarios.swift) and [Boot Lab](SampleApp/README.md) cover platform integration. See [contributor checks](AGENTS.md) for verification.
