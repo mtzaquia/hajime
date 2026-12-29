@@ -6,11 +6,23 @@ import Observation
     public nonisolated let definition: Definition
     let node: CycleNode
     private let root: Bool
+    private let updates: Updates<Definition.State>
+    private let map: (Phase) -> Definition.State
 
-    init(_ definition: Definition, node: CycleNode, root: Bool = false) {
+    public var state: Definition.State { map(node.observedPhase) }
+    /// The current state followed by every subsequent transition through teardown.
+    public var stateUpdates: AsyncStream<Definition.State> { updates.stream(replaying: [state]) }
+
+    init(_ definition: Definition, node: CycleNode, root: Bool = false, updates: Updates<Definition.State> = Updates(), map: @escaping (Phase) -> Definition.State) {
         self.definition = definition
         self.node = node
         self.root = root
+        self.updates = updates
+        self.map = map
+        node.publishState = { phase in
+            updates.send(map(phase))
+            if phase.isTerminal { updates.finish() }
+        }
     }
 
     // Swift 6.3 can crash optimizing the isolated generic deinitializer.
@@ -24,15 +36,17 @@ import Observation
         let node = CycleNode(definition, resident: true)
         // Work uses a non-owning facade so an indefinitely suspended step
         // cannot keep the external root token alive.
-        node.start(definition.steps.nodes, owner: Hajime(definition, node: node))
-        return Hajime(definition, node: node, root: true)
+        let root = Hajime(definition, node: node, root: true, map: mapState)
+        let owner = Hajime(definition, node: node, updates: root.updates, map: mapState)
+        node.start(definition.steps.nodes, owner: owner)
+        return root
     }
 
     /// Register a new child. A matching swappable predecessor is stopped and joined
     /// before the new work begins. Registration does not wait for readiness.
     @discardableResult
     public func spawn<C: Resident>(_ definition: C) -> Hajime<C> {
-        let child = register(definition, resident: true)
+        let child = register(definition, resident: true, map: Hajime<C>.mapState)
         if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
         return child
     }
@@ -41,14 +55,14 @@ import Observation
     @discardableResult
     public func spawn<C: Ephemeral, T, each A>(_ definition: C) -> Hajime<C>
     where C.Body == StepsBody<C,T,repeat each A> {
-        let child = register(definition, resident: false)
+        let child = register(definition, resident: false, map: Hajime<C>.mapState)
         if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
         return child
     }
 
-    private func register<C: Cycle>(_ definition: C, resident: Bool) -> Hajime<C> {
+    private func register<C: Cycle>(_ definition: C, resident: Bool, map: @escaping (Phase) -> C.State) -> Hajime<C> {
         let child = CycleNode(definition, resident: resident, parent: node)
-        let handle = Hajime<C>(definition, node: child)
+        let handle = Hajime<C>(definition, node: child, map: map)
         node.install(child, handle: handle)
         return handle
     }
@@ -78,8 +92,8 @@ import Observation
 
 extension Hajime where Definition: Resident {
     public var isReady: Bool { if case .ready = state { true } else { false } }
-    public var state: ResidentState {
-        switch node.observedPhase {
+    private static func mapState(_ phase: Phase) -> ResidentState {
+        switch phase {
         case .ready: .ready
         case .stopping(let outcome): .stopping(outcome)
         case .ended(.failed(let failure)): .failed(failure)
@@ -90,8 +104,8 @@ extension Hajime where Definition: Resident {
 }
 
 extension Hajime where Definition: Ephemeral {
-    public var state: EphemeralState {
-        switch node.observedPhase {
+    private static func mapState(_ phase: Phase) -> EphemeralState {
+        switch phase {
         case .awaiting: .awaiting
         case .stopping(let outcome): .stopping(outcome)
         case .ended(.finished): .finished

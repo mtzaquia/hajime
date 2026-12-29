@@ -44,8 +44,13 @@ enum Phase {
         let handle: any Sendable
     }
 
+    let waiters = Waiters()
+    let progress = ProgressFeed()
+    var failures: [Key: any Error] = [:]
+    var publishState: ((Phase) -> Void)?
     let id = UUID()
     let key: Key?
+    let resident: Bool
     weak var parent: CycleNode?
     private(set) var children: [Child] = []
     private let membership = Revision()
@@ -60,6 +65,7 @@ enum Phase {
 
     init<C: Cycle>(_ definition: C, resident: Bool, parent: CycleNode? = nil) {
         self.parent = parent
+        self.resident = resident
         key = (definition as? any Swappable)?.key
         phase = resident ? .initializing : .running
         cleanup = { await definition.onStop($0) }
@@ -86,9 +92,11 @@ enum Phase {
         guard !closed else {
             child.cleanup = nil
             child.phase = .ended(.cancelled(.parentStopped))
+            child.finishStreams()
             return
         }
         let old = child.key.flatMap { key in children.last { $0.node.key == key }?.node }
+        if let key = child.key { failures[key] = nil }
         children.append(Child(node: child, handle: handle))
         var pending: [CycleNode] = []
         old?.detach(.cancelled(.replaced), pending: &pending)
@@ -101,6 +109,11 @@ enum Phase {
     func transition(_ next: Phase) {
         guard !closed else { return }
         phase = next
+        if case .ready = next {
+            waiters.wake()
+            if let key { parent?.waiters.wake(key) }
+        }
+        publishState?(phase)
         status.publish()
     }
 
@@ -125,6 +138,8 @@ enum Phase {
             }
             phase = .ended(outcome)
             parent?.children.removeAll { $0.node === self }
+            waiters.wake()
+            finishStreams()
             teardown = nil
             status.publish()
         }
@@ -134,7 +149,24 @@ enum Phase {
         }
     }
 
+    private func finishStreams() {
+        publishState?(phase)
+        publishState = nil
+        progress.finish()
+    }
+
     private func notifyStop() {
+        publishState?(phase)
+        waiters.wakeChildren()
+        if case .stopping(let outcome) = phase, let key, let parent,
+           !parent.closed, parent.active(key) == nil {
+            if case .failed(let failure) = outcome, resident {
+                parent.failures[key] = failure.error
+            }
+            parent.waiters.wake(key, error: outcome.error)
+        }
+        if resident { waiters.wake(all: true) }
+
         for task in jobs.values { task.cancel() }
         status.publish()
         parent?.membership.publish()

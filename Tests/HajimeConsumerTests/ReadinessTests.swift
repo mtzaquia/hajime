@@ -1,0 +1,114 @@
+import Hajime
+import Observation
+import Testing
+
+private struct Locked: Resident, Swappable {
+    let gate: Gate
+    var steps: Startup { Step("lock") { await gate.wait() } }
+}
+
+private struct Failed: Resident, Swappable {
+    var steps: Startup { Step("fail") { throw Problem.offline } }
+}
+
+@Test @MainActor func readinessFollowsOnlyTheLatestChild() async throws {
+    let app = Hajime.start(Root())
+    let gate = Gate()
+    let reader = Task { try await app.ready(Locked.self, timeout: .seconds(2)) }
+    await Task.yield()
+    let old = app.spawn(Locked(gate: gate))
+    let latest = app.spawn(Locked(gate: gate))
+    await #expect(throws: CancellationReason.replaced) { try await old.ready() }
+    await #expect(throws: Timeout.self) { try await app.ready(Locked.self, timeout: .zero) }
+    await gate.release()
+    let received = try await reader.value
+    #expect(received === latest)
+    let failed = app.spawn(Failed())
+    try await until { failed.isTerminal }
+    await #expect(throws: Problem.offline) { try await app.ready(Failed.self) }
+    await app.stop()
+}
+
+@Test @MainActor func cancellingAReaderDoesNotCancelOtherWaiters() async throws {
+    struct Work: Ephemeral {
+        let gate: Gate
+        var steps: Steps<Int> { Step("compute") { await gate.wait(); return 42 } }
+    }
+    let app = Hajime.start(Root())
+    let work = app.spawn(Work(gate: Gate()))
+    let cancelled = Task { try await work.value }
+    let surviving = Task { try await work.value }
+    await Task.yield()
+    cancelled.cancel()
+    await #expect(throws: CancellationReason.reader) { try await cancelled.value }
+    await work.definition.gate.release()
+    #expect(try await surviving.value == 42)
+    #expect(work.isTerminal)
+    #expect(try await work.value == 42)
+    await app.stop()
+}
+
+@Test @MainActor func selfWaitAndEscapedTask() async throws {
+    struct SelfWait: Resident {
+        let log: Log
+        var steps: Startup {
+            Step("check") { @MainActor app in
+                await #expect(throws: DependencyCycle.self) { try await app.ready() }
+                async let check: Void = app.ready()
+                do { try await check; Issue.record("structured wait succeeded") }
+                catch is DependencyCycle {}
+                Task { @MainActor in
+                    while !app.isReady { await Task.yield() }
+                    do { try await app.ready() } catch { Issue.record(error) }
+                    log.entries.append(1)
+                }
+            }
+        }
+    }
+    let log = Log()
+    let app = Hajime.start(SelfWait(log: log))
+    try await app.ready(timeout: .seconds(2))
+    try await until { !log.entries.isEmpty }
+    await app.stop()
+}
+
+@Test @MainActor func progressReplayAndStateStream() async throws {
+    struct Trace: Resident {
+        var steps: Startup {
+            Step("same") {}.when { false }
+            Step("same") {}
+            Background { Step("late") { throw Problem.offline } }
+        }
+    }
+    let app = Hajime.start(Trace())
+    let states = app.stateUpdates
+    #expect(app.stepCount == 3)
+    try await app.ready()
+    for await step in app.progress where step.isNonFatalFailure { break }
+    await app.stop()
+    var terminal: [StepProgress] = []
+    for await step in app.progress { terminal.append(step) }
+    #expect(terminal.count == 3)
+    #expect(Set(terminal.map(\.id)).count == 3)
+    #expect(terminal.allSatisfy { $0.phase.isTerminal })
+    #expect(terminal.last?.isNonFatalFailure == true)
+    var seen: [ResidentState] = []
+    for await state in states { seen.append(state) }
+    #expect(seen.count == 4)
+}
+
+@Test @MainActor func waiterRechecksAfterReadyNotification() async throws {
+    let app = Hajime.start(Root())
+    let request = Task { try await app.ready(Session.self, timeout: .seconds(1)) }
+    await Task.yield()
+    let first = app.spawn(Session())
+    withObservationTracking {
+        _ = first.isReady
+    } onChange: {
+        MainActor.assumeIsolated { _ = app.spawn(Session()) }
+    }
+    let current = try await request.value
+    #expect(current !== first)
+    #expect(current === app[Session.self])
+    await app.stop()
+}

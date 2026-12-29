@@ -48,6 +48,7 @@ extension CycleNode {
     }
 
     func start(_ instructions: [Instruction], owner: any Sendable) {
+        progress.discover(instructions)
         launch {
             do {
                 let result = try await self.execute(instructions, owner: owner)
@@ -91,7 +92,9 @@ extension CycleNode {
                 var iterator = answers.stream.makeAsyncIterator()
                 guard let answer = await iterator.next(), !closed else { throw CancellationError() }
                 transition(.running)
-                return try await execute(build(answer), owner: owner)
+                let continuation = build(answer)
+                progress.discover(continuation)
+                return try await execute(continuation, owner: owner)
             }
         }
         try Task.checkCancellation()
@@ -102,14 +105,21 @@ extension CycleNode {
         _ op: Operation, owner: any Sendable, budget: Budget?
     ) async throws -> any Sendable {
         let execution = ExecutionOwner(id, required: true, budget: budget)
+        let occurrence = UUID()
+        let progress = self.progress
         let task = Task(priority: op.priority) {
             try await execution.run {
                 for condition in op.conditions {
                     try Task.checkCancellation()
-                    guard await condition() else { return () as any Sendable }
+                    guard await condition() else {
+                        await progress.report(occurrence, op.name, .skipped)
+                        return () as any Sendable
+                    }
                 }
                 try Task.checkCancellation()
                 do {
+                    await progress.begin(occurrence, op.name, budget)
+                    try Task.checkCancellation()
                     let result = try await op.run(owner)
                     try Task.checkCancellation()
                     return result
@@ -119,10 +129,19 @@ extension CycleNode {
                 }
             }
         }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: { task.cancel() }
+            if !progress.isSkipped(occurrence) { progress.report(occurrence, op.name, .succeeded) }
+            return result
+        } catch {
+            if CancellationReason.isCancellation(error) {
+                progress.report(occurrence, op.name, .cancelled)
+            } else {
+                progress.report(occurrence, op.name, .failed(Failure(error)), nonFatal: budget?.released == true)
+            }
+            throw error
         }
     }
 
@@ -146,7 +165,7 @@ extension CycleNode {
         guard duration > .zero else { return }
         let timer = Task {
             try await Task.sleep(until: deadline, clock: .continuous)
-            if budget.release() { channel.continuation.finish() }
+            if budget.release() { progress.released(budget); channel.continuation.finish() }
         }
         defer { timer.cancel() }
         let result = await withTaskCancellationHandler {
@@ -162,12 +181,6 @@ extension CycleNode {
 
 extension Array where Element == Instruction {
     var minimumPriority: TaskPriority? {
-        compactMap { node -> TaskPriority? in
-            switch node {
-            case .step(let op): op.priority
-            case .parallel(let branches): branches.compactMap(\.minimumPriority).min()
-            case .background, .awaiting: nil
-            }
-        }.min()
+        operations.map(\.priority).min()
     }
 }
