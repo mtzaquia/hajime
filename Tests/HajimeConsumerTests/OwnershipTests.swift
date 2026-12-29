@@ -25,9 +25,12 @@ private struct Cleanup: Resident, Swappable {
     let parent = root.spawn(Cleanup(id: 1, log: log))
     let child = parent.spawn(Cleanup(id: 2, log: log))
     await root.stop()
-    #expect(log.entries == [2,1])
+    #expect(log.entries == [2, 1])
     #expect(child.isTerminal)
-    guard case .cancelled(.parentStopped) = child.state else { Issue.record("lost cause"); return }
+    guard case .cancelled(.parentStopped) = child.state else {
+        Issue.record("lost cause")
+        return
+    }
     let rejected = root.spawn(Session())
     #expect(rejected.isTerminal)
     #expect(root[Session.self] == nil)
@@ -45,7 +48,10 @@ private struct Cleanup: Resident, Swappable {
     #expect(first[Workspace.self, id: 2] === b)
     #expect(second[Workspace.self, id: 1] === c)
     await a.stop()
-    guard case .cancelled(.replaced) = a.state else { Issue.record("lost replacement"); return }
+    guard case .cancelled(.replaced) = a.state else {
+        Issue.record("lost replacement")
+        return
+    }
     await root.stop()
 }
 

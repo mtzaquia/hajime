@@ -33,7 +33,9 @@
         if let reader {
             self.reader = nil
             reader.resume(returning: answer)
-        } else { early = answer }
+        } else {
+            early = answer
+        }
         return true
     }
 
@@ -56,7 +58,7 @@ extension Hajime where Definition: Ephemeral {
     /// Offer an answer to exactly this execution. Earlier work must still succeed.
     @discardableResult
     public func resume<T, A: Sendable>(with answer: A) -> Bool
-    where Definition.Body == StepsBody<Definition,T,A> {
+    where Definition.Body == StepsBody<Definition, T, A> {
         !node.closed && node.suspension.offer(answer)
     }
 }
@@ -70,7 +72,7 @@ extension Hajime {
     @discardableResult
     public func resume<C: Ephemeral & Swappable, T, A: Sendable>(
         _ definition: C, with answer: A
-    ) -> Hajime<C>? where C.Body == StepsBody<C,T,A> {
+    ) -> Hajime<C>? where C.Body == StepsBody<C, T, A> {
         guard !node.closed else { return nil }
         let key = Key(C.self, definition.id)
         if let current = node.children.last(where: { $0.node.key == key }) {

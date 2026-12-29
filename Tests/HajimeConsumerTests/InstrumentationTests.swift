@@ -1,7 +1,7 @@
 import Foundation
 import Hajime
-import os
 import Testing
+import os
 
 private struct Consent: Request {}
 private struct Pipeline: Resident {
@@ -18,15 +18,17 @@ private struct Pipeline: Resident {
 @Test @MainActor func intervalsPairAndIdentifyTheirOwners() async throws {
     let traces = OSAllocatedUnfairLock(initialState: [UUID: Instrumentation.Interval]())
     let measurements = OSAllocatedUnfairLock(initialState: [Instrumentation.Measurement]())
-    let app = Hajime.start(Root(), instrumentation: .intervals { interval in
-        let id = UUID()
-        traces.withLock { $0[id] = interval }
-        return { measurement in
-            let start = traces.withLock { $0.removeValue(forKey: id) }
-            #expect(start == measurement.interval)
-            measurements.withLock { $0.append(measurement) }
-        }
-    })
+    let app = Hajime.start(
+        Root(),
+        instrumentation: .intervals { interval in
+            let id = UUID()
+            traces.withLock { $0[id] = interval }
+            return { measurement in
+                let start = traces.withLock { $0.removeValue(forKey: id) }
+                #expect(start == measurement.interval)
+                measurements.withLock { $0.append(measurement) }
+            }
+        })
     let pipeline = app.spawn(Pipeline())
     try await pipeline.ready()
     let silent = app.spawn(Pipeline(), instrumentation: .disabled)
@@ -52,9 +54,11 @@ private struct Pipeline: Resident {
             }
         }
     }
-    let app = Hajime.start(Failing(), instrumentation: .measurements { measurement in
-        if case .step = measurement.scope { Thread.sleep(forTimeInterval: 0.25) }
-    })
+    let app = Hajime.start(
+        Failing(),
+        instrumentation: .measurements { measurement in
+            if case .step = measurement.scope { Thread.sleep(forTimeInterval: 0.25) }
+        })
     await #expect(throws: Problem.offline) { try await app.ready(timeout: .seconds(2)) }
     await app.stop()
 }
@@ -67,9 +71,11 @@ private struct Pipeline: Resident {
         }
     }
     let scopes = OSAllocatedUnfairLock(initialState: [Instrumentation.Scope]())
-    let app = Hajime.start(Root(), instrumentation: .measurements { value in
-        if value.execution.parentID != nil { scopes.withLock { $0.append(value.scope) } }
-    })
+    let app = Hajime.start(
+        Root(),
+        instrumentation: .measurements { value in
+            if value.execution.parentID != nil { scopes.withLock { $0.append(value.scope) } }
+        })
     let cold = try #require(app.resume(Pending(), with: 1))
     #expect(try await cold.value == 1)
     #expect(scopes.withLock { $0 } == [.step(name: "answer", priority: .userInitiated), .teardown, .execution])
@@ -83,11 +89,13 @@ private struct Pipeline: Resident {
 
 @Test @MainActor func replacingFromTimingHookPublishesEachStateOnce() async throws {
     let app = Hajime.start(Root())
-    let child = app.spawn(Session(), instrumentation: .measurements { measurement in
-        if measurement.scope == .startup {
-            MainActor.assumeIsolated { _ = app.spawn(Session()) }
-        }
-    })
+    let child = app.spawn(
+        Session(),
+        instrumentation: .measurements { measurement in
+            if measurement.scope == .startup {
+                MainActor.assumeIsolated { _ = app.spawn(Session()) }
+            }
+        })
     let updates = child.stateUpdates
     var states: [String] = []
     for await state in updates {

@@ -39,7 +39,10 @@ import Observation
     /// The current state followed by every subsequent transition through teardown.
     public var stateUpdates: AsyncStream<Definition.State> { updates.stream(replaying: [state]) }
 
-    init(_ definition: Definition, node: CycleNode, root: Bool = false, updates: Updates<Definition.State> = Updates(), map: @escaping (Phase) -> Definition.State) {
+    init(
+        _ definition: Definition, node: CycleNode, root: Bool = false,
+        updates: Updates<Definition.State> = Updates(), map: @escaping (Phase) -> Definition.State
+    ) {
         self.definition = definition
         self.node = node
         self.root = root
@@ -58,7 +61,9 @@ import Observation
     }
 
     /// Register a root immediately. Initialization can still be running when this returns.
-    public static func start(_ definition: Definition, instrumentation: Instrumentation = .automatic) -> Hajime<Definition> where Definition: Resident {
+    public static func start(
+        _ definition: Definition, instrumentation: Instrumentation = .automatic
+    ) -> Hajime<Definition> where Definition: Resident {
         let node = CycleNode(definition, resident: true, instrumentation: instrumentation)
         // Work uses a non-owning facade so an indefinitely suspended step
         // cannot keep the external root token alive.
@@ -80,14 +85,20 @@ import Observation
 
     /// Start finite work. Await the returned execution's value to observe completion.
     @discardableResult
-    public func spawn<C: Ephemeral, T, each A>(_ definition: C, instrumentation: Instrumentation? = nil) -> Hajime<C>
-    where C.Body == StepsBody<C,T,repeat each A> {
-        let child = register(definition, resident: false, map: Hajime<C>.mapState, instrumentation: instrumentation)
+    public func spawn<C: Ephemeral, T, each A>(
+        _ definition: C, instrumentation: Instrumentation? = nil
+    ) -> Hajime<C>
+    where C.Body == StepsBody<C, T, repeat each A> {
+        let child = register(
+            definition, resident: false, map: Hajime<C>.mapState, instrumentation: instrumentation)
         if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
         return child
     }
 
-    func register<C: Cycle>(_ definition: C, resident: Bool, map: @escaping (Phase) -> C.State, answer: (any Sendable)? = nil, instrumentation: Instrumentation? = nil) -> Hajime<C> {
+    func register<C: Cycle>(
+        _ definition: C, resident: Bool, map: @escaping (Phase) -> C.State, answer: (any Sendable)? = nil,
+        instrumentation: Instrumentation? = nil
+    ) -> Hajime<C> {
         let child = CycleNode(definition, resident: resident, parent: node, instrumentation: instrumentation)
         let handle = Hajime<C>(definition, node: child, map: map)
         if let answer { _ = child.suspension.offer(answer) }

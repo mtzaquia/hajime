@@ -40,7 +40,8 @@ extension Swappable {
 
 enum Phase {
     case initializing, running, awaiting, ready
-    case stopping(Outcome), ended(Outcome)
+    case stopping(Outcome)
+    case ended(Outcome)
 
     var outcome: Outcome? {
         switch self {
@@ -88,7 +89,7 @@ enum Phase {
     private let status = Revision()
     private var cleanup: (@Sendable (Outcome) async -> Void)?
     private(set) var phase: Phase
-    private(set) var teardown: Task<Void,Never>?
+    private(set) var teardown: Task<Void, Never>?
     struct Job {
         let task: Task<Void, Never>
         let withdraw: (@Sendable () -> Void)?
@@ -96,9 +97,11 @@ enum Phase {
     var jobs: [UUID: Job] = [:]
     let suspension = Suspension()
     var output: (any Sendable)?
-    var predecessor: Task<Void,Never>?
+    var predecessor: Task<Void, Never>?
 
-    init<C: Cycle>(_ definition: C, resident: Bool, parent: CycleNode? = nil, instrumentation: Instrumentation? = nil) {
+    init<C: Cycle>(
+        _ definition: C, resident: Bool, parent: CycleNode? = nil, instrumentation: Instrumentation? = nil
+    ) {
         timing = Timing(
             info: ExecutionInfo(id: UUID(), parentID: parent?.id, name: String(describing: C.self)),
             configuration: instrumentation ?? parent?.timing.configuration ?? .automatic
@@ -220,7 +223,8 @@ enum Phase {
         publishState?(phase)
         waiters.wakeChildren()
         if case .stopping(let outcome) = phase, let key, let parent,
-           !parent.closed, parent.active(key) == nil {
+            !parent.closed, parent.active(key) == nil
+        {
             if case .failed(let failure) = outcome, resident {
                 parent.failures[key] = failure.error
             }

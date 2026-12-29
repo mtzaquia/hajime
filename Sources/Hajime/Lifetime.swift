@@ -22,7 +22,9 @@
 
 /// The original application error and its safe diagnostic label.
 public struct Failure: Sendable {
+    /// The original domain failure. Treat the payload as private application data.
     public let error: any Error
+    /// The reflected type name used in diagnostics.
     public var errorType: String { String(reflecting: type(of: error)) }
     init(_ error: any Error) { self.error = error }
 }

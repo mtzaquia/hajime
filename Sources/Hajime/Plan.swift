@@ -38,6 +38,7 @@ public struct StepsBody<Owner: Cycle, Output: Sendable, each Answer: Sendable>: 
 /// Independent child branches. Failure cancels unfinished siblings.
 public struct Parallel<Owner: Cycle, Body: Sendable>: Sendable {
     let branches: [Instruction]
+    /// Each declaration is a branch. The next step waits for all required branches.
     public init(@Builder<Owner, Body> _ content: () -> Block<Owner, Void>) {
         branches = content().nodes
     }
@@ -46,6 +47,9 @@ public struct Parallel<Owner: Cycle, Body: Sendable>: Sendable {
 /// A resident-owned sequence. Budget expiry releases readiness and leaves the work running.
 public struct Background<Owner: Resident>: Sendable {
     let node: Instruction
+    /// Run the sequence with a shared readiness budget. Zero releases readiness
+    /// immediately. Failure before release fails startup. A later failure ends
+    /// this sequence and appears as a nonfatal step failure.
     public init(
         waitingUpTo budget: Duration = .zero,
         @Builder<Owner, StepsBody<Owner, Void>> _ content: () -> StepsBody<Owner, Void>
@@ -58,6 +62,8 @@ public struct Background<Owner: Resident>: Sendable {
 /// after an answer arrives. Restoration skips everything before this boundary.
 public struct Awaiting<Owner: Cycle, Answer: Sendable, Output: Sendable>: Sendable {
     let node: Instruction
+    /// Infer the answer from the second argument of the ephemeral's Steps type.
+    /// This continuation is built once, when execution reaches an accepted answer.
     public init(
         @Builder<Owner, StepsBody<Owner, Output>>
         _ content: @escaping @Sendable (Answer) -> StepsBody<Owner, Output>
@@ -73,7 +79,7 @@ public struct Block<Owner: Cycle, Output: Sendable>: Sendable {
 
 /// One result builder checks owner, output, background eligibility and suspension placement.
 @resultBuilder public enum Builder<C: Cycle, Body: Sendable> {
-    public static func buildExpression<T>(_ step: Step<Hajime<C>,T>) -> Block<C,T> {
+    public static func buildExpression<T>(_ step: Step<Hajime<C>, T>) -> Block<C, T> {
         Block(nodes: [.step(Operation(step) { $0 as! Hajime<C> })])
     }
 
@@ -83,49 +89,49 @@ public struct Block<Owner: Cycle, Output: Sendable>: Sendable {
         Block(nodes: [.step(Operation(step) { $0 as! Hajime<C> })])
     }
 
-    public static func buildExpression<T>(_ step: Step<Void,T>) -> Block<C,T> {
+    public static func buildExpression<T>(_ step: Step<Void, T>) -> Block<C, T> {
         Block(nodes: [.step(Operation(step) { _ in () })])
     }
 
-    public static func buildExpression(_ group: Parallel<C,Body>) -> Block<C,Void> {
+    public static func buildExpression(_ group: Parallel<C, Body>) -> Block<C, Void> {
         Block(nodes: [.parallel(group.branches)])
     }
 
-    public static func buildExpression(_ group: Background<C>) -> Block<C,Void>
+    public static func buildExpression(_ group: Background<C>) -> Block<C, Void>
     where C: Resident, Body == StartupBody<C> {
         Block(nodes: [group.node])
     }
 
-    public static func buildExpression<A,T>(_ wait: Awaiting<C,A,T>) -> Awaiting<C,A,T>
-    where Body == StepsBody<C,T,A> { wait }
+    public static func buildExpression<A, T>(_ wait: Awaiting<C, A, T>) -> Awaiting<C, A, T>
+    where Body == StepsBody<C, T, A> { wait }
 
     public static func buildBlock() -> Block<C, Void> { Block(nodes: []) }
-    public static func buildPartialBlock<T>(first: Block<C,T>) -> Block<C,T> { first }
-    public static func buildPartialBlock<T>(accumulated: Block<C,Void>, next: Block<C,T>) -> Block<C,T> {
+    public static func buildPartialBlock<T>(first: Block<C, T>) -> Block<C, T> { first }
+    public static func buildPartialBlock<T>(accumulated: Block<C, Void>, next: Block<C, T>) -> Block<C, T> {
         Block(nodes: accumulated.nodes + next.nodes)
     }
-    public static func buildPartialBlock<A,T>(first: Awaiting<C,A,T>) -> StepsBody<C,T,A> {
+    public static func buildPartialBlock<A, T>(first: Awaiting<C, A, T>) -> StepsBody<C, T, A> {
         StepsBody(nodes: [first.node])
     }
-    public static func buildPartialBlock<A,T>(
-        accumulated: Block<C,Void>, next: Awaiting<C,A,T>
-    ) -> StepsBody<C,T,A> {
+    public static func buildPartialBlock<A, T>(
+        accumulated: Block<C, Void>, next: Awaiting<C, A, T>
+    ) -> StepsBody<C, T, A> {
         StepsBody(nodes: accumulated.nodes + [next.node])
     }
-    public static func buildOptional(_ block: Block<C,Void>?) -> Block<C,Void> {
+    public static func buildOptional(_ block: Block<C, Void>?) -> Block<C, Void> {
         block ?? buildBlock()
     }
-    public static func buildEither<T>(first: Block<C,T>) -> Block<C,T> { first }
-    public static func buildEither<T>(second: Block<C,T>) -> Block<C,T> { second }
-    public static func buildArray(_ blocks: [Block<C,Void>]) -> Block<C,Void> {
+    public static func buildEither<T>(first: Block<C, T>) -> Block<C, T> { first }
+    public static func buildEither<T>(second: Block<C, T>) -> Block<C, T> { second }
+    public static func buildArray(_ blocks: [Block<C, Void>]) -> Block<C, Void> {
         Block(nodes: blocks.flatMap(\.nodes))
     }
-    public static func buildFinalResult(_ body: Block<C,Void>) -> Block<C,Void> { body }
-    public static func buildFinalResult(_ body: Block<C,Void>) -> StartupBody<C> where C: Resident {
+    public static func buildFinalResult(_ body: Block<C, Void>) -> Block<C, Void> { body }
+    public static func buildFinalResult(_ body: Block<C, Void>) -> StartupBody<C> where C: Resident {
         StartupBody(nodes: body.nodes)
     }
-    public static func buildFinalResult<T>(_ body: Block<C,T>) -> StepsBody<C,T> {
+    public static func buildFinalResult<T>(_ body: Block<C, T>) -> StepsBody<C, T> {
         StepsBody(nodes: body.nodes)
     }
-    public static func buildFinalResult<A,T>(_ body: StepsBody<C,T,A>) -> StepsBody<C,T,A> { body }
+    public static func buildFinalResult<A, T>(_ body: StepsBody<C, T, A>) -> StepsBody<C, T, A> { body }
 }

@@ -37,7 +37,9 @@ public struct EventResponse<C: Cycle>: Sendable {
         Self(passes: true) { try await body($0) }
     }
     /// Claim the event and schedule owned work. Later events may overlap.
-    public static func handled(_ body: @escaping @isolated(any) @Sendable (Hajime<C>) async throws -> Void) -> Self {
+    public static func handled(
+        _ body: @escaping @isolated(any) @Sendable (Hajime<C>) async throws -> Void
+    ) -> Self {
         Self(passes: false) { try await body($0) }
     }
 }
@@ -79,11 +81,11 @@ extension Hajime {
                 let response = handler(event)
                 guard let work = response.work else { return response.passes }
                 node.launch {
-                    do { try await ExecutionOwner(self.node.id).run { try await work(self) } }
-                    catch {
+                    do { try await ExecutionOwner(self.node.id).run { try await work(self) } } catch {
                         if !CancellationReason.isCancellation(error) {
                             Logger(subsystem: "eu.lelfe.hajime", category: "events")
-                                .error("Event work failed: \(String(reflecting: type(of: error)), privacy: .public)")
+                                .error(
+                                    "Event work failed: \(String(reflecting: type(of: error)), privacy: .public)")
                         }
                     }
                     if response.passes && !self.node.closed { rest() }
@@ -156,7 +158,10 @@ extension CycleNode {
     private func routeIncoming() {
         guard !routing else { return }
         routing = true
-        defer { routing = false; incoming.removeAll() }
+        defer {
+            routing = false
+            incoming.removeAll()
+        }
         var index = 0
         while index < incoming.count && !closed {
             let input = incoming[index]
@@ -164,15 +169,19 @@ extension CycleNode {
             let type = ObjectIdentifier(Swift.type(of: input))
             if case .initializing = phase {
                 let early = snapshot(type).filter { $0.node?.resident == false }
-                Route(event: input, type: type, remaining: early[...],
-                      deferred: Set(early.compactMap { $0.node?.id }), admission: Recipient(node: self)).deliver()
+                Route(
+                    event: input, type: type, remaining: early[...],
+                    deferred: Set(early.compactMap { $0.node?.id }), admission: Recipient(node: self)
+                ).deliver()
             } else {
                 admitOrdinary(input, type: type, excluding: [])
             }
         }
     }
 
-    func admitOrdinary(_ event: any Sendable, type: ObjectIdentifier, excluding: Set<UUID>, fromInbox: Bool = false) {
+    func admitOrdinary(
+        _ event: any Sendable, type: ObjectIdentifier, excluding: Set<UUID>, fromInbox: Bool = false
+    ) {
         var route = Route(event: event, type: type, remaining: [])
         if case .initializing = phase {
             route.deferred = excluding
@@ -181,7 +190,8 @@ extension CycleNode {
         }
         let candidates = snapshot(type, excluding: excluding)
         // A ready branch must not block an active interceptor behind an unready resident.
-        let ordered = candidates.filter { $0.node?.resident == false } + candidates.filter { $0.node?.resident == true }
+        let ordered =
+            candidates.filter { $0.node?.resident == false } + candidates.filter { $0.node?.resident == true }
         route.remaining = ordered[...]
         route.deliver(draining: fromInbox ? self : nil)
     }
@@ -199,7 +209,9 @@ extension CycleNode {
             index += 1
             if let excluded = route.deferred {
                 if !closed { admitOrdinary(route.event, type: route.type, excluding: excluded, fromInbox: true) }
-            } else { route.deliver(draining: self) }
+            } else {
+                route.deliver(draining: self)
+            }
         }
         inbox.removeAll()
         routing = wasRouting

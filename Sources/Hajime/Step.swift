@@ -27,6 +27,8 @@ public struct Step<Context: Sendable, Output: Sendable>: Sendable {
     let operation: @isolated(any) @Sendable (Context) async throws -> Output
     var conditions: [@Sendable () async -> Bool] = []
 
+    /// Run a named operation with its owning execution. The priority applies to
+    /// this step. Keep sensitive values out of the name, which appears in traces.
     public init<C: Cycle>(
         _ name: String, priority: TaskPriority = .userInitiated,
         _ operation: @escaping @isolated(any) @Sendable (Context) async throws -> Output
@@ -36,6 +38,8 @@ public struct Step<Context: Sendable, Output: Sendable>: Sendable {
         self.operation = operation
     }
 
+    /// Run work that needs no execution parameter. Reuse the declaration in
+    /// multiple lifecycles. Each occurrence receives its own progress identity.
     public init(
         _ name: String, priority: TaskPriority = .userInitiated,
         _ operation: @escaping @isolated(any) @Sendable () async throws -> Output
@@ -63,7 +67,7 @@ struct Operation: Sendable {
     let conditions: [@Sendable () async -> Bool]
     let run: @Sendable (any Sendable) async throws -> any Sendable
 
-    init<C,T>(_ step: Step<C,T>, bind: @escaping @Sendable (any Sendable) -> C) {
+    init<C, T>(_ step: Step<C, T>, bind: @escaping @Sendable (any Sendable) -> C) {
         name = step.name
         priority = step.priority
         conditions = step.conditions

@@ -62,13 +62,18 @@ public struct Instrumentation: Sendable {
     /// The duration and classification of a completed interval. Failure payloads are excluded.
     public struct Measurement: Sendable, Equatable {
         public enum Outcome: Sendable, Equatable {
-            case succeeded, failed(errorType: String), cancelled, releasedReadiness
+            case succeeded
+            case failed(errorType: String)
+            case cancelled, releasedReadiness
 
             init(_ error: (any Error)?) {
                 if let error {
-                    self = CancellationReason.isCancellation(error)
+                    self =
+                        CancellationReason.isCancellation(error)
                         ? .cancelled : .failed(errorType: String(reflecting: type(of: error)))
-                } else { self = .succeeded }
+                } else {
+                    self = .succeeded
+                }
             }
         }
         public let interval: Interval
@@ -108,12 +113,15 @@ struct Timing: Sendable {
 
     func begin(_ scope: Instrumentation.Scope) -> Span? {
         guard configuration.enabled, signposter.isEnabled || configuration.handler != nil else { return nil }
-        let interval = Instrumentation.Interval(execution: info, scope: scope, startOffset: origin.duration(to: .now))
+        let interval = Instrumentation.Interval(
+            execution: info, scope: scope, startOffset: origin.duration(to: .now))
         let completion = ExecutionOwner.observing { configuration.handler?(interval) }
-        let signpost = signposter.isEnabled ? signposter.beginInterval(
-            scope.label, id: signposter.makeSignpostID(),
-            "\(info.name, privacy: .public) \(info.id.uuidString, privacy: .public) \(String(describing: scope), privacy: .public)"
-        ) : nil
+        let signpost =
+            signposter.isEnabled
+            ? signposter.beginInterval(
+                scope.label, id: signposter.makeSignpostID(),
+                "\(info.name, privacy: .public) \(info.id.uuidString, privacy: .public) \(String(describing: scope), privacy: .public)"
+            ) : nil
         return Span(interval: interval, completion: completion, signpost: signpost)
     }
 }

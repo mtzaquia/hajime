@@ -28,7 +28,7 @@ private struct Payment: Ephemeral, Swappable {
     #expect(app.resume(payment, with: Answer(code: 7)) == nil)
     #expect(!live.resume(with: Answer(code: 8)))
     #expect(try await live.value == 11)
-    #expect(log.entries == [5,100,6])
+    #expect(log.entries == [5, 100, 6])
     #expect(live.stepCount == 3)
     #expect(!live.resume(with: Answer(code: 9)))
     #expect(try await live.value == 11)

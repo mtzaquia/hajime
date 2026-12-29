@@ -32,7 +32,12 @@ private struct Failed: Resident, Swappable {
 @Test @MainActor func cancellingAReaderDoesNotCancelOtherWaiters() async throws {
     struct Work: Ephemeral {
         let gate: Gate
-        var steps: Steps<Int> { Step("compute") { await gate.wait(); return 42 } }
+        var steps: Steps<Int> {
+            Step("compute") {
+                await gate.wait()
+                return 42
+            }
+        }
     }
     let app = Hajime.start(Root())
     let work = app.spawn(Work(gate: Gate()))
@@ -55,8 +60,10 @@ private struct Failed: Resident, Swappable {
             Step("check") { @MainActor app in
                 await #expect(throws: DependencyCycle.self) { try await app.ready() }
                 async let check: Void = app.ready()
-                do { try await check; Issue.record("structured wait succeeded") }
-                catch is DependencyCycle {}
+                do {
+                    try await check
+                    Issue.record("structured wait succeeded")
+                } catch is DependencyCycle {}
                 Task { @MainActor in
                     while !app.isReady { await Task.yield() }
                     do { try await app.ready() } catch { Issue.record(error) }

@@ -66,7 +66,8 @@ public struct RequestHandlers<C: Cycle>: Sendable {
 
     /// Start a chain. Resolve each request at its nearest registered provider.
     public static func handle<R: Request>(
-        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
+        _ type: R.Type,
+        _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
     ) -> Self { Self().handle(type, body) }
 
     /// Start a chain. Resolve each request at its nearest registered provider.
@@ -81,7 +82,8 @@ public struct RequestHandlers<C: Cycle>: Sendable {
 
     /// Append a distinct request type. A second registration of the same type is invalid.
     public func handle<R: Request>(
-        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
+        _ type: R.Type,
+        _ body: @escaping @isolated(any) @Sendable (Hajime<C>, PendingRequest<R>) async throws -> Void
     ) -> Self {
         var copy = self
         let key = ObjectIdentifier(type)
@@ -93,7 +95,11 @@ public struct RequestHandlers<C: Cycle>: Sendable {
 
 private final class RequestChannel<Answer: Sendable>: Sendable {
     typealias Reply = Result<Answer, any Error>
-    enum Signal: Sendable { case answer(Reply), returned, failed(any Error) }
+    enum Signal: Sendable {
+        case answer(Reply)
+        case returned
+        case failed(any Error)
+    }
     typealias Cleanup = @Sendable (Outcome) async -> Void
     let signals = AsyncStream<Signal>.makeStream()
     private struct State {
@@ -178,10 +184,14 @@ extension Hajime {
         let owner = ExecutionOwner.current ?? ExecutionOwner(node.id)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                node.launch(withdraw: channel.withdraw, onRejection: {
-                    span?.finish(.cancelled)
-                    continuation.resume(throwing: self.node.phase.outcome?.error ?? CancellationReason.parentStopped)
-                }) {
+                node.launch(
+                    withdraw: channel.withdraw,
+                    onRejection: {
+                        span?.finish(.cancelled)
+                        continuation.resume(
+                            throwing: self.node.phase.outcome?.error ?? CancellationReason.parentStopped)
+                    }
+                ) {
                     let initiation = Task {
                         do {
                             try Task.checkCancellation()
@@ -207,7 +217,9 @@ extension Hajime {
                         initiation.cancel()
                         if let reason = error.operationError as? CancellationReason {
                             outcome = .cancelled(reason)
-                        } else { outcome = .failed(Failure(error)) }
+                        } else {
+                            outcome = .failed(Failure(error))
+                        }
                     }
                     channel.signals.continuation.finish()
                     let cleanup = channel.takeCleanup(outcome)

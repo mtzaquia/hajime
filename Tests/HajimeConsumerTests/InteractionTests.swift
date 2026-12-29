@@ -54,7 +54,10 @@ private struct Host: Resident {
     app.spawn(Session())
     #expect(ui.pending?.finish() == false)
     await #expect(throws: CancellationReason.replaced) { try await reader.value }
-    guard case .cancelled(.replaced) = ui.stopped else { Issue.record("missing cancellation"); return }
+    guard case .cancelled(.replaced) = ui.stopped else {
+        Issue.record("missing cancellation")
+        return
+    }
     #expect(ui.pending?.finish() == false)
     await app.stop()
 }
@@ -91,7 +94,10 @@ private struct Listener: Resident, Swappable {
     let gate: Gate
     var steps: Startup { Step("hold") { await gate.wait() } }
     var events: Events {
-        .on(Int.self) { n in log.entries.append(n); return .handled }
+        .on(Int.self) { n in
+            log.entries.append(n)
+            return .handled
+        }
     }
 }
 
@@ -113,7 +119,7 @@ private struct Listener: Resident, Swappable {
     app.send(3)
     await gate.release()
     try await app.ready(Listener.self)
-    #expect(log.entries == [1,2,3])
+    #expect(log.entries == [1, 2, 3])
     await app.stop()
 }
 
@@ -134,10 +140,10 @@ private struct Listener: Resident, Swappable {
     app.spawn(Interceptor(log: log))
     app.send(1)
     app.send(2)
-    #expect(log.entries == [-1,-2])
+    #expect(log.entries == [-1, -2])
     await gate.release()
     try await app.ready()
-    #expect(log.entries == [-1,-2,1])
+    #expect(log.entries == [-1, -2, 1])
     await app.stop()
 }
 
@@ -182,7 +188,7 @@ private struct Listener: Resident, Swappable {
     app.send(1)
     app.send(2)
     try await app.ready()
-    #expect(store.events == [1,2,3])
+    #expect(store.events == [1, 2, 3])
     let gate = Gate()
     let log = Log()
     let listener = app.spawn(Listener(log: log, gate: gate))
@@ -226,8 +232,7 @@ private struct Listener: Resident, Swappable {
         var requests: Requests {
             .handle(Prompt.self) { @MainActor pending in
                 ui.pending = pending
-                do { try await Task.sleep(for: .seconds(20)) }
-                catch {
+                do { try await Task.sleep(for: .seconds(20)) } catch {
                     pending.onStop { @MainActor outcome in
                         await gate.wait()
                         ui.stopped = outcome
@@ -245,7 +250,10 @@ private struct Listener: Resident, Swappable {
     #expect(ui.pending?.finish() == false)
     await app.definition.gate.release()
     await #expect(throws: CancellationReason.explicit) { try await caller.value }
-    guard case .cancelled(.explicit) = ui.stopped else { Issue.record("Cleanup was lost"); return }
+    guard case .cancelled(.explicit) = ui.stopped else {
+        Issue.record("Cleanup was lost")
+        return
+    }
     await app.stop()
 }
 
@@ -253,7 +261,10 @@ private struct Listener: Resident, Swappable {
     struct Sink: Resident {
         let log: Log
         var events: Events {
-            .on(Int.self) { value in log.entries.append(value); return .handled }
+            .on(Int.self) { value in
+                log.entries.append(value)
+                return .handled
+            }
         }
     }
     struct Forward: Resident {
@@ -276,7 +287,7 @@ private struct Listener: Resident, Swappable {
     app.send(2)
     try await until { child.definition.log.entries.count == 2 && app.definition.log.entries == [2] }
     await child.definition.gate.release()
-    try await until { app.definition.log.entries == [2,1] }
+    try await until { app.definition.log.entries == [2, 1] }
     let next = app.spawn(Forward(gate: Gate(), log: Log()))
     try await next.ready()
     app.send(3)
@@ -286,6 +297,6 @@ private struct Listener: Resident, Swappable {
     #expect(!next.isTerminal)
     await next.definition.gate.release()
     await stop.value
-    #expect(app.definition.log.entries == [2,1])
+    #expect(app.definition.log.entries == [2, 1])
     await app.stop()
 }

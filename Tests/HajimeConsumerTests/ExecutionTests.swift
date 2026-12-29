@@ -5,7 +5,10 @@ enum Problem: Error { case offline }
 
 @MainActor func until(_ message: String = "condition", _ check: @MainActor () -> Bool) async throws {
     let deadline = TestDeadline(message)
-    while !check() { try deadline.check(); await Task.yield() }
+    while !check() {
+        try deadline.check()
+        await Task.yield()
+    }
 }
 
 private struct Work: Resident, Swappable {
@@ -49,7 +52,10 @@ private struct Work: Resident, Swappable {
     #expect(!root.isReady)
     await gate.release()
     try await until { root.isTerminal }
-    guard case .failed(let failure) = root.state else { Issue.record("missing error"); return }
+    guard case .failed(let failure) = root.state else {
+        Issue.record("missing error")
+        return
+    }
     #expect(failure.error as? Problem == .offline)
     #expect(!log.entries.contains(2))
 }
@@ -87,8 +93,10 @@ private struct Work: Resident, Swappable {
                 Background(waitingUpTo: .seconds(60)) {
                     Step("cache") {
                         await started.release()
-                        do { try await Task.sleep(for: .seconds(60)) }
-                        catch { await interrupted.release(); throw error }
+                        do { try await Task.sleep(for: .seconds(60)) } catch {
+                            await interrupted.release()
+                            throw error
+                        }
                     }
                 }
                 Step("fail") {
@@ -100,7 +108,10 @@ private struct Work: Resident, Swappable {
     }
     let boot = Hajime.start(Boot(started: Gate(), interrupted: Gate()))
     try await until { boot.isTerminal }
-    guard case .failed = boot.state else { Issue.record("expected failure"); return }
+    guard case .failed = boot.state else {
+        Issue.record("expected failure")
+        return
+    }
     await boot.definition.interrupted.wait()
 }
 

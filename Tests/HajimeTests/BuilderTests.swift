@@ -1,5 +1,6 @@
-@testable import Hajime
 import Testing
+
+@testable import Hajime
 
 @Test func continuationIsLazy() {
     struct Link: Ephemeral {
@@ -10,7 +11,10 @@ import Testing
             }
         }
     }
-    guard case let .awaiting(build) = Link().steps.nodes.first else { Issue.record("missing boundary"); return }
+    guard case .awaiting(let build) = Link().steps.nodes.first else {
+        Issue.record("missing boundary")
+        return
+    }
     #expect(build(0).count == 1)
     #expect(build(1).count == 2)
 }

@@ -121,7 +121,7 @@ private struct Link: Ephemeral, Swappable {
     let link = session.spawn(Link(id: 2, host: host))
     try await until { if case .awaiting = link.state { true } else { false } }
     app.send(SceneChange())
-    #expect(host.scenes == ["provider","analytics"])
+    #expect(host.scenes == ["provider", "analytics"])
     app.spawn(Access())
     app.send(URL(string: "demo://bank/2")!)
     try await until { host.pending != nil && host.saved.isEmpty }
@@ -131,7 +131,7 @@ private struct Link: Ephemeral, Swappable {
     app.send(callback)
     app.send(account)
     try await until { host.navigation.count == 2 }
-    #expect(host.linked == [1,2])
+    #expect(host.linked == [1, 2])
     #expect(host.opened.count == 1)
     await app.stop()
 }
@@ -169,7 +169,7 @@ private struct Link: Ephemeral, Swappable {
     @MainActor final class PushService {
         var token: Int?
         var pending: PendingRequest<Token>?
-        func callback(_ result: Result<Int,Problem>) {
+        func callback(_ result: Result<Int, Problem>) {
             guard case .success(let token) = result else { return }
             self.token = token
             pending?.finish(with: .success(token))
@@ -179,8 +179,11 @@ private struct Link: Ephemeral, Swappable {
         let service: PushService
         var requests: Requests {
             .handle(Token.self) { @MainActor pending in
-                if let token = service.token { pending.finish(with: .success(token)) }
-                else { service.pending = pending }
+                if let token = service.token {
+                    pending.finish(with: .success(token))
+                } else {
+                    service.pending = pending
+                }
                 pending.onStop { @MainActor _ in service.pending = nil }
             }
         }
@@ -208,6 +211,6 @@ private struct Link: Ephemeral, Swappable {
     service.callback(.success(42))
     try await next.ready(timeout: .seconds(1))
     try await app.spawn(first.definition).ready(timeout: .seconds(1))
-    #expect(log.entries == [0,0,42,0,42])
+    #expect(log.entries == [0, 0, 42, 0, 42])
     await app.stop()
 }

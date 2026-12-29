@@ -56,13 +56,19 @@ extension CycleNode {
         onRejection: (@MainActor () -> Void)? = nil,
         _ body: @escaping @MainActor @Sendable () async -> Void
     ) -> Task<Void, Never>? {
-        guard !closed else { onRejection?(); return nil }
+        guard !closed else {
+            onRejection?()
+            return nil
+        }
         let token = UUID()
         let prior = predecessor
         let task = Task(priority: priority) {
             defer { jobs[token] = nil }
             await prior?.value
-            guard !closed, !Task.isCancelled else { onRejection?(); return }
+            guard !closed, !Task.isCancelled else {
+                onRejection?()
+                return
+            }
             predecessor = nil
             await body()
         }
@@ -89,8 +95,11 @@ extension CycleNode {
                 }
             } catch {
                 let error = error.operationError
-                if let reason = error as? CancellationReason { self.close(.cancelled(reason)) }
-                else { self.close(.failed(Failure(error))) }
+                if let reason = error as? CancellationReason {
+                    self.close(.cancelled(reason))
+                } else {
+                    self.close(.failed(Failure(error)))
+                }
             }
         }
     }
@@ -178,13 +187,17 @@ extension CycleNode {
         do {
             return try await withTaskCancellationHandler {
                 try await task.value
-            } onCancel: { task.cancel() }
+            } onCancel: {
+                task.cancel()
+            }
         } catch {
             if CancellationReason.isCancellation(error) {
                 progress.report(occurrence, op.name, .cancelled)
             } else {
                 if budget?.released == true {
-                    logger.warning("Background step failed: \(op.name, privacy: .public) \(String(reflecting: type(of: error)), privacy: .public)")
+                    logger.warning(
+                        "Background step failed: \(op.name, privacy: .public) \(String(reflecting: type(of: error)), privacy: .public)"
+                    )
                 }
                 progress.report(occurrence, op.name, .failed(Failure(error)), nonFatal: budget?.released == true)
             }
@@ -209,11 +222,17 @@ extension CycleNode {
             if !budget.released { channel.continuation.yield(result) }
             channel.continuation.finish()
         }
-        guard let driver else { span?.finish(.cancelled); throw CancellationError() }
+        guard let driver else {
+            span?.finish(.cancelled)
+            throw CancellationError()
+        }
         guard duration > .zero else { return }
         let timer = Task {
             try await Task.sleep(until: deadline, clock: .continuous)
-            if budget.release() { progress.released(budget); channel.continuation.finish() }
+            if budget.release() {
+                progress.released(budget)
+                channel.continuation.finish()
+            }
         }
         defer { timer.cancel() }
         let result = await withTaskCancellationHandler {
@@ -222,9 +241,14 @@ extension CycleNode {
         } onCancel: {
             driver.cancel()
         }
-        if Task.isCancelled { span?.finish(.cancelled); throw CancellationError() }
+        if Task.isCancelled {
+            span?.finish(.cancelled)
+            throw CancellationError()
+        }
         switch result {
-        case .failure(let error): span?.finish(.init(error)); throw error
+        case .failure(let error):
+            span?.finish(.init(error))
+            throw error
         case .success: span?.finish(.succeeded)
         case nil: span?.finish(.releasedReadiness)
         }

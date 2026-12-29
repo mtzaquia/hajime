@@ -43,7 +43,8 @@ import os
             } else {
                 try await Task.sleep(until: warning, clock: .continuous)
                 guard waiting[id] != nil else { return }
-                Logger(subsystem: "eu.lelfe.hajime", category: "wait").warning("Still waiting for execution after 5s")
+                Logger(subsystem: "eu.lelfe.hajime", category: "wait").warning(
+                    "Still waiting for execution after 5s")
                 guard let deadline else { return }
                 try await Task.sleep(until: deadline, clock: .continuous)
             }
@@ -132,7 +133,9 @@ extension Hajime {
             if let child = self[type, id: id] {
                 if child.isReady { return child }
                 try child.node.checkWait()
-            } else if let error = node.failures[key] { throw error }
+            } else if let error = node.failures[key] {
+                throw error
+            }
             // A wakeup is only a hint. The child may already have been replaced.
             try await node.waiters.wait(key, until: deadline)
         }

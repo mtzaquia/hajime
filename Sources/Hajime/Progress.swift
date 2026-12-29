@@ -26,7 +26,9 @@ import Observation
 /// Latest phase of one occurrence of a named operation, local to its execution.
 public struct StepProgress: Identifiable, Sendable {
     public enum Phase: Sendable {
-        case skipped, running, continuing, succeeded, failed(Failure), cancelled
+        case skipped, running, continuing, succeeded
+        case failed(Failure)
+        case cancelled
         /// True for skips, success, failure or cancellation. Continuing work is still active.
         public var isTerminal: Bool {
             switch self {
@@ -52,8 +54,9 @@ public struct StepProgress: Identifiable, Sendable {
     func stream(replaying values: [Element]) -> AsyncStream<Element> {
         let (stream, sender) = AsyncStream<Element>.makeStream()
         for value in values { sender.yield(value) }
-        if ended { sender.finish() }
-        else {
+        if ended {
+            sender.finish()
+        } else {
             let id = UUID()
             subscribers[id] = sender
             sender.onTermination = { [weak self] _ in
@@ -82,7 +85,10 @@ public struct StepProgress: Identifiable, Sendable {
     private let revision = Revision()
     private var count = 0
 
-    var stepCount: Int { _ = revision.value; return count }
+    var stepCount: Int {
+        _ = revision.value
+        return count
+    }
 
     func discover(_ instructions: [Instruction]) {
         count += instructions.operations.count
@@ -103,8 +109,7 @@ public struct StepProgress: Identifiable, Sendable {
     func begin(_ id: UUID, _ name: String, _ budget: Budget?) {
         report(id, name, .running)
         guard let budget else { return }
-        if budget.released { report(id, name, .continuing) }
-        else { active[id] = budget }
+        if budget.released { report(id, name, .continuing) } else { active[id] = budget }
     }
 
     func released(_ budget: Budget) {
