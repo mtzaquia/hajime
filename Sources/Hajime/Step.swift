@@ -1,76 +1,55 @@
-//
-//  Copyright (c) 2026 @mtzaquia
-//
-//  Permission is hereby granted, free of charge, to any person obtaining a copy
-//  of this software and associated documentation files (the "Software"), to deal
-//  in the Software without restriction, including without limitation the rights
-//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-//  copies of the Software, and to permit persons to whom the Software is
-//  furnished to do so, subject to the following conditions:
-//
-//  The above copyright notice and this permission notice shall be included in all
-//  copies or substantial portions of the Software.
-//
-//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-//  SOFTWARE.
-//
-
-/// One named asynchronous operation in a ``Plan`` or cycle startup.
-///
-/// A step runs when execution reaches its declaration. Steps declared next to
-/// each other run sequentially unless they are nested in ``Parallel``.
-public struct Step: Sendable {
+/// One named operation. A closure taking an owner receives the enclosing execution.
+public struct Step<Context: Sendable, Output: Sendable>: Sendable {
     let name: String
     let priority: TaskPriority
-    let operation: @isolated(any) @Sendable () async throws -> Void
-    // Only cycle startup assigns a distinct identity to each occurrence.
-    var progressID = BootProgress.ID.unassigned
-    private var conditions = Conditions()
+    let operation: @isolated(any) @Sendable (Context) async throws -> Output
+    var conditions: [@Sendable () async -> Bool] = []
 
-    /// Creates a named step from an asynchronous operation.
-    ///
-    /// The operation may inherit actor isolation from its declaration. Throwing
-    /// an error stops the surrounding sequence by default. Inside ``Parallel``,
-    /// the error also requests cancellation of unfinished sibling operations.
-    ///
-    /// - Parameters:
-    ///   - name: A stable diagnostic name that contains no sensitive values.
-    ///   - priority: The requested operation priority. Defaults to `.userInitiated`.
-    ///   - operation: The work to perform when execution reaches the step.
     public init(
-        _ name: String,
-        priority: TaskPriority = .userInitiated,
-        _ operation: @isolated(any) @escaping @Sendable () async throws -> Void
+        _ name: String, priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @isolated(any) @Sendable (Context) async throws -> Output
     ) {
         self.name = name
         self.priority = priority
         self.operation = operation
     }
 
-    /// Returns a step that checks the condition each time execution reaches it.
-    ///
-    /// Conditions run in declaration order until one returns false.
-    /// A false result skips the operation and all remaining checks.
-    /// The cycle reports only ``BootProgress/Phase/skipped`` for this step.
+    public init(
+        _ name: String, priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @isolated(any) @Sendable () async throws -> Output
+    ) where Context == Void {
+        self.init(name, priority: priority) { _ in try await operation() }
+    }
+
+    /// Evaluate at execution time. A required result can never be skipped.
     public func when(
-        _ condition: @isolated(any) @escaping @Sendable () async -> Bool
-    ) -> Step {
+        _ condition: @escaping @isolated(any) @Sendable () async -> Bool
+    ) -> Self where Output == Void {
         var copy = self
         copy.conditions.append { await condition() }
         return copy
     }
+}
 
-    /// Runs this step as a single-step plan, honoring its conditions and cancellation.
-    public func callAsFunction() async throws {
-        try await Plan { self }.run()
-    }
+// Erase only at the interpreter boundary. The builder binds Context and the
+// final output before a sequence can be installed on a matching execution.
+struct Operation: Sendable {
+    let name: String
+    let priority: TaskPriority
+    let conditions: [@Sendable () async -> Bool]
+    let run: @Sendable (any Sendable) async throws -> any Sendable
 
-    func shouldRun() async throws -> Bool {
-        try await conditions.evaluate()
+    init<C,T>(_ step: Step<C,T>, bind: @escaping @Sendable (any Sendable) -> C) {
+        name = step.name
+        priority = step.priority
+        conditions = step.conditions
+        run = { try await step.operation(bind($0)) }
     }
+}
+
+enum Instruction: Sendable {
+    case step(Operation)
+    case parallel([[Instruction]])
+    case background(Duration, [Instruction])
+    case awaiting(@Sendable (any Sendable) -> [Instruction])
 }

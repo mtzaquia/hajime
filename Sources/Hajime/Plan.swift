@@ -1,240 +1,103 @@
-//
-//  Copyright (c) 2026 @mtzaquia
-//
-//  Permission is hereby granted, free of charge, to any person obtaining a copy
-//  of this software and associated documentation files (the "Software"), to deal
-//  in the Software without restriction, including without limitation the rights
-//  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-//  copies of the Software, and to permit persons to whom the Software is
-//  furnished to do so, subject to the following conditions:
-//
-//  The above copyright notice and this permission notice shall be included in all
-//  copies or substantial portions of the Software.
-//
-//  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-//  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-//  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-//  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-//  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-//  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-//  SOFTWARE.
-//
-
-import Foundation
-
-/// A reusable sequence of asynchronous operations.
-///
-/// Each call to ``run(instrumentation:)`` owns a separate execution and
-/// awaits all its work. Embed the sequence in cycle startup to include
-/// it in shared initialization.
-public struct Plan: Sendable {
-    // Copies of an unnamed plan can share work without matching every
-    // other plan that happens to use the default diagnostic label.
-    enum Identity: Hashable, Sendable {
-        case named(String)
-        case anonymous(UUID)
-    }
-
-    let identity: Identity
-    fileprivate let nodes: [PlanNode]
-    private var conditions = Conditions()
-
-    /// The public timing label, defaulting to `"plan"` for unnamed plans.
-    public var name: String {
-        switch identity {
-        case .named(let name): name
-        case .anonymous: "plan"
-        }
-    }
-
-    /// Builds the declarations once. Use ``when(_:)`` for per-run decisions.
-    ///
-    /// - Parameters:
-    ///   - name: A stable name without user data for timing and matching submissions.
-    ///     Omit it to match only copies of this plan under the same cycle.
-    ///   - content: The declarations to execute on each run.
-    public init(_ name: String? = nil, @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>) {
-        identity = name.map(Identity.named) ?? .anonymous(UUID())
-        nodes = content().nodes
-    }
-
-    /// Returns a plan that checks the condition each time execution reaches it.
-    ///
-    /// Conditions run in declaration order. The first false result skips
-    /// the remaining checks and every nested step. A cycle reports
-    /// ``BootProgress/Phase/skipped`` for each of those steps.
-    public func when(
-        _ condition: @isolated(any) @escaping @Sendable () async -> Bool
-    ) -> Plan {
-        var copy = self
-        copy.conditions.append { await condition() }
-        return copy
-    }
-
-    /// Runs every required operation in the calling task's lifetime.
-    ///
-    /// All started work returns before this call finishes. An error in
-    /// ``Parallel`` requests cancellation of its unfinished siblings.
-    ///
-    /// - Parameter instrumentation: The timing configuration for this run.
-    /// - Throws: The original application failure, ``CancellationReason`` or
-    ///   ``Hajime/DependencyCycle``. Cancelling the caller throws
-    ///   ``CancellationReason/reader`` after all started work returns.
-    public func run(instrumentation: Instrumentation = .automatic) async throws {
-        if Task.isCancelled { throw CancellationReason.reader }
-        let timing = RunInstrumentation(
-            name: name, configuration: instrumentation,
-            root: .plan, stepNames: node.stepNames
-        )
-        try await ExecutionContext(instrumentation: timing).run(node).get()
-    }
-
-    fileprivate var node: PlanNode { .sequence(nodes, conditions) }
+/// The required and background declarations of a resident.
+public struct StartupBody<Owner: Resident>: Sendable {
+    let nodes: [Instruction]
 }
 
-struct Conditions: Sendable {
-    private var checks: [@Sendable () async -> Bool] = []
+/// The output type available to an ephemeral's readers.
+public protocol StepList<Output>: Sendable {
+    associatedtype Output: Sendable
+}
 
-    mutating func append(_ check: @escaping @Sendable () async -> Bool) {
-        checks.append(check)
-    }
+/// Finite declarations with zero or one typed suspension point.
+public struct StepsBody<Owner: Cycle, Output: Sendable, each Answer: Sendable>: StepList {
+    let nodes: [Instruction]
+}
 
-    func evaluate() async throws -> Bool {
-        for check in checks {
-            try Task.checkCancellation()
-            let matches = await ExecutionOwner.scoped(check)
-            try Task.checkCancellation()
-            if !matches { return false }
-        }
-        return true
+/// Independent child branches. Failure cancels unfinished siblings.
+public struct Parallel<Owner: Cycle, Body: Sendable>: Sendable {
+    let branches: [[Instruction]]
+    public init(@Builder<Owner, Body> _ content: () -> Block<Owner, Void>) {
+        branches = content().nodes.map { [$0] }
     }
 }
 
-/// A group of sibling declarations that can run concurrently.
-///
-/// An embedded ``Plan`` preserves its own sequence. The group waits for
-/// every branch to finish or release readiness before continuing.
-public struct Parallel<Context>: Sendable {
-    fileprivate let nodes: [PlanNode]
-
-    /// Builds the children using the enclosing plan or cycle startup context.
-    public init(@PlanBuilder<Context> _ content: () -> PlanBuilder<Context>) {
-        nodes = content().nodes
-    }
-}
-
-/// Work owned by cycle startup that can continue after readiness.
-public struct Background: Sendable {
-    fileprivate let node: PlanNode
-    fileprivate let budget: Duration
-
-    /// Gives the entire enclosed sequence one shared readiness budget.
-    ///
-    /// A zero or negative budget releases immediately. Expiry lets the
-    /// sequence continue without cancelling or restarting the work.
-    /// A failure before release fails startup.
-    /// After release the same work continues and errors appear in
-    /// `nonFatalFailures`. Cancellation still joins the work.
+/// A resident-owned sequence. Budget expiry releases readiness and leaves the work running.
+public struct Background<Owner: Resident>: Sendable {
+    let node: Instruction
     public init(
         waitingUpTo budget: Duration = .zero,
-        @PlanBuilder<Plan> _ content: () -> PlanBuilder<Plan>
+        @Builder<Owner, StepsBody<Owner, Void>> _ content: () -> StepsBody<Owner, Void>
     ) {
-        self.budget = max(.zero, budget)
-        node = .sequence(content().nodes)
+        node = .background(max(.zero, budget), content().nodes)
     }
 }
 
-/// Builds sequences, branches, loops and concurrent groups.
-///
-/// Swift infers the context from the enclosing declaration. Only
-/// cycle startup and its parallel branches accept ``Background``.
-@resultBuilder
-public struct PlanBuilder<Context>: Sendable {
-    let nodes: [PlanNode]
-
-    /// Combines declarations in source order.
-    public static func buildBlock(_ components: Self...) -> Self {
-        buildArray(components)
+/// The final declaration in a resumable ephemeral. Build its continuation only
+/// after an answer arrives. Restoration skips everything before this boundary.
+public struct Awaiting<Owner: Cycle, Answer: Sendable, Output: Sendable>: Sendable {
+    let node: Instruction
+    public init(
+        @Builder<Owner, StepsBody<Owner, Output>>
+        _ content: @escaping @Sendable (Answer) -> StepsBody<Owner, Output>
+    ) {
+        node = .awaiting { content($0 as! Answer).nodes }
     }
-
-    /// Includes one operation.
-    public static func buildExpression(_ expression: Step) -> Self {
-        Self(nodes: [.step(expression)])
-    }
-
-    /// Includes a concurrent group as one declaration.
-    public static func buildExpression(_ expression: Parallel<Context>) -> Self {
-        Self(nodes: [.parallel(expression.nodes)])
-    }
-
-    /// Preserves a nested sequence and its conditions as a single branch.
-    public static func buildExpression(_ expression: Plan) -> Self {
-        Self(nodes: [expression.node])
-    }
-
-    /// Includes a group that may continue after cycle readiness.
-    public static func buildExpression(_ expression: Background) -> Self where Context == Hajime.Startup {
-        Self(nodes: [.background(expression.node, expression.budget)])
-    }
-
-    @available(*, unavailable, message: "Background belongs directly in cycle startup or its parallel branches")
-    public static func buildExpression(_ expression: Background) -> Self where Context == Plan {
-        fatalError("Unavailable")
-    }
-
-    /// Omits the declarations of an unselected conditional branch.
-    public static func buildOptional(_ component: Self?) -> Self {
-        component ?? Self(nodes: [])
-    }
-
-    /// Includes the first branch selected at construction.
-    public static func buildEither(first component: Self) -> Self { component }
-    /// Includes the second branch selected at construction.
-    public static func buildEither(second component: Self) -> Self { component }
-
-    /// Collects loop iterations in order when constructing the plan.
-    public static func buildArray(_ components: [Self]) -> Self {
-        Self(nodes: components.flatMap(\.nodes))
-    }
-
-    /// Includes declarations protected by an availability check.
-    public static func buildLimitedAvailability(_ component: Self) -> Self { component }
 }
 
-indirect enum PlanNode: Sendable {
-    case step(Step)
-    case sequence([PlanNode], Conditions = Conditions())
-    case parallel([PlanNode])
-    case background(PlanNode, Duration)
+/// An intermediate builder result, preserving the last step's output.
+public struct Block<Owner: Cycle, Output: Sendable>: Sendable {
+    let nodes: [Instruction]
+}
 
-    var stepNames: [String] {
-        var names: [String] = []
-        forEachStep { names.append($0.name) }
-        return names
+/// One result builder checks owner, output, background eligibility and suspension placement.
+@resultBuilder public enum Builder<C: Cycle, Body: Sendable> {
+    public static func buildExpression<T>(_ step: Step<Hajime<C>,T>) -> Block<C,T> {
+        Block(nodes: [.step(Operation(step) { $0 as! Hajime<C> })])
     }
 
-    func preparedForStartup(names: inout [String]) -> PlanNode {
-        switch self {
-        case .step(var step):
-            names.append(step.name)
-            step.progressID = BootProgress.ID()
-            return .step(step)
-        case .sequence(let nodes, let conditions):
-            let children = nodes.map { $0.preparedForStartup(names: &names) }
-            return .sequence(children, conditions)
-        case .background(let node, let budget):
-            return .background(node.preparedForStartup(names: &names), budget)
-        case .parallel(let nodes):
-            return .parallel(nodes.map { $0.preparedForStartup(names: &names) })
-        }
+    public static func buildExpression<T>(_ step: Step<Void,T>) -> Block<C,T> {
+        Block(nodes: [.step(Operation(step) { _ in () })])
     }
 
-    func forEachStep(_ visit: (Step) -> Void) {
-        switch self {
-        case .step(let step): visit(step)
-        case .background(let node, _): node.forEachStep(visit)
-        case .sequence(let nodes, _), .parallel(let nodes):
-            nodes.forEach { $0.forEachStep(visit) }
-        }
+    public static func buildExpression(_ group: Parallel<C,Body>) -> Block<C,Void> {
+        Block(nodes: [.parallel(group.branches)])
     }
+
+    public static func buildExpression(_ group: Background<C>) -> Block<C,Void>
+    where C: Resident, Body == StartupBody<C> {
+        Block(nodes: [group.node])
+    }
+
+    public static func buildExpression<A,T>(_ wait: Awaiting<C,A,T>) -> Awaiting<C,A,T>
+    where Body == StepsBody<C,T,A> { wait }
+
+    public static func buildBlock() -> Block<C, Void> { Block(nodes: []) }
+    public static func buildPartialBlock<T>(first: Block<C,T>) -> Block<C,T> { first }
+    public static func buildPartialBlock<T>(accumulated: Block<C,Void>, next: Block<C,T>) -> Block<C,T> {
+        Block(nodes: accumulated.nodes + next.nodes)
+    }
+    public static func buildPartialBlock<A,T>(first: Awaiting<C,A,T>) -> StepsBody<C,T,A> {
+        StepsBody(nodes: [first.node])
+    }
+    public static func buildPartialBlock<A,T>(
+        accumulated: Block<C,Void>, next: Awaiting<C,A,T>
+    ) -> StepsBody<C,T,A> {
+        StepsBody(nodes: accumulated.nodes + [next.node])
+    }
+    public static func buildOptional(_ block: Block<C,Void>?) -> Block<C,Void> {
+        block ?? buildBlock()
+    }
+    public static func buildEither<T>(first: Block<C,T>) -> Block<C,T> { first }
+    public static func buildEither<T>(second: Block<C,T>) -> Block<C,T> { second }
+    public static func buildArray(_ blocks: [Block<C,Void>]) -> Block<C,Void> {
+        Block(nodes: blocks.flatMap(\.nodes))
+    }
+    public static func buildFinalResult(_ body: Block<C,Void>) -> Block<C,Void> { body }
+    public static func buildFinalResult(_ body: Block<C,Void>) -> StartupBody<C> where C: Resident {
+        StartupBody(nodes: body.nodes)
+    }
+    public static func buildFinalResult<T>(_ body: Block<C,T>) -> StepsBody<C,T> {
+        StepsBody(nodes: body.nodes)
+    }
+    public static func buildFinalResult<A,T>(_ body: StepsBody<C,T,A>) -> StepsBody<C,T,A> { body }
 }
