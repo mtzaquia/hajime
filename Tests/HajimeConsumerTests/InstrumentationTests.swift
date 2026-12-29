@@ -3,6 +3,31 @@ import Hajime
 import Testing
 import os
 
+@Test @MainActor func typeFilterMatchesReplacementsAndExcludesSameNamedDefinitions() async throws {
+    enum OtherFeature {
+        struct Session: Resident {}
+    }
+    let matches = OSAllocatedUnfairLock(initialState: [ExecutionInfo]())
+    let app = Hajime.start(
+        Root(),
+        instrumentation: .measurements { measurement in
+            guard measurement.scope == .startup, measurement.execution.is(Session.self) else { return }
+            matches.withLock { $0.append(measurement.execution) }
+        })
+    let first = app.spawn(Session())
+    try await first.ready()
+    let other = app.spawn(OtherFeature.Session())
+    try await other.ready()
+    let replacement = app.spawn(Session())
+    try await replacement.ready()
+    await app.stop()
+
+    #expect(first.info.name == other.info.name)
+    #expect(other.info.is(OtherFeature.Session.self))
+    #expect(first.info.id != replacement.info.id)
+    #expect(matches.withLock { $0 } == [first.info, replacement.info])
+}
+
 private struct Consent: Request {}
 private struct Pipeline: Resident {
     var requests: Requests { .handle(Consent.self) { request in request.finish() } }
@@ -75,7 +100,7 @@ private struct Pipeline: Resident {
     let app = Hajime.start(
         Root(),
         instrumentation: .measurements { value in
-            if value.execution.parentID != nil { scopes.withLock { $0.append(value.scope) } }
+            if value.execution.is(Pending.self) { scopes.withLock { $0.append(value.scope) } }
         })
     let cold = try #require(app.resume(Pending(), with: 1))
     #expect(try await cold.value == 1)

@@ -22,7 +22,9 @@ concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
    timeline and progress IDs. The lab counts launches for display.
 4. **Reset** stops the whole tree, clears the trace and starts with a fresh owner.
 
-The lab filters measurements by execution ID. Each restart gets a new stream.
+The lab filters measurements with `measurement.execution.is(Services.self)`
+before switching to the main actor. It then checks the current execution ID
+so a late measurement from a previous boot stays out of the new timeline.
 
 ## Route an account link
 

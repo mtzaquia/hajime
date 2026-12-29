@@ -411,6 +411,7 @@ final class BootLab {
 
     private func makeAccess() -> AccountAccess {
         AccountAccess(instrumentation: .measurements { [weak self] measurement in
+            guard measurement.execution.is(Services.self) else { return }
             Task { @MainActor [weak self] in
                 guard let self, services?.info.id == measurement.execution.id else { return }
                 record(measurement)

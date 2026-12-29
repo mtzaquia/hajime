@@ -25,9 +25,28 @@ import os
 
 /// Correlate an execution with its parent without exposing a business identity.
 public struct ExecutionInfo: Sendable, Equatable, Identifiable {
+    /// Identifies one execution. A replacement gets a new ID.
     public let id: UUID
+    /// The direct parent's execution ID, or `nil` for a root.
     public let parentID: UUID?
+    /// The definition's display name. Distinct types can share a name.
     public let name: String
+    private let definitionType: ObjectIdentifier
+
+    init<C: Cycle>(_ type: C.Type, parentID: UUID?, id: UUID = UUID()) {
+        self.id = id
+        self.parentID = parentID
+        name = String(describing: type)
+        definitionType = ObjectIdentifier(type)
+    }
+
+    /// Matches the exact definition type registered for this execution.
+    ///
+    /// Use `measurement.execution.is(Session.self)` across replacements.
+    /// Compare ``id`` with `session.info.id` for a single execution.
+    public func `is`<C: Cycle>(_ type: C.Type) -> Bool {
+        definitionType == ObjectIdentifier(type)
+    }
 }
 
 /// Synchronous timing hooks may overlap. Keep them short and thread-safe.

@@ -3,10 +3,12 @@ import Testing
 
 @testable import Hajime
 
+private struct Session: Resident {}
+
 private let execution = ExecutionInfo(
-    id: UUID(uuidString: "12345678-1234-1234-1234-123456789ABC")!,
+    Session.self,
     parentID: nil,
-    name: "Session"
+    id: UUID(uuidString: "12345678-1234-1234-1234-123456789ABC")!
 )
 
 @Test func diagnosticLevels() {
@@ -43,7 +45,7 @@ private let execution = ExecutionInfo(
         LogEvent.routed(passes: false).message(for: execution)
             == #"[event][12345678] ✓ handled cycle="Session""#
     )
-    let other = ExecutionInfo(id: UUID(), parentID: execution.id, name: execution.name)
+    let other = ExecutionInfo(Session.self, parentID: execution.id)
     #expect(LogEvent.queued.message(for: other) != LogEvent.queued.message(for: execution))
 }
 

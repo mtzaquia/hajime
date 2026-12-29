@@ -45,15 +45,27 @@ Instruments signposts are enabled by default. Pass `instrumentation:` to start
 or spawn. The nearest override applies to its descendants. Use `.disabled` to
 silence timing and `.automatic` to restore signposts.
 
+Filter by definition type to follow every [Session](../README.md#five-minute-start)
+across replacements. A different feature can also call its type `Session`
+without matching this filter.
+
 ```swift
 let tracing = Instrumentation.measurements { measurement in
+    guard measurement.execution.is(Session.self) else { return }
     print(measurement.execution.id, measurement.scope, measurement.duration)
 }
 ```
 
-Compare `measurement.execution.id` with `session.info.id` or use `parentID` to
-identify direct children without comparing labels. Count started step intervals
-for actual work. Skipped steps have no timing interval.
+Both `interval.execution` and `measurement.execution` expose the same metadata.
+Use `name` for display. Choose the filter that matches the question.
+
+| Which work? | Filter on `execution` |
+| --- | --- |
+| Every execution of this exact definition type | `execution.is(Session.self)` |
+| One particular session | `execution.id == session.info.id` |
+| Direct children of that session | `execution.parentID == session.info.id` |
+
+Count started step intervals for actual work. Skipped steps have no timing interval.
 
 ```swift
 let live = Instrumentation.intervals { interval in
