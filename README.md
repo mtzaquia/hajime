@@ -46,6 +46,7 @@ struct Session: Resident, Swappable {
 
     var steps: Startup {
         Step("restore") { print("Restoring", user) }
+        Step("routing") { print("Preparing navigation") }
     }
 }
 

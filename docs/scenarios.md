@@ -13,6 +13,47 @@ depend on access readiness.
 
 ## Link an account
 
+The definition below delegates opening the bank app to the host. The bank returns
+an authorization in a separate event. Only the final continuation needs that answer.
+
+```swift
+struct OpenBank: Request {
+    let transaction: Int
+}
+
+struct Authorization: Sendable {
+    let code: String
+}
+
+struct LinkAccount: Ephemeral, Swappable {
+    let id: Int
+    let complete: @Sendable (Int, Authorization) async throws -> String
+
+    var steps: Steps<String, Authorization> {
+        Step("open") { link in
+            try await link.request(OpenBank(transaction: id))
+        }
+
+        Awaiting { authorization in
+            Step("complete") { try await complete(id, authorization) }
+        }
+    }
+}
+
+@MainActor
+func acceptClaimedReturn(
+    session: Hajime<Session>, link: LinkAccount, authorization: Authorization
+) async throws -> String? {
+    guard let work = session.resume(link, with: authorization) else { return nil }
+    return try await work.value
+}
+```
+
+For a new transaction, register an `.handle(OpenBank.self)` provider and call
+`session.spawn(link)`. On return, call `acceptClaimedReturn` only after claiming
+the matching transaction. Its `session` uses the [quick start](../README.md#five-minute-start)
+definition. The executable example also gates access before completion.
+
 1. Save a transaction tied to the authenticated user. Start an ephemeral keyed by its ID.
 2. Ask the host to open the external URL. The host finishes that request when opening succeeds.
 3. Suspend at the single `Awaiting` declaration. The provider can still observe scene changes

@@ -3,10 +3,21 @@
 set -eu
 dir=$(mktemp -d)
 trap 'rm -f "$dir"/{Probe.swift,log}; rmdir "$dir"' EXIT
-check() {
-    printf 'import Hajime\nstruct Probe: Ephemeral { var steps: %s { %s } }\n' "$1" "$2" > "$dir/Probe.swift"
+typecheck() {
     swiftc -swift-version 6 -target "$(uname -m)-apple-macosx14.0" -module-cache-path "$PWD/.build/ModuleCache" \
         -I .build/debug -I .build/debug/Modules -typecheck "$dir/Probe.swift" > "$dir/log" 2>&1
+}
+# The guide builds on the quick start. Exclude the SwiftPM manifest fragments.
+awk '
+    /^```swift$/ { swift = 1; next }
+    /^```$/ { swift = 0; next }
+    swift && !/^\.package\(/ { print }
+' README.md docs/*.md > "$dir/Probe.swift"
+typecheck || { cat "$dir/log"; exit 1; }
+
+check() {
+    printf 'import Hajime\nstruct Probe: Ephemeral { var steps: %s { %s } }\n' "$1" "$2" > "$dir/Probe.swift"
+    typecheck
 }
 reject() {
     if check "$@" || ! grep -q 'Probe.swift:2:.*error:' "$dir/log"; then

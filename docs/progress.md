@@ -48,5 +48,5 @@ func track(_ session: Hajime<Session>, display: (Double) -> Void) async {
 }
 ```
 
-Declare both milestones in the session for this weighting. Reset the view for each
+This uses the [quick start's Session](../README.md#five-minute-start). Reset the view for each
 new execution. Drive navigation from readiness. A percentage is only an estimate.

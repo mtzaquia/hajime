@@ -9,6 +9,9 @@ on:
       - "Tests/**/*.swift"
       - "SampleApp/SampleAppPackage/**/*.swift"
       - "Package.swift"
+      - "README.md"
+      - "docs/*.md"
+      - "Scripts/check-declarations.sh"
   push:
     branches:
       - main
@@ -17,6 +20,9 @@ on:
       - "Tests/**/*.swift"
       - "SampleApp/SampleAppPackage/**/*.swift"
       - "Package.swift"
+      - "README.md"
+      - "docs/*.md"
+      - "Scripts/check-declarations.sh"
 
 permissions:
   contents: read
@@ -41,6 +47,9 @@ jobs:
 
       - name: Run tests
         run: swift test
+
+      - name: Type-check public examples and invalid declarations
+        run: bash Scripts/check-declarations.sh
 
       - name: Run release tests
         run: swift test --configuration release
