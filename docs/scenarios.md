@@ -81,9 +81,14 @@ func receiveAuthorization(_ authorization: Authorization, for work: Execution<Li
 }
 ```
 
-Avoid a separate flag or a check for `.awaiting`. An answer can arrive while the
-bank app is still opening. Hajime buffers it until execution reaches `Awaiting`.
-Earlier steps can still fail. Use `try await work.value` to observe completion.
+You need no separate flag or `.awaiting` check to reject duplicate callbacks.
+An answer can arrive while the bank app is still opening. Hajime buffers it
+until execution reaches `Awaiting`. Earlier steps can still fail. Use
+`try await work.value` to observe completion.
+
+If the app starts an SDK outside the execution, it must also
+[prevent a late start after cancellation](ownership.md#prevent-a-late-sdk-start).
+Accepting an answer alone leaves that work under the app's control.
 
 | State of the matching execution | `work.resume(with:)` | `session.resume(_:with:)` |
 | --- | --- | --- |

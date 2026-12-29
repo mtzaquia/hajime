@@ -125,12 +125,18 @@ public enum Hajime {
         node.active(Key(type, id))?.handle as? Execution<C>
     }
 
-    /// Fixed when teardown begins.
+    /// The final outcome, fixed when teardown begins and available through cleanup.
+    ///
+    /// An ephemeral can already have accepted an answer while this is still `nil`.
     public var outcome: Outcome? { node.observedPhase.outcome }
-    /// True only after work and cleanup have returned.
+    /// True only after work and cleanup have returned. During teardown this
+    /// remains `false` even though ``outcome`` is already available.
     public var isTerminal: Bool { node.observedPhase.isTerminal }
 
-    /// Cancel this subtree and join it. From within the subtree, only request a stop.
+    /// Cancel this subtree and wait for cleanup unless called from within it.
+    ///
+    /// A stop takes effect when this method runs on the main actor. Scheduling
+    /// it in a new task leaves time for other code to run first.
     public func stop() async {
         let member = node.containsCaller
         node.close(.cancelled(.explicit))

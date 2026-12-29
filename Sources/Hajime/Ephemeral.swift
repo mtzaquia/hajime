@@ -58,9 +58,13 @@ extension Execution where Definition: Ephemeral {
     /// Offer an answer to exactly this execution, even before it reaches `Awaiting`.
     ///
     /// Hajime atomically accepts at most one answer and buffers an early answer.
-    /// Call this directly for each matching callback, without checking `.awaiting`
-    /// or keeping a separate flag. Earlier work must still succeed. Await `value`
-    /// to observe the result.
+    /// Call this directly for each matching callback. Duplicate rejection needs
+    /// no separate flag. Earlier work must still succeed. Await `value` to
+    /// observe the result.
+    ///
+    /// An answer representing cancellation is still a value for ``Awaiting``.
+    /// Use ``stop()`` to cancel the execution. Coordinate any SDK work started
+    /// outside the execution separately.
     ///
     /// - Returns: `true` if this call reserved the answer. Duplicate or competing
     ///   calls after acceptance, and calls during or after teardown, return `false`.
