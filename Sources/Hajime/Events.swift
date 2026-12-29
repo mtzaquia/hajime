@@ -68,6 +68,8 @@ public struct EventHandlers<C: Cycle>: Sendable {
 extension Execution {
     /// Active ephemerals can intercept immediately. Initializing residents defer
     /// ordinary admission until startup has established their initial subtree.
+    /// Routing may continue after this call returns. Put fallback handling at
+    /// the root of the route.
     public func send<E: Sendable>(_ event: E) {
         node.admit(event)
     }

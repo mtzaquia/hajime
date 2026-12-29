@@ -27,6 +27,8 @@ public struct StartupBody<Owner: Resident>: Sendable {
 
 /// The output type available to an ephemeral's readers.
 public protocol StepList<Output>: Sendable {
+    /// The value returned by the final step. In a protocol refining ``Ephemeral``,
+    /// use `Body.Output` or default a custom associated type to it.
     associatedtype Output: Sendable
 }
 

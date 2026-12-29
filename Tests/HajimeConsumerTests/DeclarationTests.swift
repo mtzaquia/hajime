@@ -19,7 +19,12 @@ private struct Boot: Resident, Swappable {
 }
 
 private struct Reply: Sendable { let code: Int }
-private struct Link: Ephemeral, Swappable {
+
+private protocol ReplyFlow: Ephemeral where Body == Steps<Value, Reply> {
+    associatedtype Value: Sendable = Body.Output
+}
+
+private struct Link: ReplyFlow, Swappable {
     let id: Int
     var steps: Steps<Int, Reply> {
         shared
@@ -28,6 +33,18 @@ private struct Link: Ephemeral, Swappable {
             Step("answer") { reply.code }
         }
     }
+}
+
+@Test @MainActor func customProtocolInfersValueFromSteps() async throws {
+    let app = Hajime.start(Root())
+    @MainActor func run<F: ReplyFlow>(_ flow: F) async throws -> F.Value {
+        let work = app.spawn(flow)
+        try #require(work.resume(with: Reply(code: 42)))
+        return try await work.value
+    }
+    let code: Int = try await run(Link(id: 1))
+    #expect(code == 42)
+    await app.stop()
 }
 
 @Test @MainActor func declarationsInferAnswerAndOwner() {

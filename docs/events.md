@@ -4,7 +4,7 @@
 
 Forward a platform value once with `app.send(url)`. Each definition registers
 at most one handler per concrete Sendable type in `var events: Events`.
-Routing is synchronous on the main actor. A handler returns one of four decisions.
+Each handler makes a synchronous decision on the main actor.
 
 | Decision | Result |
 | --- | --- |
@@ -15,7 +15,10 @@ Routing is synchronous on the main actor. A handler returns one of four decision
 
 The trailing closure is ordinary async throwing Swift. An error is logged by type.
 A failed pass continues if its owner survives. Stopping that work ends the route.
-Independent event jobs can overlap. Send has no delivery receipt.
+Independent event jobs can overlap. `send` returns `Void`. A queued event or
+an asynchronous pass can reach its next handler after `send` returns. Put
+fallback navigation in the root handler so it only runs if the event reaches
+the root. Use a [request](#request-an-answer) when the caller needs a reply.
 
 ## Handle a cold return
 

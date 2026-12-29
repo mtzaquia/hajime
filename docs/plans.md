@@ -151,6 +151,27 @@ Both branches produce the `Receipt` the caller awaits through `checkout.value`.
 Only the selected step appears in progress. Use a single step with the decision
 inside its closure if you want both paths to share one progress entry.
 
+## Infer the result in a custom protocol
+
+For a generic `F: Ephemeral`, the result of `try await work.value` is
+`F.Body.Output`. The `Steps<Receipt, PaymentReturn>` declaration above already
+supplies `Receipt` as the output and `PaymentReturn` as the callback answer.
+
+If your app groups flows that share a callback type, Swift may ask each
+conformer to declare `typealias Value`. Give the associated type a default
+once on the app's protocol.
+
+```swift
+protocol PaymentFlow: Ephemeral where Body == Steps<Value, PaymentReturn> {
+    associatedtype Value: Sendable = Body.Output
+}
+
+extension Checkout: PaymentFlow {}
+```
+
+Generic code can now use `F.Value` for any `F: PaymentFlow`. For `Checkout`,
+Swift infers `Value` as `Receipt` even though a helper builds the final step.
+
 ## Release readiness
 
 `Parallel` starts sibling declarations concurrently. Directly nested `Parallel`
