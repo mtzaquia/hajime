@@ -43,7 +43,7 @@ jobs:
       - name: Set up Swift 6.3
         uses: swift-actions/setup-swift@v3
         with:
-          swift-version: "6.3"
+          swift-version: "6.3.3"
 
       - name: Run tests
         run: swift test

@@ -149,10 +149,11 @@ private final class RequestChannel<Answer: Sendable>: Sendable {
     var lateCleanup: Task<Void, Never>? { state.withLock { $0.lateCleanup } }
 
     func takeCleanup(_ outcome: Outcome) -> Cleanup? {
-        state.withLock {
-            $0.closed = outcome
-            defer { $0.cleanup = nil }
-            return $0.cleanup
+        state.withLock { current in
+            current.closed = outcome
+            let cleanup = current.cleanup
+            current.cleanup = nil
+            return cleanup
         }
     }
 
