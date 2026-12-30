@@ -18,4 +18,23 @@ startup by asking an ancestor to wait for that same child. Hajime can detect
 direct dependencies through request handlers, but application-level cycles involving
 multiple services or queued events must be prevented by the application.
 
-For retry, spawn a fresh definition. See [replacement](ownership.md).
+## Request cancellation
+
+For a pending request, **the first withdrawal Hajime accepts wins**. The caller
+receives the same cancellation reason as `pending.onStop` (unreleased).
+
+| What ends the pending request | Reason |
+| --- | --- |
+| The caller cancels its task | `.reader` |
+| The requesting execution is stopped directly | `.explicit` |
+| An ancestor stops the requesting execution | `.parentStopped` |
+| The requesting execution or a matching keyed request is replaced | `.replaced` |
+
+Calling `Task.cancel()` elsewhere doesn't establish precedence. If the request
+accepts replacement before it sees caller cancellation, both cleanup and the
+caller see `.replaced`. If it accepts caller cancellation first, both see
+`.reader` even if sign-out happens during dismissal. An SDK callback after
+either withdrawal gets `false` from `finish(with:)`.
+
+For a new request, call `request` again. To retry a failed execution,
+[spawn a fresh definition](ownership.md).

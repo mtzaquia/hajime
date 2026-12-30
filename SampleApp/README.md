@@ -52,6 +52,10 @@ Restarting cancels navigation waiting under the previous services execution.
 Unlocking by itself must leave the account closed. Open a new link to continue.
 Reset clears the whole tree and the lock.
 
+The lock is shared by multiple link deliveries, so it remains an ephemeral.
+For a sheet owned by a single caller, see the [caller-handled request example](../docs/events.md#handle-an-sdk-callback-at-the-call-site)
+and its [executable tests](../Tests/HajimeConsumerTests/CallerHandledRequestTests.swift).
+
 ## Validate
 
 Run `swift test --package-path SampleApp/SampleAppPackage` on macOS to exercise

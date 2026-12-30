@@ -72,11 +72,64 @@ Lookup starts at the requesting execution and walks up to the first matching han
 The optional first handler argument is the provider's execution. The caller owns the
 interaction. Registering a duplicate handler on the same definition is a programmer error.
 
-Responders can finish on any executor. A synchronous answer is reserved until the handler
-returns successfully. A thrown initiation error wins. A callback must retain its responder.
-A second or late finish returns false. Register one `pending.onStop { outcome in … }`
-during initiation to dismiss UI or interrupt an SDK operation. It runs on every outcome.
-Cancellation can begin cleanup while initiation is still running. The caller waits for
-both to finish. A request timeout includes time queued behind predecessor cleanup.
-If the caller cancels or times out in that queue, the handler never starts.
-Once initiation starts, the caller still joins cleanup even after the timeout. See [failures](errors.md).
+## Handle an SDK callback at the call site
+
+**Unreleased.** When only the feature imports the SDK, supply its handler directly.
+The request belongs to the session. This call bypasses lookup and leaves the
+session's registered handlers unchanged.
+
+```swift
+struct BankSignIn: Request {
+    typealias Answer = String
+}
+
+@MainActor protocol BankSheet {
+    func present(completion: @escaping @Sendable (Result<String, any Error>) -> Void)
+    func dismiss() async
+}
+
+@MainActor
+func signIn(session: Execution<Session>, sheet: any BankSheet) async throws -> String {
+    try await session.request(BankSignIn(), key: "login") { @MainActor pending in
+        pending.onStop { @MainActor _ in await sheet.dismiss() }
+        sheet.present { result in pending.finish(with: result) }
+    }
+}
+```
+
+Await dismissal inside the hook so the caller can safely present the next sheet.
+For work that must outlive a caller, serve multiple readers or resume after relaunch,
+[spawn an ephemeral](scenarios.md) instead.
+
+### Choose a key
+
+Omit `key:` for independent calls. If only one login sheet can be visible, give
+each attempt the same stable key. The key can be any `Hashable & Sendable` value.
+Hajime matches the **execution, request type and key**. Other sessions and other
+request types can use the same key independently. The input's other fields play
+no part in matching.
+
+The last call registered wins. It withdraws the previous pending call with
+`.replaced` and waits for its handler and cleanup before presenting. If a third
+call arrives during dismissal, the second handler never starts. The third still
+waits for dismissal. A handler or cleanup that tries to replace itself throws
+`DependencyCycle`.
+
+## Answer and clean up
+
+Both forms use the same responder. Retain it in the callback. Call `finish()` for
+a void answer or `finish(with:)` for a result, from any executor. The first call
+reserves the answer. Later calls and callbacks after withdrawal return `false`.
+An answer received during setup remains provisional until the handler returns
+successfully. A setup error or withdrawal can still end the request. Once the
+answer becomes final, cancellation during cleanup cannot change it.
+
+Register one `pending.onStop { outcome in … }` during setup. It runs on every
+outcome. Cancellation can start cleanup while the handler is still running,
+for example when dismissing a sheet lets the handler return. The caller waits
+for both, even if the handler registers cleanup as it handles cancellation.
+
+`timeout:` includes time queued behind a previous execution or request. A call
+that expires or is cancelled while queued returns without starting its handler.
+Once the handler starts, cleanup can extend beyond the timeout.
+See [which cancellation reason wins](errors.md#request-cancellation).

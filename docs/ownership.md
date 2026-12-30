@@ -29,10 +29,14 @@ runs once per admitted execution. Handle cleanup errors in the application.
 A stop from inside the subtree requests cancellation and returns to avoid a self-join.
 A closed parent rejects new work with a terminal cancelled handle.
 
-A cancelled task can still register work. Call `Task.checkCancellation()` first if
+A cancelled task can still spawn children. Call `Task.checkCancellation()` first if
 stale work must be suppressed. Cancelling a task reading `value` or `ready()` only
 cancels that wait. Use `stop()` to interrupt the owner. Keep operations cooperative.
 A step that ignores cancellation holds up teardown and replacements.
+
+A [request](events.md#request-an-answer) belongs to one caller and its execution.
+An already cancelled caller cannot start a request. Cancelling a pending call
+withdraws its callback and joins cleanup. Other calls continue independently.
 
 Keep the external root handle out of long-lived closures owned by the tree.
 Use the supplied execution parameter or a weak capture. Public registration, lookup,

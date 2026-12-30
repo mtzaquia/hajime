@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Supply a handler directly to `execution.request` for one callback. A matching key and request type on the same execution withdraw the previous request and wait for cleanup before starting the new handler.
+- Caller cancellation now reports `.reader` to both request cleanup and the caller. A later owner stop or replacement preserves the first accepted withdrawal.
 - Observe `execution.hasAcceptedAnswer` on split ephemerals. The first accepted answer sets it immediately, even during preparation. It survives failure, cancellation and cleanup.
 
 ## 2.0.0-beta.12
