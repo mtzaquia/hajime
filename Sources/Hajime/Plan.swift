@@ -27,13 +27,14 @@ public struct StartupBody<Owner: Resident>: Sendable {
 
 /// The output type available to an ephemeral's readers.
 public protocol StepList<Output>: Sendable {
-    /// The value returned by the final step. In a protocol refining ``Ephemeral``,
-    /// use `Body.Output` or default a custom associated type to it.
+    /// The value returned by the final step. Use `Body.Output` in generic code.
+    /// If a protocol supplies default steps, declare `steps` in that protocol
+    /// with the result type in its signature so custom bodies can infer it.
     associatedtype Output: Sendable
 }
 
 /// Finite declarations with zero or one typed suspension point.
-public struct StepsBody<Owner: Cycle, Output: Sendable, each Answer: Sendable>: StepList {
+public struct StepsBody<Owner: Cycle, Output: Sendable, each Event: Sendable>: StepList {
     let nodes: [Instruction]
 }
 
@@ -69,18 +70,32 @@ public struct Background<Owner: Resident>: Sendable {
     }
 }
 
-/// The final declaration in a resumable ephemeral. Build its continuation only
-/// after an answer arrives. Restoration skips everything before this boundary.
-public struct Awaiting<Owner: Cycle, Answer: Sendable, Output: Sendable>: Sendable {
+/// A synchronous decision about an event offered to an ``Awaiting`` declaration.
+public enum EventMatch<Answer: Sendable>: Sendable {
+    /// Let the next recipient try the event.
+    case pass
+    /// Consume the event. Only the first matching answer continues the execution.
+    case handled(Answer)
+}
+
+/// The final declaration of a split ephemeral. The second type in `Steps<Output, Event>`
+/// selects the event. The matcher supplies the value received by the continuation.
+public struct Awaiting<Owner: Cycle, Event: Sendable, Output: Sendable>: Sendable {
     let node: Instruction
-    /// Infer the answer from the second argument of the ephemeral's Steps type.
-    /// Hajime builds the continuation once on the main actor when execution
-    /// reaches this boundary with an accepted answer. Its steps retain their isolation.
-    public init(
+
+    /// Match events synchronously from registration until stopping. Keep the matcher
+    /// free of side effects, as it also classifies duplicates. Hajime builds `then`
+    /// once on the main actor after preparation succeeds and an answer is available.
+    /// Starting from `.awaiting` skips preparation and installs the same matcher.
+    public init<Answer: Sendable>(
+        _ match: @escaping @MainActor @Sendable (Event) -> EventMatch<Answer>,
         @Builder<Owner, StepsBody<Owner, Output>>
-        _ content: @escaping @MainActor @Sendable (Answer) -> StepsBody<Owner, Output>
+        then content: @escaping @MainActor @Sendable (Answer) -> StepsBody<Owner, Output>
     ) {
-        node = .awaiting { content($0 as! Answer).nodes }
+        node = .awaiting(Interceptor(type: ObjectIdentifier(Event.self)) { event in
+            guard case .handled(let answer) = match(event as! Event) else { return nil }
+            return { content(answer).nodes }
+        })
     }
 }
 
@@ -109,7 +124,7 @@ public typealias Block<Owner: Cycle, Output: Sendable> = Builder<Owner, Owner.Bo
         Block(nodes: [.step(Operation(step) { _ in () })])
     }
 
-    /// Insert the owner's steps inline. The empty answer pack excludes suspension points.
+    /// Insert the owner's steps inline. The empty event pack excludes suspension points.
     public static func buildExpression<T>(_ steps: StepsBody<C, T>) -> Block<T> {
         Block(nodes: steps.nodes)
     }

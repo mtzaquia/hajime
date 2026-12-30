@@ -117,7 +117,7 @@ private struct Work: Resident, Swappable {
 
 @Test @MainActor func releasingRootCancelsSuspendedDescendants() async throws {
     struct Waiting: Ephemeral {
-        var steps: Steps<Void, Int> { Awaiting { _ in Step("end") {} } }
+        var steps: Steps<Void, Int> { Awaiting { .handled($0) } then: { _ in Step("end") {} } }
     }
     var root: Execution<Root>? = Hajime.start(Root())
     let child = root!.spawn(Waiting())

@@ -127,11 +127,12 @@ private struct Listener: Resident, Swappable {
 @Test @MainActor func activeInterceptionDuringStartupIsNotReplayed() async throws {
     struct Interceptor: Ephemeral {
         let log: Log
-        var steps: Steps<Void, Int> { Awaiting { _ in Step("done") {} } }
-        var events: Events {
-            .on(Int.self) { value in
+        var steps: Steps<Void, Int> {
+            Awaiting { value in
                 log.entries.append(-value)
-                return value == 2 ? .handled : .pass
+                return value == 2 ? .handled(()) : .pass
+            } then: { _ in
+                Step("done") {}
             }
         }
     }
@@ -409,5 +410,55 @@ private struct Listener: Resident, Swappable {
     }
     let app = Hajime.start(Provider())
     await #expect(throws: Timeout.self) { try await app.request(Prompt(), timeout: .milliseconds(50)) }
+    await app.stop()
+}
+
+@Test @MainActor func cancellationWithdrawsBufferedAnswerWhileInitiationIsStillRunning() async throws {
+    struct Provider: Resident {
+        let ui: UI
+        let gate: Gate
+        var requests: Requests {
+            .handle(Prompt.self) { @MainActor request in
+                #expect(request.finish())
+                ui.pending = request
+                request.onStop { @MainActor outcome in
+                    ui.stopped = outcome
+                    await gate.release()
+                }
+                await gate.wait()
+            }
+        }
+    }
+    let ui = UI()
+    let app = Hajime.start(Provider(ui: ui, gate: Gate()))
+    let caller = Task { try await app.request(Prompt(), timeout: .seconds(2)) }
+    try await until { ui.pending != nil }
+    caller.cancel()
+    await #expect(throws: CancellationReason.explicit) { try await caller.value }
+    guard case .cancelled(.explicit) = ui.stopped else {
+        Issue.record("The early answer must remain provisional until the handler returns")
+        return
+    }
+    #expect(ui.pending?.finish() == false)
+    await app.stop()
+}
+
+@Test @MainActor func concurrentSDKCallbacksReserveExactlyOneAnswer() async throws {
+    struct Provider: Resident {
+        var requests: Requests {
+            .handle(Ask.self) { request in
+                let winners = await withTaskGroup(of: Bool.self) { group in
+                    for value in 0..<32 {
+                        group.addTask { request.finish(with: .success(value)) }
+                    }
+                    return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
+                }
+                #expect(winners == 1)
+            }
+        }
+    }
+    let app = Hajime.start(Provider())
+    let answer = try await app.request(Ask(), timeout: .seconds(2))
+    #expect((0..<32).contains(answer))
     await app.stop()
 }

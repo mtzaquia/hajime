@@ -51,6 +51,14 @@ public enum Outcome: Sendable {
     case finished
     case failed(Failure)
     case cancelled(CancellationReason)
+
+    init(failure error: any Error) {
+        if let reason = error.operationError as? CancellationReason {
+            self = .cancelled(reason)
+        } else {
+            self = .failed(Failure(error))
+        }
+    }
 }
 
 /// A resident stays ready until stopped or replaced.
@@ -96,8 +104,8 @@ extension Cycle {
     public typealias Events = EventHandlers<Self>
     public typealias Requests = RequestHandlers<Self>
     /// A helper returns `Steps<Output>`. Only an ephemeral's own `steps`
-    /// declaration can add an answer type for ``Awaiting``.
-    public typealias Steps<T: Sendable, each Answer: Sendable> = StepsBody<Self, T, repeat each Answer>
+    /// declaration can add an event type for ``Awaiting``.
+    public typealias Steps<T: Sendable, each Event: Sendable> = StepsBody<Self, T, repeat each Event>
     /// Extract steps into a computed property or function on a cycle.
     ///
     /// Hajime inserts the declarations inline. Inside ``Parallel``, each

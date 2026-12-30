@@ -76,16 +76,19 @@ extension CycleNode {
         return task
     }
 
-    func start(_ instructions: [Instruction], owner: any Sendable, restoring: Bool = false) {
+    func start(_ instructions: [Instruction], owner: any Sendable, from position: StartPosition? = nil) {
         executionSpan = timing.begin(resident ? .startup : .execution)
         progress.discover(instructions)
         launch {
             do {
-                if restoring {
+                let work: [Instruction]
+                if case .awaiting = position {
                     self.timing.info.log(.restored)
                     for op in instructions.operations { self.progress.report(UUID(), op.name, .skipped) }
+                    work = Array(instructions.suffix(1))
+                } else {
+                    work = instructions
                 }
-                let work = restoring ? Array(instructions.suffix(1)) : instructions
                 let result = try await self.execute(work, owner: owner)
                 guard !self.closed else { return }
                 if case .initializing = self.phase {
@@ -95,12 +98,7 @@ extension CycleNode {
                     self.close(.finished)
                 }
             } catch {
-                let error = error.operationError
-                if let reason = error as? CancellationReason {
-                    self.close(.cancelled(reason))
-                } else {
-                    self.close(.failed(Failure(error)))
-                }
+                self.close(Outcome(failure: error))
             }
         }
     }
@@ -127,11 +125,13 @@ extension CycleNode {
                 }
             case .background(let duration, let nodes):
                 try await background(nodes, duration: duration, owner: owner)
-            case .awaiting(let build):
-                let answer = try await waitForAnswer()
-                guard !closed else { throw CancellationError() }
+            case .awaiting:
+                let build = try await waitForAnswer()
                 if case .awaiting = phase { transition(.running) }
-                let continuation = build(answer)
+                // A state observer can replace this execution synchronously.
+                guard !closed else { throw CancellationError() }
+                let continuation = build()
+                guard !closed else { throw CancellationError() }
                 progress.discover(continuation)
                 return try await execute(continuation, owner: owner)
             }
@@ -140,12 +140,14 @@ extension CycleNode {
         return output
     }
 
-    private func waitForAnswer() async throws -> any Sendable {
-        let span = suspension.accepted ? nil : timing.begin(.awaiting)
-        if !suspension.accepted { transition(.awaiting) }
+    private func waitForAnswer() async throws -> Interceptor.Build {
+        guard let answers = suspension?.answers else { throw CancellationError() }
+        let span = answers.isOpen ? timing.begin(.awaiting) : nil
+        if answers.isOpen { transition(.awaiting) }
         do {
             guard !closed else { throw CancellationError() }
-            let answer = try await suspension.wait()
+            answers.prepared()
+            let answer = try await answers.result().get()
             span?.finish(.succeeded)
             return answer
         } catch {

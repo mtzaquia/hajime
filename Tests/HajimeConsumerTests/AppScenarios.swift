@@ -7,7 +7,7 @@ private struct OpenURL: Request { let url: URL }
 private struct RequireAccess: Request {}
 private struct Unlock: Request {}
 private struct SceneChange {}
-private struct Authorization { let transaction: Int }
+private enum LinkFailure: Error { case stale }
 
 @MainActor private final class Host {
     var pending: PendingRequest<Unlock>?
@@ -16,19 +16,15 @@ private struct Authorization { let transaction: Int }
     var navigation: [URL] = []
     var scenes: [String] = []
     var saved: Set<Int> = []
-
-    func claim(_ url: URL) -> Authorization? {
-        guard let id = Int(url.lastPathComponent), saved.remove(id) != nil else { return nil }
-        return Authorization(transaction: id)
-    }
 }
 
 private struct App: Resident {
     let host: Host
     var steps: Startup {
         Step("restore") { @MainActor app in
-            app.spawn(Banking(host: host))
+            let session = app.spawn(Banking(host: host))
             app.spawn(Access())
+            try await session.ready()
         }
     }
     var requests: Requests {
@@ -68,12 +64,10 @@ private struct Access: Resident, Swappable {
 
 private struct Banking: Resident, Swappable {
     let host: Host
-    var events: Events {
-        .on(URL.self) { url in
-            guard url.host == "bank" else { return .pass }
-            return .handled { @MainActor session in
-                guard let answer = host.claim(url) else { return }
-                session.resume(Link(id: answer.transaction, host: host), with: answer)
+    var steps: Startup {
+        Step("restore-links") { @MainActor session in
+            for id in host.saved {
+                session.spawn(Link(id: id, host: host), from: .awaiting)
             }
         }
     }
@@ -82,16 +76,24 @@ private struct Banking: Resident, Swappable {
 private struct Link: Ephemeral, Swappable {
     let id: Int
     let host: Host
-    var steps: Steps<Int, Authorization> {
+    var steps: Steps<Int, URL> {
         Step("save") { @MainActor in _ = host.saved.insert(id) }
         Step("open") { link in
             try await link.request(OpenURL(url: URL(string: "https://bank.example/link/\(id)")!))
         }
-        Awaiting { answer in
+        Awaiting { url in
+            if url.scheme == "demo", url.host == "bank", url.lastPathComponent == String(id) {
+                return .handled(id)
+            }
+            return .pass
+        } then: { transaction in
+            Step("claim") { @MainActor in
+                guard host.saved.remove(transaction) != nil else { throw LinkFailure.stale }
+            }
             Step("access") { link in try await link.request(RequireAccess()) }
             Step("complete") { @MainActor in
-                host.linked.append(answer.transaction)
-                return answer.transaction
+                host.linked.append(transaction)
+                return transaction
             }
         }
     }
@@ -138,15 +140,11 @@ private struct Link: Ephemeral, Swappable {
 
 @Test @MainActor func ssoInterceptsBeforeApplicationReadiness() async throws {
     struct Login: Ephemeral {
-        var steps: Steps<String, String> {
-            Awaiting { code in Step("exchange") { "session-" + code } }
-        }
-        var events: Events {
-            .on(URL.self) { url in
-                guard url.host == "sso" else { return .pass }
-                return .handled { @MainActor login in
-                    login.resume(with: url.lastPathComponent)
-                }
+        var steps: Steps<String, URL> {
+            Awaiting { url in
+                url.host == "sso" ? .handled(url.lastPathComponent) : .pass
+            } then: { code in
+                Step("exchange") { "session-" + code }
             }
         }
     }

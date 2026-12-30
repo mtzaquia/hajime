@@ -97,20 +97,43 @@ public enum Hajime {
         _ definition: C, instrumentation: Instrumentation? = nil
     ) -> Execution<C>
     where C.Body == StepsBody<C, T, repeat each A> {
+        spawnEphemeral(definition, instrumentation: instrumentation)
+    }
+
+    /// Restore a split ephemeral without running its preparation or supplying an answer.
+    /// A matching swappable execution is reused, including during teardown. Once removed,
+    /// restoring again creates a fresh execution. Restore only outstanding operations.
+    @discardableResult
+    public func spawn<C: Ephemeral, T, E>(
+        _ definition: C, from position: StartPosition, instrumentation: Instrumentation? = nil
+    ) -> Execution<C> where C.Body == StepsBody<C, T, E> {
+        if !node.closed, let key = (definition as? any Swappable)?.key,
+            let match = node.children.last(where: { $0.node.key == key })?.handle as? Execution<C> {
+            return match
+        }
+        return spawnEphemeral(definition, from: position, instrumentation: instrumentation)
+    }
+
+    private func spawnEphemeral<C: Ephemeral, T, each E>(
+        _ definition: C, from position: StartPosition? = nil, instrumentation: Instrumentation?
+    ) -> Execution<C> where C.Body == StepsBody<C, T, repeat each E> {
+        let steps = node.closed ? [] : definition.steps.nodes
         let child = register(
-            definition, resident: false, map: Execution<C>.mapState, instrumentation: instrumentation)
-        if !child.node.closed { child.node.start(definition.steps.nodes, owner: child) }
+            definition, resident: false, map: Execution<C>.mapState, steps: steps, instrumentation: instrumentation)
+        if !child.node.closed { child.node.start(steps, owner: child, from: position) }
         return child
     }
 
-    func register<C: Cycle>(
-        _ definition: C, resident: Bool, map: @escaping (Phase) -> C.State, answer: (any Sendable)? = nil,
-        instrumentation: Instrumentation? = nil
+    private func register<C: Cycle>(
+        _ definition: C, resident: Bool, map: @escaping (Phase) -> C.State, steps: [Instruction] = [],
+        instrumentation: Instrumentation?
     ) -> Execution<C> {
         let child = CycleNode(definition, resident: resident, parent: node, instrumentation: instrumentation)
         let handle = Execution<C>(definition, node: child, map: map)
-        if let answer { _ = child.suspension.offer(answer) }
-        if !node.closed { handle.configure() }
+        if !node.closed {
+            handle.configure()
+            if case .awaiting(let interceptor) = steps.last { child.suspension = Suspension(interceptor: interceptor) }
+        }
         node.install(child, handle: handle)
         return handle
     }

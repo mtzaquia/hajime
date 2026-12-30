@@ -28,7 +28,7 @@ private struct Link: ReplyFlow, Swappable {
     let id: Int
     var steps: Steps<Int, Reply> {
         shared
-        Awaiting { reply in
+        Awaiting { .handled($0) } then: { reply in
             Step("confirm") { flow in _ = flow.definition.id }
             Step("answer") { reply.code }
         }
@@ -39,11 +39,47 @@ private struct Link: ReplyFlow, Swappable {
     let app = Hajime.start(Root())
     @MainActor func run<F: ReplyFlow>(_ flow: F) async throws -> F.Value {
         let work = app.spawn(flow)
-        try #require(work.resume(with: Reply(code: 42)))
+        work.send(Reply(code: 42))
         return try await work.value
     }
     let code: Int = try await run(Link(id: 1))
     #expect(code == 42)
+    await app.stop()
+}
+
+private protocol OutsideWait: Ephemeral where Body == Steps<Value, Result<Value, any Error>> {
+    associatedtype Value: Sendable
+    @MainActor var steps: Steps<Value, Result<Value, any Error>> { get }
+}
+
+extension OutsideWait {
+    @MainActor @Builder<Self, Body> var steps: Body {
+        Awaiting { .handled($0) } then: { result in Step("receive") { try result.get() } }
+    }
+}
+
+private struct ConsentWait: OutsideWait {
+    typealias Value = Bool
+}
+
+private struct CodeWait: OutsideWait {
+    var steps: Steps<String, Result<String, any Error>> {
+        Awaiting { .handled($0) } then: { result in Step("normalize") { try result.get().uppercased() } }
+    }
+}
+
+@Test @MainActor func defaultStepsAndInferredCustomStepsShareAProtocol() async throws {
+    let app = Hajime.start(Root())
+    @MainActor func run<W: OutsideWait>(_ wait: W, answer: W.Value) async throws -> W.Value {
+        let work = app.spawn(wait)
+        work.send(Result<W.Value, any Error>.success(answer))
+        return try await work.value
+    }
+
+    let consent: Bool = try await run(ConsentWait(), answer: true)
+    let code: String = try await run(CodeWait(), answer: "abc")
+    #expect(consent)
+    #expect(code == "ABC")
     await app.stop()
 }
 
@@ -95,7 +131,7 @@ private struct Confirm: Ephemeral, Swappable {
 
     var steps: Steps<Int, Int> {
         Step("prepare") { @MainActor in account.signedIn = true }
-        Awaiting { answer in
+        Awaiting { .handled($0) } then: { answer in
             if account.signedIn {
                 Step("confirm") {
                     let isolation = #isolation
@@ -113,10 +149,11 @@ private struct Confirm: Ephemeral, Swappable {
     let app = Hajime.start(Root())
     let account = Account()
     let live = app.spawn(Confirm(account: account))
-    #expect(live.resume(with: 7))
+    live.send(7)
     #expect(try await live.value == 7)
 
-    let restored = try #require(app.resume(Confirm(account: Account()), with: 8))
+    let restored = app.spawn(Confirm(account: Account()), from: .awaiting)
+    restored.send(8)
     #expect(try await restored.value == 0)
     await app.stop()
 }
@@ -129,7 +166,8 @@ private struct Confirm: Ephemeral, Swappable {
     let active: Execution<Session>? = app[Session.self]
     #expect(active === session)
     let pending: Execution<Link> = session.spawn(Link(id: 1))
-    let resumed: Execution<Link>? = session.resume(Link(id: 1), with: Reply(code: 7))
+    let resumed: Execution<Link> = session.spawn(Link(id: 1), from: .awaiting)
+    session.send(Reply(code: 7))
     #expect(resumed === pending)
     #expect(try await pending.value == 7)
     await app.stop()

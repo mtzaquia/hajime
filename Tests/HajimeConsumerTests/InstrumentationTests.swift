@@ -124,7 +124,7 @@ private struct Pipeline: Resident {
     struct Pending: Ephemeral, Swappable {
         var steps: Steps<Int, Int> {
             Step("prepare") {}
-            Awaiting { answer in Step("answer") { answer } }
+            Awaiting { .handled($0) } then: { answer in Step("answer") { answer } }
         }
     }
     let scopes = OSAllocatedUnfairLock(initialState: [Instrumentation.Scope]())
@@ -133,12 +133,13 @@ private struct Pipeline: Resident {
         instrumentation: .measurements { value in
             if value.execution.is(Pending.self) { scopes.withLock { $0.append(value.scope) } }
         })
-    let cold = try #require(app.resume(Pending(), with: 1))
+    let cold = app.spawn(Pending(), from: .awaiting)
+    app.send(1)
     #expect(try await cold.value == 1)
     #expect(scopes.withLock { $0 } == [.step(name: "answer", priority: .userInitiated), .teardown, .execution])
     let warm = app.spawn(Pending())
     try await until { if case .awaiting = warm.state { true } else { false } }
-    #expect(warm.resume(with: 2))
+    app.send(2)
     #expect(try await warm.value == 2)
     #expect(scopes.withLock { $0 }.contains(.awaiting))
     await app.stop()

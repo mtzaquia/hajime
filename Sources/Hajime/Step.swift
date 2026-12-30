@@ -83,5 +83,5 @@ enum Instruction: Sendable {
     case step(Operation)
     case parallel([Instruction])
     case background(Duration, [Instruction])
-    case awaiting(@MainActor @Sendable (any Sendable) -> [Instruction])
+    case awaiting(Interceptor)
 }

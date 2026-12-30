@@ -35,18 +35,18 @@ public enum RequestError: Error, Equatable { case unhandled, abandoned }
 public final class PendingRequest<Input: Request>: Sendable {
     /// The value supplied by the requesting operation.
     public let input: Input
-    private let channel: RequestChannel<Input.Answer>
+    private let context: RequestContext<Input>
 
-    fileprivate init(_ input: Input, _ channel: RequestChannel<Input.Answer>) {
+    fileprivate init(_ input: Input, _ context: RequestContext<Input>) {
         self.input = input
-        self.channel = channel
+        self.context = context
     }
 
-    deinit { channel.send(.failure(RequestError.abandoned)) }
+    deinit { context.answers.reserve(.failure(RequestError.abandoned)) }
 
     /// Reserve a result from any executor. Returns false for duplicate or withdrawn requests.
     @discardableResult public func finish(with result: Result<Input.Answer, any Error>) -> Bool {
-        channel.send(result)
+        context.answers.reserve(result)
     }
 
     /// Reserve a successful void answer. The handler must still return successfully.
@@ -56,7 +56,7 @@ public final class PendingRequest<Input: Request>: Sendable {
 
     /// Install one cleanup hook, joined before the caller resumes.
     public func onStop(_ cleanup: @escaping @isolated(any) @Sendable (Outcome) async -> Void) {
-        channel.register { await cleanup($0) }
+        context.register { await cleanup($0) }
     }
 }
 
@@ -93,43 +93,20 @@ public struct RequestHandlers<C: Cycle>: Sendable {
     }
 }
 
-private final class RequestChannel<Answer: Sendable>: Sendable {
-    typealias Reply = Result<Answer, any Error>
-    enum Signal: Sendable {
-        case answer(Reply)
-        case returned
-        case failed(any Error)
-    }
+private final class RequestContext<Input: Request>: Sendable {
+    let answers = AnswerChannel<Input.Answer>()
     typealias Cleanup = @Sendable (Outcome) async -> Void
-    let signals = AsyncStream<Signal>.makeStream()
     let owner: ExecutionOwner
 
     init(owner: ExecutionOwner) { self.owner = owner }
 
     private struct State {
-        var accepted = false
         var closed: Outcome?
         var lateCleanup: Task<Void, Never>?
         var cleanup: Cleanup?
         var installed = false
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
-
-    @discardableResult func send(_ reply: Reply) -> Bool {
-        let accepted = state.withLock {
-            guard !$0.accepted, $0.closed == nil else { return false }
-            $0.accepted = true
-            return true
-        }
-        if accepted { signals.continuation.yield(.answer(reply)) }
-        return accepted
-    }
-
-    var withdrawn: Bool { state.withLock { $0.accepted } }
-
-    func withdraw() {
-        state.withLock { $0.accepted = true }
-    }
 
     func register(_ cleanup: @escaping Cleanup) {
         let late: Outcome? = state.withLock {
@@ -146,9 +123,9 @@ private final class RequestChannel<Answer: Sendable>: Sendable {
         }
     }
 
-    var lateCleanup: Task<Void, Never>? { state.withLock { $0.lateCleanup } }
+    private var lateCleanup: Task<Void, Never>? { state.withLock { $0.lateCleanup } }
 
-    func takeCleanup(_ outcome: Outcome) -> Cleanup? {
+    private func takeCleanup(_ outcome: Outcome) -> Cleanup? {
         state.withLock { current in
             current.closed = outcome
             let cleanup = current.cleanup
@@ -157,18 +134,52 @@ private final class RequestChannel<Answer: Sendable>: Sendable {
         }
     }
 
-    func result() async -> Reply {
-        var answer: Reply?
-        var returned = false
-        for await signal in signals.stream {
-            switch signal {
-            case .answer(let reply): answer = reply
-            case .returned: returned = true
-            case .failed(let error): return .failure(error)
+    @MainActor func run(
+        _ input: Input, handler: @escaping CycleNode.Handler, on node: CycleNode,
+        deadline: ContinuousClock.Instant?
+    ) async -> Result<Input.Answer, any Error> {
+        let initiation = Task { [self] in
+            do {
+                try Task.checkCancellation()
+                try await owner.run { [self] in
+                    if let deadline, deadline <= .now { throw Timeout() }
+                    guard answers.isOpen else { throw CancellationReason.explicit }
+                    try await handler(PendingRequest(input, self))
+                }
+                answers.prepared()
+            } catch {
+                answers.withdraw(error)
             }
-            if let answer, returned { return answer }
         }
-        return .failure(CancellationReason.explicit)
+        let timer = deadline.map { limit in
+            Task { [answers] in
+                try await Task.sleep(until: limit, clock: .continuous)
+                answers.withdraw(Timeout())
+            }
+        }
+        var reply = await answers.result()
+        timer?.cancel()
+        if Task.isCancelled {
+            reply = .failure(node.phase.outcome?.error ?? CancellationReason.explicit)
+        }
+
+        let outcome: Outcome
+        switch reply {
+        case .success: outcome = .finished
+        case .failure(let error):
+            initiation.cancel()
+            outcome = Outcome(failure: error)
+        }
+        // Dismissal can be what lets initiation return. Run it outside the
+        // cancelled job, then join even if it was installed during cancellation.
+        let cleanup = takeCleanup(outcome)
+        let join = Task { [self] in
+            if let cleanup { await owner.run { await cleanup(outcome) } }
+            await initiation.value
+            await lateCleanup?.value
+        }
+        await join.value
+        return reply
     }
 }
 
@@ -200,69 +211,27 @@ extension Execution {
             throw error.operationError
         }
         let owner = ExecutionOwner.request(on: node.id)
-        let channel = RequestChannel<R.Answer>(owner: owner)
+        let context = RequestContext<R>(owner: owner)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 node.launch(
-                    withdraw: channel.withdraw,
+                    withdraw: { context.answers.withdraw() },
                     onRejection: {
                         span?.finish(.cancelled)
                         continuation.resume(
                             throwing: self.node.phase.outcome?.error ?? CancellationReason.parentStopped)
                     }
                 ) {
-                    let initiation = Task {
-                        do {
-                            try Task.checkCancellation()
-                            try await owner.run {
-                                if let deadline, deadline <= .now { throw Timeout() }
-                                guard !channel.withdrawn else { throw CancellationReason.explicit }
-                                try await handler(PendingRequest(input, channel))
-                            }
-                            channel.signals.continuation.yield(.returned)
-                        } catch {
-                            channel.withdraw()
-                            channel.signals.continuation.yield(.failed(error))
-                        }
-                    }
-                    let timer = deadline.map { limit in
-                        Task {
-                            try await Task.sleep(until: limit, clock: .continuous)
-                            channel.withdraw()
-                            channel.signals.continuation.yield(.failed(Timeout()))
-                        }
-                    }
-                    var reply = await channel.result()
-                    if Task.isCancelled {
-                        reply = .failure(self.node.phase.outcome?.error ?? CancellationReason.explicit)
-                    }
-                    timer?.cancel()
-                    let outcome: Outcome
+                    let reply = await context.run(input, handler: handler, on: self.node, deadline: deadline)
                     switch reply {
-                    case .success: outcome = .finished
-                    case .failure(let error):
-                        initiation.cancel()
-                        if let reason = error.operationError as? CancellationReason {
-                            outcome = .cancelled(reason)
-                        } else {
-                            outcome = .failed(Failure(error))
-                        }
+                    case .success: span?.finish(.succeeded)
+                    case .failure(let error): span?.finish(.init(error))
                     }
-                    channel.signals.continuation.finish()
-                    let cleanup = channel.takeCleanup(outcome)
-                    let join = Task {
-                        if let cleanup { await owner.run { await cleanup(outcome) } }
-                        await initiation.value
-                        await channel.lateCleanup?.value
-                    }
-                    await join.value
-                    span?.finish(.init(outcome.error))
                     continuation.resume(with: reply)
                 }
             }
         } onCancel: {
-            channel.withdraw()
-            channel.signals.continuation.yield(.failed(CancellationReason.explicit))
+            context.answers.withdraw()
         }
     }
 }

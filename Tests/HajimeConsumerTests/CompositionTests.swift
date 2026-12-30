@@ -63,7 +63,7 @@ private extension Cycle {
         }
         var steps: Steps<Int, Int> {
             record(0, in: log)
-            Awaiting { answer in confirm(answer) }
+            Awaiting { .handled($0) } then: { answer in confirm(answer) }
         }
     }
     let app = Hajime.start(Root())
@@ -71,11 +71,12 @@ private extension Cycle {
     let link = Link(log: log)
     let live = app.spawn(link)
     #expect(live.stepCount == 2)
-    #expect(live.resume(with: 7))
+    live.send(7)
     #expect(try await live.value == 8)
     #expect(log.entries == [0, 2, 7, 5])
     log.entries.removeAll()
-    let cold = try #require(app.resume(link, with: 9))
+    let cold = app.spawn(link, from: .awaiting)
+    cold.send(9)
     #expect(try await cold.value == 10)
     #expect(log.entries == [9, 5])
     var skipped: [String] = []

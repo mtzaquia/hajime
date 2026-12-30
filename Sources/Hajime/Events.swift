@@ -66,10 +66,11 @@ public struct EventHandlers<C: Cycle>: Sendable {
 }
 
 extension Execution {
-    /// Active ephemerals can intercept immediately. Initializing residents defer
-    /// ordinary admission until startup has established their initial subtree.
-    /// Routing may continue after this call returns. Put fallback handling at
-    /// the root of the route.
+    /// Offer an event to matching ``Awaiting`` declarations in this subtree first.
+    /// A match reserves the answer synchronously. An initializing entry point holds
+    /// unclaimed events for ordinary handlers until ready. A new matcher sees
+    /// older queued events of its type before a later send through this entry point.
+    /// Reentrant sends join the FIFO queue.
     public func send<E: Sendable>(_ event: E) {
         node.admit(event)
     }
@@ -103,11 +104,16 @@ extension Execution {
     weak var node: CycleNode?
 }
 
+enum QueuedEvent {
+    case admission(any Sendable, ObjectIdentifier)
+    case delivery(Route)
+    case consumed
+}
+
 @MainActor struct Route {
     let event: any Sendable
     let type: ObjectIdentifier
     var remaining: ArraySlice<Recipient>
-    var deferred: Set<UUID>?
 
     func deliver(draining receiver: CycleNode? = nil) {
         var tail = remaining
@@ -117,19 +123,14 @@ extension Execution {
                 var waiting = self
                 waiting.remaining = [recipient] + tail
                 node.timing.info.log(.queued)
-                node.inbox.append(waiting)
+                node.inbox.append(.delivery(waiting))
                 return
             }
             var next = self
             next.remaining = tail
             if node.events[type]?(event, { [next] in next.deliver() }) == false { return }
         }
-        if let deferred, let receiver = admission?.node, !receiver.closed {
-            receiver.admitOrdinary(event, type: type, excluding: deferred)
-        }
     }
-
-    var admission: Recipient?
 }
 
 extension CycleNode {
@@ -140,17 +141,25 @@ extension CycleNode {
         return draining || !inbox.isEmpty
     }
 
-    private func snapshot(_ type: ObjectIdentifier, excluding: Set<UUID> = []) -> [Recipient] {
-        var result: [Recipient] = []
+    private func snapshot(_ type: ObjectIdentifier) -> (
+        interceptors: [Recipient], handlers: [Recipient]
+    ) {
+        var interceptors: [Recipient] = []
+        var ephemerals: [Recipient] = []
+        var residents: [Recipient] = []
         func visit(_ node: CycleNode) {
             guard !node.closed else { return }
             for child in node.children.reversed() { visit(child.node) }
-            if node.events[type] != nil && !excluding.contains(node.id) {
-                result.append(Recipient(node: node))
+            if node.suspension?.interceptor.type == type {
+                interceptors.append(Recipient(node: node))
+            }
+            if node.events[type] != nil {
+                if node.resident { residents.append(Recipient(node: node)) }
+                else { ephemerals.append(Recipient(node: node)) }
             }
         }
         visit(self)
-        return result
+        return (interceptors, ephemerals + residents)
     }
 
     func admit(_ event: any Sendable) {
@@ -174,34 +183,50 @@ extension CycleNode {
             let input = incoming[index]
             index += 1
             let type = ObjectIdentifier(Swift.type(of: input))
-            if case .initializing = phase {
-                let early = snapshot(type).filter { $0.node?.resident == false }
-                Route(
-                    event: input, type: type, remaining: early[...],
-                    deferred: Set(early.compactMap { $0.node?.id }), admission: Recipient(node: self)
-                ).deliver()
-            } else {
-                admitOrdinary(input, type: type, excluding: [])
-            }
+            route(input, type: type)
         }
     }
 
-    func admitOrdinary(
-        _ event: any Sendable, type: ObjectIdentifier, excluding: Set<UUID>, fromInbox: Bool = false
-    ) {
-        var route = Route(event: event, type: type, remaining: [])
+    private func intercept(_ event: any Sendable, with matchers: [Recipient]) -> Bool {
+        for recipient in matchers {
+            guard !closed else { return true }
+            guard let node = recipient.node, !node.closed, let suspension = node.suspension else { continue }
+            let consumed = suspension.offer(event)
+            node.timing.info.log(.routed(passes: !consumed))
+            if consumed { return true }
+        }
+        return closed
+    }
+
+    private func route(_ event: any Sendable, type: ObjectIdentifier, fromInbox: Bool = false) {
+        let recipients = snapshot(type)
         if case .initializing = phase {
-            route.deferred = excluding
+            // Each matcher accepts exactly one event type. After this pass it
+            // has seen every outstanding admission of that type, in send order.
+            let added = recipients.interceptors.filter { recipient in
+                guard let node = recipient.node else { return false }
+                return visitedMatchers.insert(node.id).inserted
+            }
+            if !added.isEmpty {
+                for index in inbox.indices {
+                    guard case .admission(let prior, type) = inbox[index] else { continue }
+                    let consumed = intercept(prior, with: added)
+                    guard !closed else { return }
+                    if consumed { inbox[index] = .consumed }
+                }
+            }
+            guard !intercept(event, with: recipients.interceptors) else { return }
             timing.info.log(.queued)
-            inbox.append(route)
+            inbox.append(.admission(event, type))
             return
         }
-        let candidates = snapshot(type, excluding: excluding)
-        // A ready branch must not block an active interceptor behind an unready resident.
-        let ordered =
-            candidates.filter { $0.node?.resident == false } + candidates.filter { $0.node?.resident == true }
-        route.remaining = ordered[...]
-        route.deliver(draining: fromInbox ? self : nil)
+        let matchers = fromInbox ? recipients.interceptors.filter { recipient in
+            guard let node = recipient.node else { return false }
+            return !visitedMatchers.contains(node.id)
+        } : recipients.interceptors
+        guard !intercept(event, with: matchers) else { return }
+        Route(event: event, type: type, remaining: recipients.handlers[...])
+            .deliver(draining: fromInbox ? self : nil)
     }
 
     func drainInbox() {
@@ -213,15 +238,19 @@ extension CycleNode {
         // Those routes join the tail even when this node is already ready.
         var index = 0
         while index < inbox.count {
-            let route = inbox[index]
+            let queued = inbox[index]
             index += 1
-            if let excluded = route.deferred {
-                if !closed { admitOrdinary(route.event, type: route.type, excluding: excluded, fromInbox: true) }
-            } else {
+            switch queued {
+            case .admission(let event, let type):
+                if !closed { route(event, type: type, fromInbox: true) }
+            case .delivery(let route):
                 route.deliver(draining: self)
+            case .consumed:
+                break
             }
         }
         inbox.removeAll()
+        visitedMatchers.removeAll()
         routing = wasRouting
         draining = false
         if !incoming.isEmpty { routeIncoming() }

@@ -37,16 +37,16 @@ import Testing
 @Test @MainActor func continuationIsLazy() {
     struct Link: Ephemeral {
         var steps: Steps<Int, Int> {
-            Awaiting { answer in
+            Awaiting { .handled($0) } then: { answer in
                 if answer == 1 { Step("first") {} }
                 Step("last") { answer }
             }
         }
     }
-    guard case .awaiting(let build) = Link().steps.nodes.first else {
+    guard case .awaiting(let interceptor) = Link().steps.nodes.first else {
         Issue.record("missing boundary")
         return
     }
-    #expect(build(0).count == 1)
-    #expect(build(1).count == 2)
+    #expect(interceptor.match(0)?().count == 1)
+    #expect(interceptor.match(1)?().count == 2)
 }

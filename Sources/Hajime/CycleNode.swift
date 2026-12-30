@@ -35,7 +35,7 @@ struct Key: Hashable {
 }
 
 extension Swappable {
-    fileprivate var key: Key { Key(Self.self, id) }
+    var key: Key { Key(Self.self, id) }
 }
 
 enum Phase {
@@ -71,7 +71,8 @@ enum Phase {
     var requests: [ObjectIdentifier: Handler] = [:]
     var events: [ObjectIdentifier: EventHandler] = [:]
     var incoming: [any Sendable] = []
-    var inbox: [Route] = []
+    var inbox: [QueuedEvent] = []
+    var visitedMatchers: Set<UUID> = []
     var routing = false
     var draining = false
     let waiters = Waiters()
@@ -95,7 +96,7 @@ enum Phase {
         let withdraw: (@Sendable () -> Void)?
     }
     var jobs: [UUID: Job] = [:]
-    let suspension = Suspension()
+    var suspension: Suspension?
     var output: (any Sendable)?
     lazy var admission = Waiters()
     var predecessor: Task<Void, Never>?
@@ -238,7 +239,8 @@ enum Phase {
         }
         if resident { waiters.wake(all: true) }
 
-        suspension.cancel()
+        suspension?.answers.withdraw()
+        suspension = nil
         events.removeAll()
         requests.removeAll()
         drainInbox()

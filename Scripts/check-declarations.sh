@@ -26,18 +26,18 @@ reject() {
         exit 1
     fi
 }
-check 'Steps<Int, String>' 'Awaiting { reply in Step("count") { reply.count } }' || { cat "$dir/log"; exit 1; }
+check 'Steps<Int, String>' 'Awaiting { .handled($0) } then: { reply in Step("count") { reply.count } }' || { cat "$dir/log"; exit 1; }
 reject 'Steps<Void>' 'Background { Step("oops") {} }'
 reject 'Steps<Void>' 'Parallel { Background { Step("oops") {} } }'
 reject 'Steps<Int>' 'Step("output") { 1 }.when { false }'
 reject 'Steps<Int>' 'if Bool.random() { Step("output") { 1 } }'
-reject 'Steps<Void, Int>' 'Awaiting { _ in Step("a") {} }; Step("b") {}'
-reject 'Steps<Void, Int>' 'Awaiting { _ in Step("a") {} }; Awaiting { _ in Step("b") {} }'
-reject 'Steps<Void, Int>' 'Awaiting { _ in Awaiting { _ in Step("a") {} } }'
+reject 'Steps<Void, Int>' 'Awaiting { .handled($0) } then: { _ in Step("a") {} }; Step("b") {}'
+reject 'Steps<Void, Int>' 'Awaiting { .handled($0) } then: { _ in Step("a") {} }; Awaiting { .handled($0) } then: { _ in Step("b") {} }'
+reject 'Steps<Void, Int>' 'Awaiting { .handled($0) } then: { _ in Awaiting { .handled($0) } then: { _ in Step("a") {} } }'
 reject 'Steps<Void, Int>' 'Step("missing") {}'
-reject 'Steps<Void, Int>' 'Awaiting { (reply: String) in Step("bad") {} }'
-reject 'Steps<Void, Int>' 'if Bool.random() { Awaiting { _ in Step("bad") {} } }'
-reject 'Steps<Void, Int>' 'Parallel { Awaiting { _ in Step("bad") {} } }'
+reject 'Steps<Void, Int>' 'Awaiting { (reply: String) in .handled(reply) } then: { _ in Step("bad") {} }'
+reject 'Steps<Void, Int>' 'if Bool.random() { Awaiting { .handled($0) } then: { _ in Step("bad") {} } }'
+reject 'Steps<Void, Int>' 'Parallel { Awaiting { .handled($0) } then: { _ in Step("bad") {} } }'
 
 # Reusable declarations are inline and must match their owner and output.
 check 'Steps<Int>' 'answer' '@StepBuilder var answer: Steps<Int> { Step("value") { 1 } };' || { cat "$dir/log"; exit 1; }
@@ -45,10 +45,19 @@ reject 'Steps<Void>' 'answer; Step("after") {}' '@StepBuilder var answer: Steps<
 reject 'Steps<Void>' 'Other().helper' 'struct Other: Resident { @StepBuilder var helper: Steps<Void> { Step("other") {} } };'
 reject 'Startup' 'helper' '@StepBuilder var helper: Steps<Void> { Background { Step("cache") {} } };' Resident
 reject 'Startup' 'helper' '@StepBuilder var helper: Steps<Void> { Parallel { Background { Step("cache") {} } } };' Resident
-reject 'Steps<Void, Int>' 'helper' '@StepBuilder var helper: Steps<Void, Int> { Awaiting { _ in Step("end") {} } };'
-reject 'Steps<Void>' 'helper' '@Builder<Self, Steps<Void, Int>> var helper: Steps<Void, Int> { Awaiting { _ in Step("end") {} } };'
+reject 'Steps<Void, Int>' 'helper' '@StepBuilder var helper: Steps<Void, Int> { Awaiting { .handled($0) } then: { _ in Step("end") {} } };'
+reject 'Steps<Void>' 'helper' '@Builder<Self, Steps<Void, Int>> var helper: Steps<Void, Int> { Awaiting { .handled($0) } then: { _ in Step("end") {} } };'
 reject 'Startup' 'Background { helper }' '@Builder<Self, Startup> var helper: Steps<Void> { Background { Step("bad") {} } };' Resident
 startup='@Builder<Self, Startup> func cache() -> Block<Self, Void> { Background { Step("cache") {} } };'
 check 'Startup' 'Parallel(cache)' "$startup" Resident || { cat "$dir/log"; exit 1; }
 reject 'Startup' 'Background { Parallel(cache) }' "$startup" Resident
 reject 'Startup' 'helper' "$startup @StepBuilder var helper: Steps<Void> { Parallel(cache) };" Resident
+
+# A split is the only legal restoration boundary. Matching is synchronous.
+check 'Steps<Int, String>' 'Awaiting { event -> EventMatch<Int> in guard let n = Int(event) else { return .pass }; return .handled(n) } then: { n in Step("end") { n } }' || { cat "$dir/log"; exit 1; }
+reject 'Steps<Void, Int>' 'Awaiting { value in await Task.yield(); return .handled(value) } then: { _ in Step("bad") {} }'
+reject 'Steps<Void, Int>' 'Awaiting { .handled($0) } then: { (value: String) in Step("bad") {} }'
+reject 'Steps<Int, Int>' 'Awaiting { n in Step("obsolete") { n } }'
+check 'Startup' 'Step("restore") { app in await app.spawn(Child(), from: .awaiting) }' 'struct Child: Ephemeral { var steps: Steps<Void, Int> { Awaiting { .handled($0) } then: { _ in Step("end") {} } } };' Resident || { cat "$dir/log"; exit 1; }
+reject 'Startup' 'Step("bad") { app in await app.spawn(Child(), from: .awaiting) }' 'struct Child: Ephemeral { var steps: Steps<Void> { Step("noop") {} } };' Resident
+reject 'Startup' 'Step("bad") { app in await app.spawn(Child(), from: .awaiting) }' 'struct Child: Resident {};' Resident
