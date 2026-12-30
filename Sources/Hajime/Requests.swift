@@ -54,7 +54,8 @@ public final class PendingRequest<Input: Request>: Sendable {
         finish(with: .success(()))
     }
 
-    /// Install one cleanup hook, joined before the caller resumes.
+    /// Register one cleanup during initiation. The caller waits for it on every outcome.
+    /// On cancellation it can run concurrently with the rest of the handler.
     public func onStop(_ cleanup: @escaping @isolated(any) @Sendable (Outcome) async -> Void) {
         context.register { await cleanup($0) }
     }
@@ -94,11 +95,15 @@ public struct RequestHandlers<C: Cycle>: Sendable {
 }
 
 private final class RequestContext<Input: Request>: Sendable {
-    let answers = AnswerChannel<Input.Answer>()
+    let answers: AnswerChannel<Input.Answer>
+    typealias Handler = @Sendable (PendingRequest<Input>) async throws -> Void
     typealias Cleanup = @Sendable (Outcome) async -> Void
     let owner: ExecutionOwner
 
-    init(owner: ExecutionOwner) { self.owner = owner }
+    init(owner: ExecutionOwner, answers: AnswerChannel<Input.Answer>) {
+        self.owner = owner
+        self.answers = answers
+    }
 
     private struct State {
         var closed: Outcome?
@@ -134,16 +139,24 @@ private final class RequestContext<Input: Request>: Sendable {
         }
     }
 
+    @MainActor private var started = false
+
     @MainActor func run(
-        _ input: Input, handler: @escaping CycleNode.Handler, on node: CycleNode,
-        deadline: ContinuousClock.Instant?
-    ) async -> Result<Input.Answer, any Error> {
+        _ input: Input, handler: @escaping Handler,
+        after predecessor: Task<Void, Never>?, deadline: ContinuousClock.Instant?,
+        deliver: (Result<Input.Answer, any Error>) -> Void
+    ) async {
         let initiation = Task { [self] in
+            await predecessor?.value
+            guard answers.isOpen else { return }
+            if let deadline, deadline <= .now {
+                answers.withdraw(Timeout())
+                return
+            }
+            started = true
             do {
-                try Task.checkCancellation()
                 try await owner.run { [self] in
-                    if let deadline, deadline <= .now { throw Timeout() }
-                    guard answers.isOpen else { throw CancellationReason.explicit }
+                    guard answers.isOpen else { return }
                     try await handler(PendingRequest(input, self))
                 }
                 answers.prepared()
@@ -157,10 +170,14 @@ private final class RequestContext<Input: Request>: Sendable {
                 answers.withdraw(Timeout())
             }
         }
-        var reply = await answers.result()
+        let reply = await answers.result()
         timer?.cancel()
-        if Task.isCancelled {
-            reply = .failure(node.phase.outcome?.error ?? CancellationReason.explicit)
+        if !started {
+            // No provider to clean up. Release this caller now, but keep the
+            // predecessor in the chain for the next replacement and owner stop.
+            deliver(reply)
+            await initiation.value
+            return
         }
 
         let outcome: Outcome
@@ -170,16 +187,14 @@ private final class RequestContext<Input: Request>: Sendable {
             initiation.cancel()
             outcome = Outcome(failure: error)
         }
-        // Dismissal can be what lets initiation return. Run it outside the
-        // cancelled job, then join even if it was installed during cancellation.
-        let cleanup = takeCleanup(outcome)
-        let join = Task { [self] in
-            if let cleanup { await owner.run { await cleanup(outcome) } }
-            await initiation.value
-            await lateCleanup?.value
+        // Dismissal can be what lets initiation return. Join both paths,
+        // including a hook installed while initiation was being cancelled.
+        if let cleanup = takeCleanup(outcome) {
+            await owner.run { await cleanup(outcome) }
         }
-        await join.value
-        return reply
+        await initiation.value
+        await lateCleanup?.value
+        deliver(reply)
     }
 }
 
@@ -188,50 +203,90 @@ extension CycleNode {
     func handler(_ key: ObjectIdentifier) -> Handler? {
         requests[key] ?? parent?.handler(key)
     }
+
+    // The job starts immediately so it can observe withdrawal during the wait.
+    // Only the provider waits for predecessor cleanup before starting.
+    fileprivate func launchRequest(
+        key: Key?, withdraw: @escaping @Sendable (any Error) -> Void,
+        run: @escaping @MainActor (ExecutionOwner, Task<Void, Never>?) async -> Void
+    ) throws {
+        guard !closed else { throw phase.outcome?.error ?? CancellationReason.parentStopped }
+        if Task.isCancelled { throw CancellationReason.reader }
+
+        // A slot survives rapid replacements. Each invocation gets its own job.
+        let previous = key.flatMap { keyedRequests[$0] }
+        let slot = key.map { _ in previous?.slot ?? UUID() }
+        let owner = try ExecutionOwner.request(on: id, slot: slot)
+        let prior = previous.flatMap { jobs[$0.job] }
+        let predecessor = prior?.task ?? self.predecessor
+        let token = UUID()
+        let task = Task {
+            await run(owner, predecessor)
+            jobs[token] = nil
+            if let key, keyedRequests[key]?.job == token { keyedRequests[key] = nil }
+        }
+        jobs[token] = Job(task: task, withdraw: withdraw)
+        if let key, let slot { keyedRequests[key] = (slot, token) }
+        prior?.withdraw?(CancellationReason.replaced)
+    }
 }
 
 extension Execution {
-    /// Delegate to the nearest capability. Timeout withdraws the interaction.
+    /// Ask the nearest registered handler on this execution or an ancestor.
+    /// Cancelling the caller withdraws this request and joins its cleanup.
     public func request<R: Request>(_ input: R, timeout: Duration? = nil) async throws -> R.Answer {
         guard !node.closed else { throw CancellationReason.parentStopped }
         guard let handler = node.handler(ObjectIdentifier(R.self)) else { throw RequestError.unhandled }
-        try Task.checkCancellation()
+        return try await performRequest(input, key: nil, timeout: timeout) { try await handler($0) }
+    }
+
+    /// Handle one request locally, without looking up or installing a provider.
+    ///
+    /// Calls are independent by default. A key replaces the previous caller-handled
+    /// request of the same type and key on this execution. The new handler waits
+    /// for the previous handler and its cleanup. Timeout includes that wait.
+    ///
+    /// The first withdrawal the request accepts wins. Caller cancellation reports
+    /// `.reader` once accepted, even if the owner subsequently stops. Register
+    /// `pending.onStop` during initiation to finish cleanup before this call returns.
+    public func request<R: Request>(
+        _ input: R, key: (any Hashable & Sendable)? = nil, timeout: Duration? = nil,
+        _ handler: @escaping @isolated(any) @Sendable (PendingRequest<R>) async throws -> Void
+    ) async throws -> R.Answer {
+        try await performRequest(input, key: key.map { Key(R.self, $0) }, timeout: timeout) { pending in
+            try await handler(pending)
+        }
+    }
+
+    private func performRequest<R: Request>(
+        _ input: R, key: Key?, timeout: Duration?, handler: @escaping RequestContext<R>.Handler
+    ) async throws -> R.Answer {
+        guard !node.closed else { throw CancellationReason.parentStopped }
+        if Task.isCancelled { throw CancellationReason.reader }
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
         let span = node.timing.begin(.request(name: String(describing: R.self)))
-        do {
-            // Registration is immediate, but initiation must respect replacement.
-            // A cancelled caller need not join the previous owner's teardown.
-            if node.predecessor != nil, !node.closed {
-                try await node.admission.wait(until: deadline)
-            }
-            if Task.isCancelled { throw CancellationReason.explicit }
-            if let deadline, deadline <= .now { throw Timeout() }
-        } catch {
-            span?.finish(.init(error))
-            throw error.operationError
-        }
-        let owner = ExecutionOwner.request(on: node.id)
-        let context = RequestContext<R>(owner: owner)
+        let answers = AnswerChannel<R.Answer>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                node.launch(
-                    withdraw: { context.answers.withdraw() },
-                    onRejection: {
-                        span?.finish(.cancelled)
-                        continuation.resume(
-                            throwing: self.node.phase.outcome?.error ?? CancellationReason.parentStopped)
-                    }
-                ) {
-                    let reply = await context.run(input, handler: handler, on: self.node, deadline: deadline)
+                let deliver: @MainActor (Result<R.Answer, any Error>) -> Void = { reply in
                     switch reply {
                     case .success: span?.finish(.succeeded)
                     case .failure(let error): span?.finish(.init(error))
                     }
                     continuation.resume(with: reply)
                 }
+                do {
+                    if let deadline, deadline <= .now { throw Timeout() }
+                    try node.launchRequest(key: key, withdraw: { answers.withdraw($0) }) { owner, previous in
+                        let context = RequestContext<R>(owner: owner, answers: answers)
+                        await context.run(input, handler: handler, after: previous, deadline: deadline, deliver: deliver)
+                    }
+                } catch {
+                    deliver(.failure(error))
+                }
             }
         } onCancel: {
-            context.answers.withdraw()
+            answers.withdraw(CancellationReason.reader)
         }
     }
 }

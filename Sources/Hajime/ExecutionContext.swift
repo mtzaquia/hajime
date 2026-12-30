@@ -49,30 +49,20 @@ extension CycleNode {
     /// once registration closes, including work released from startup.
     @discardableResult
     func launch(
-        priority: TaskPriority? = nil, withdraw: (@Sendable () -> Void)? = nil,
-        onRejection: (@MainActor () -> Void)? = nil,
+        priority: TaskPriority? = nil,
         _ body: @escaping @MainActor @Sendable () async -> Void
     ) -> Task<Void, Never>? {
-        guard !closed else {
-            onRejection?()
-            return nil
-        }
+        guard !closed else { return nil }
         let token = UUID()
         let prior = predecessor
         let task = Task(priority: priority) {
             defer { jobs[token] = nil }
             await prior?.value
-            guard !closed, !Task.isCancelled else {
-                onRejection?()
-                return
-            }
-            if predecessor != nil {
-                predecessor = nil
-                admission.wake()
-            }
+            guard !closed, !Task.isCancelled else { return }
+            predecessor = nil
             await body()
         }
-        jobs[token] = Job(task: task, withdraw: withdraw)
+        jobs[token] = Job(task: task, withdraw: nil)
         return task
     }
 
@@ -98,7 +88,14 @@ extension CycleNode {
                     self.close(.finished)
                 }
             } catch {
-                self.close(Outcome(failure: error))
+                // A request can report .reader to its caller. Propagating that
+                // cause out of a step cancels the execution itself.
+                let outcome = Outcome(failure: error)
+                if case .cancelled(.reader) = outcome {
+                    self.close(.cancelled(.explicit))
+                } else {
+                    self.close(outcome)
+                }
             }
         }
     }

@@ -29,7 +29,8 @@ public struct Failure: Sendable {
     init(_ error: any Error) { self.error = error }
 }
 
-/// Only the cancelled caller sees `.reader`. It leaves the execution alive.
+/// Cancelling a caller leaves the execution alive. A request withdrawn by
+/// its caller reports `.reader` to both the caller and the request cleanup.
 public enum CancellationReason: Error, Sendable, Equatable {
     /// Owner stop, replacement, parent shutdown, or cancellation of an individual reader.
     case explicit, replaced, parentStopped, reader
@@ -53,8 +54,10 @@ public enum Outcome: Sendable {
     case cancelled(CancellationReason)
 
     init(failure error: any Error) {
-        if let reason = error.operationError as? CancellationReason {
+        if let reason = error as? CancellationReason {
             self = .cancelled(reason)
+        } else if error is CancellationError {
+            self = .cancelled(.explicit)
         } else {
             self = .failed(Failure(error))
         }

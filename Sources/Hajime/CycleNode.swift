@@ -28,7 +28,7 @@ import os
 struct Key: Hashable {
     let type: ObjectIdentifier
     let id: AnyHashable
-    init<C: Swappable>(_ type: C.Type, _ id: C.ID) {
+    init(_ type: Any.Type, _ id: any Hashable) {
         self.type = ObjectIdentifier(type)
         self.id = AnyHashable(id)
     }
@@ -93,14 +93,14 @@ enum Phase {
     private(set) var teardown: Task<Void, Never>?
     struct Job {
         let task: Task<Void, Never>
-        let withdraw: (@Sendable () -> Void)?
+        let withdraw: (@Sendable (any Error) -> Void)?
     }
     var jobs: [UUID: Job] = [:]
     var suspension: Suspension?
     private lazy var acceptance = Revision()
     private var accepted = false
     var output: (any Sendable)?
-    lazy var admission = Waiters()
+    var keyedRequests: [Key: (slot: UUID, job: UUID)] = [:]
     var predecessor: Task<Void, Never>?
 
     init<C: Cycle>(
@@ -206,7 +206,7 @@ enum Phase {
         publishState?(phase)
         let descendants = children
         // Revoke callbacks before observers can act on the replacement.
-        for job in jobs.values { job.withdraw?() }
+        for job in jobs.values { job.withdraw?(outcome.error ?? CancellationReason.parentStopped) }
         let tasks = jobs.values.map(\.task)
         teardown = Task {
             if resident { endExecution(outcome.error) }
@@ -245,7 +245,6 @@ enum Phase {
     }
 
     private func notifyStop() {
-        if predecessor != nil { admission.wake(error: phase.outcome?.error ?? CancellationReason.parentStopped) }
         waiters.wakeChildren()
         if case .stopping(let outcome) = phase, let key, let parent,
             !parent.closed, parent.active(key) == nil
@@ -262,7 +261,9 @@ enum Phase {
         events.removeAll()
         requests.removeAll()
         drainInbox()
-        for job in jobs.values { job.task.cancel() }
+        // Request jobs receive the reason through withdrawal. They must stay
+        // alive to deliver the winning result and join provider cleanup.
+        for job in jobs.values where job.withdraw == nil { job.task.cancel() }
         status.publish()
         parent?.membership.publish()
     }

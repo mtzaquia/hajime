@@ -165,7 +165,7 @@ private struct Listener: Resident, Swappable {
     let t = Task { try await root.request(Prompt()) }
     try await until { root.definition.ui.pending != nil }
     t.cancel()
-    await #expect(throws: CancellationReason.explicit) { try await t.value }
+    await #expect(throws: CancellationReason.reader) { try await t.value }
     await root.stop()
 }
 
@@ -253,8 +253,8 @@ private struct Listener: Resident, Swappable {
     #expect(ui.pending?.finish() == false)
     await app.definition.gate.release()
     try await until { ui.stopped != nil }
-    await #expect(throws: CancellationReason.explicit) { try await caller.value }
-    guard case .cancelled(.explicit) = ui.stopped else {
+    await #expect(throws: CancellationReason.reader) { try await caller.value }
+    guard case .cancelled(.reader) = ui.stopped else {
         Issue.record("Cleanup was lost")
         return
     }
@@ -331,7 +331,7 @@ private struct Listener: Resident, Swappable {
         log.entries.append(2)
     }
     let cancelled = Task {
-        await #expect(throws: CancellationReason.explicit) { try await next.request(Prompt()) }
+        await #expect(throws: CancellationReason.reader) { try await next.request(Prompt()) }
         log.entries.append(3)
     }
     try await until { log.entries.contains(2) }
@@ -434,8 +434,8 @@ private struct Listener: Resident, Swappable {
     let caller = Task { try await app.request(Prompt(), timeout: .seconds(2)) }
     try await until { ui.pending != nil }
     caller.cancel()
-    await #expect(throws: CancellationReason.explicit) { try await caller.value }
-    guard case .cancelled(.explicit) = ui.stopped else {
+    await #expect(throws: CancellationReason.reader) { try await caller.value }
+    guard case .cancelled(.reader) = ui.stopped else {
         Issue.record("The early answer must remain provisional until the handler returns")
         return
     }

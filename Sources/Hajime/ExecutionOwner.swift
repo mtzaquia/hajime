@@ -23,17 +23,6 @@
 import Foundation
 import os
 
-extension Error {
-    // Only the caller whose task was cancelled gets .reader. Reporting that
-    // cancellation through another operation ends the receiving work.
-    var operationError: any Error {
-        if self is CancellationError || self as? CancellationReason == .reader {
-            return CancellationReason.explicit
-        }
-        return self
-    }
-}
-
 // A child task inherits task locals. Expire the self-wait guard when
 // the originating operation returns, including for escaped tasks.
 struct ExecutionOwner: Sendable {
@@ -61,8 +50,12 @@ struct ExecutionOwner: Sendable {
     // operation. Both must avoid joining themselves during a nested stop.
     private var requesters: Set<UUID> = []
 
-    static func request(on id: UUID) -> Self {
-        guard var owner = current else { return Self(id) }
+    private var requestSlots: Set<UUID> = []
+
+    static func request(on id: UUID, slot: UUID?) throws -> Self {
+        var owner = current ?? Self(id)
+        // A handler or its cleanup cannot wait behind its own replacement.
+        if let slot, !owner.requestSlots.insert(slot).inserted { throw DependencyCycle() }
         if owner.id != id { owner.requesters.insert(id) }
         return owner
     }
