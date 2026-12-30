@@ -212,9 +212,11 @@ public struct ContentView: View {
 
 struct Application: Resident {}
 
+private struct Unlocked: Sendable {}
+
 private struct Unlock: Ephemeral {
-    var steps: Steps<Void, Void> {
-        Awaiting { _ in Step("dismiss") {} }
+    var steps: Steps<Void, Unlocked> {
+        Awaiting { .handled($0) } then: { _ in Step("dismiss") {} }
     }
 }
 
@@ -236,7 +238,7 @@ final class AccountAccess {
             guard gate == nil else { return }
             gate = application.spawn(Unlock())
         } else {
-            gate?.resume(with: ())
+            application.send(Unlocked())
             gate = nil
         }
     }
@@ -358,7 +360,7 @@ final class BootLab {
         startedAt = .now
         launchNumber += 1
         append("Attempt \(launchNumber)", kind: .plan)
-        let current = access.application.spawn(Services(lab: self))
+        let current = access.application.spawn(Services(lab: self, isRestart: launchNumber > 1))
         services = current
         let progress = current.progress
         progressTask = Task { [weak self] in
@@ -421,6 +423,8 @@ final class BootLab {
 
     private struct Services: Resident, Swappable {
         weak var lab: BootLab?
+        let isRestart: Bool
+        var name: String { isRestart ? "Services.Restart" : "Services.Start" }
 
         var steps: Startup {
             Step("configure-foundation") {

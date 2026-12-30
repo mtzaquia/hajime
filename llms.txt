@@ -1,7 +1,7 @@
 # Hajime
 
 > Swift lifecycle orchestration for iOS 17+ and macOS 14+. Swift 6.3+, no package dependencies. Use plain import Hajime.
-> Pin 2.0.0-beta.11. For a 1.1.0 checkout, use the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
+> These instructions target [2.0.0-beta.12](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.12). For a 1.1.0 checkout, use the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
 
 ## Choose an owner
 
@@ -15,17 +15,18 @@
 - [Steps](docs/plans.md). Use Startup for residents and Steps<Output> for ephemerals. The last step supplies the value. Parallel joins sibling branches. Only resident startup supports Background. Expiry releases readiness while work continues.
 - [Reuse](docs/plans.md#reuse-steps). Extract @StepBuilder helpers returning Steps<Void> or Steps<Output>. Extend Cycle to share them. Helpers expand inline. Directly nested Parallel groups flatten until a Background boundary. Keep Background and Awaiting in the enclosing lifecycle.
 - [Conditions](docs/plans.md#choose-when-to-evaluate-a-condition). Hajime reads steps on the main actor at registration and builds the Awaiting continuation there once it reaches an accepted answer. A builder if chooses declarations then. Use .when on Void steps for state changed by earlier steps. A false predicate emits .skipped. Operations and predicates keep their isolation.
-- [Result inference](docs/plans.md#infer-the-result-in-a-custom-protocol). For F: Ephemeral use F.Body.Output. In an app protocol constraining Body == Steps<Value, Reply>, default the associated type with associatedtype Value: Sendable = Body.Output.
+- [Result inference](docs/plans.md#infer-the-result-in-a-custom-protocol). For F: Ephemeral use F.Body.Output. If an app protocol supplies [default steps](docs/plans.md#share-default-steps), redeclare `@MainActor var steps: Steps<Value, Reply> { get }` on the protocol so custom steps infer Value.
 
 ## Route events and callbacks
 
 - [Events and requests](docs/events.md). Decide synchronously in .on and attach async work to .pass or .handled. send returns Void. Put fallback handling at the root. Use request for an answer from the nearest handler. Finish the request or throw. Retain the responder for callbacks.
-- [External operations](docs/scenarios.md). Use Steps<Output, Answer> with one final Awaiting. Call work.resume(with:) directly. Its Bool reports acceptance. Await value for completion. An early answer is buffered. Duplicate rejection needs no flag.
-- [Cold recovery](docs/scenarios.md#handle-early-and-duplicate-callbacks). The app owns validation, storage, replay prevention and access. Only call parent.resume(_:with:) after claiming the transaction. Never retry a rejected direct answer through the parent, which can restore a missing swappable child.
+- [External operations](docs/scenarios.md). Use Steps<Output, Event> with one final `Awaiting { event in … } then: { answer in … }`. Return .pass or .handled(answer) synchronously. An early match is buffered. Matching duplicates are consumed while active. Await value for completion.
+- [Cold recovery](docs/scenarios.md#link-an-account). Restore outstanding children with `session.spawn(link, from: .awaiting)` before root readiness. Wait for the session, never the suspended link, during startup. Always call app.send(url). Through one entry point, a new matcher sees older queued events of its type before a later send. Matching can precede readiness. Check access in the continuation. The app owns persistence, correlation, validation, atomic claims and access.
 - [SDK cancellation](docs/ownership.md#prevent-a-late-sdk-start). Accepting an answer or scheduling stop in a Task can leave outcome nil. If the app starts an SDK separately, record cancellation synchronously and check it before starting.
 
 ## Observe and verify
 
 - [Progress](docs/progress.md). Subscribe per execution. progress replays latest phases then streams changes. Key by step ID. stepCount grows as work is discovered. Check isNonFatalFailure and phase.isTerminal. A stopping outcome is fixed before execution.isTerminal.
 - [Diagnostics](docs/diagnostics.md). Set Hajime.debug to .normal or .trace for debug logs. Timing hooks are synchronous and can overlap. Use measurement.execution.is(Session.self) for the exact type, id for one execution and parentID for direct children. Keep sensitive data out of labels.
+- [Names](docs/diagnostics.md#name-an-execution). Cycle.name defaults to the type name. Registration captures it once for public diagnostics. Use Swappable.id for replacement and lookup.
 - [Executable examples](Tests/HajimeConsumerTests/AppScenarios.swift) and [Boot Lab](SampleApp/README.md) cover platform integration. See [contributor checks](AGENTS.md) for verification.

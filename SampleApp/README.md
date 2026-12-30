@@ -22,6 +22,8 @@ concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
    timeline and progress IDs. The lab counts launches for display.
 4. **Reset** stops the whole tree, clears the trace and starts with a fresh owner.
 
+The services cycle names its first boot `Services.Start` and later attempts
+`Services.Restart`. Both labels belong to the same replaceable child.
 The lab filters measurements with `measurement.execution.is(Services.self)`
 before switching to the main actor. It then checks the current execution ID
 so a late measurement from a previous boot stays out of the new timeline.
@@ -37,8 +39,10 @@ xcrun simctl openurl booted 'hajime-sample://account'
 On cold launch the first link starts services. The resident queues delivery
 until navigation is ready. Go back and open the same URL again for a warm link.
 **Open account** uses the same entry point. Services handle `OpenAccount`.
-Unlocking calls `resume(with: ())` directly on the current lock, so it works even
-while services are starting.
+Unlocking sends `Unlocked()` to the root. The current lock intercepts it in
+`Awaiting` even while services are starting. The [banking scenario](../Tests/HajimeConsumerTests/AppScenarios.swift)
+also restores an outstanding operation before readiness and sends the same URL
+through the root on cold and warm starts.
 
 Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
 ephemeral per lock. Services spawn a swappable navigation ephemeral that reads the current lock.

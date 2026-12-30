@@ -18,11 +18,11 @@ Hajime coordinates application and feature lifetimes in Swift. A **resident** st
 
 Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
-Pin [Hajime 2.0.0-beta.11](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.11)
+Pin [Hajime 2.0.0-beta.12](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.12)
 in your Swift package dependencies.
 
 ```swift
-.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.11")
+.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.12")
 ```
 
 Add `.product(name: "Hajime", package: "hajime")` to your target. Upgrading
@@ -79,6 +79,15 @@ of its type under the same parent. Supply a stable `id` when multiple identities
 Keep that ID immutable even for class definitions. Lookup with `app[Session.self]` returns
 the current execution immediately. `try await app.ready(Session.self)` follows replacements.
 
+## Handle a return URL
+
+Call `app.send(url)` on both cold and warm launches. Use `Steps<Output, URL>`
+and a final `Awaiting { … } then: { … }` to match a return and continue once.
+For a saved operation, `session.spawn(operation, from: .awaiting)` skips preparation.
+Restore outstanding operations before root readiness. The same matcher handles
+URLs that arrived before or after registration, in send order through that root.
+See the [banking example](docs/scenarios.md#link-an-account).
+
 ## Debug a lifecycle
 
 Set `Hajime.debug = .normal` before starting the root to see step timings,
@@ -87,6 +96,8 @@ branches. The default is `.off`.
 
 Filter [measurements](docs/diagnostics.md#measure-intervals) with
 `measurement.execution.is(Session.self)` to follow sessions across replacements.
+Override [`Cycle.name`](docs/diagnostics.md#name-an-execution) to
+label different uses of one definition in logs and traces.
 
 ## Documentation
 

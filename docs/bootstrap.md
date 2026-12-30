@@ -42,3 +42,5 @@ under the access resident, or revalidate access before sensitive actions.
 
 Avoid initialization cycles. A resident waiting on an ordinary event queued behind
 its own readiness can never finish. Use a [request or early interceptor](events.md).
+Register an interceptor before triggering the callback. An event already queued
+before registration may wait until readiness.

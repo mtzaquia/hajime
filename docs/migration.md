@@ -73,12 +73,12 @@ For each `BootSignal` or `.waiting(for:)`, choose the lifetime of the answer.
 | Situation | Use |
 | --- | --- |
 | A step needs an answer from a host or SDK | Call `try await owner.request(…)`. Register [a handler](events.md#request-an-answer) on the nearest owner that can fulfill it. |
-| A callback completes a single operation | Spawn an `Ephemeral` with `Steps<Output, Answer>` and a final `Awaiting`. Call `work.resume(with: answer)` and await `work.value`. |
-| The app might relaunch during that operation | Use a stable transaction ID and [validate and claim the callback](scenarios.md#link-an-account) before calling `parent.resume(_:with:)`. |
+| A callback completes a single operation | Declare `Steps<Output, Event>` on an `Ephemeral`. Match callbacks in `Awaiting { … } then: { … }`. Forward events with `app.send(event)` and await `work.value`. |
+| The app might relaunch during that operation | [Restore outstanding operations](scenarios.md#link-an-account) with `spawn(operation, from: .awaiting)` before the root becomes ready. Use the same event path on every launch. |
 | A value such as a push token must survive session replacement | Keep it in an app-owned service and answer [availability requests](scenarios.md#other-integrations) from that service. |
 
-An execution accepts at most one answer. For a new attempt, spawn a new
-execution. Use `send` for events that can travel through the tree. It returns
+Each request accepts one answer. A split ephemeral also accepts one answer at
+its `Awaiting` boundary. For a fresh attempt, use ordinary `spawn`. Use `send` for events that can travel through the tree. It returns
 `Void` and routing may continue after the call returns.
 
 ## Reconnect observers and timing
@@ -92,3 +92,6 @@ execution. Use `send` for events that can travel through the tree. It returns
   Filter with `measurement.execution.is(Session.self)` across replacements or
   compare execution IDs for one run. Update switches over timing scopes.
   `Hajime.debug` retains `.off`, `.normal` and `.trace`.
+- Review any `name: String` on cycle definitions. It becomes the
+  [public diagnostic label](diagnostics.md#name-an-execution). Keep customer
+  names, transaction IDs and other private values in separate properties.

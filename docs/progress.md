@@ -22,7 +22,7 @@ groups, suspension, requests nor children count as steps. Unreached steps after
 failure need never emit a phase.
 
 A running step stays active as `.continuing` once its group releases readiness.
-Skips, success, failure and cancellation are terminal phases. A failed event carries
+Skips, success, failure and cancellation are terminal phases. A failed step carries
 the original error in `failure.error`. Check `step.isNonFatalFailure` even on replay.
 Cancellation is reported when the work returns.
 

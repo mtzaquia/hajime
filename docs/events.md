@@ -22,11 +22,26 @@ the root. Use a [request](#request-an-answer) when the caller needs a reply.
 
 ## Handle a cold return
 
-Existing ephemeral interceptors get first chance in newest-subtree order.
-An initializing entry point queues ordinary delivery until ready, then snapshots
-the registered subtree. It skips interceptors already visited. Start the relevant
-residents before the entry point becomes ready. Grandchildren created after that
-snapshot are outside this route.
+Hajime first offers the event to live `Awaiting` matchers of its exact runtime
+type, including during preparation. It visits newest subtrees first, descendants
+before parents. A matcher returns `.pass` or `.handled(answer)`. A match consumes
+the event before ordinary handlers run. Reentrant sends join the entry point's queue.
+
+An initializing entry point holds unclaimed events for ordinary delivery.
+Register [restored children](scenarios.md#link-an-account) before that entry
+point becomes ready. A new matcher sees the older queued events of its type
+when the next event of that type arrives or when the entry point becomes ready,
+whichever comes first. Each matcher sees an event at most once.
+
+For example, the root receives a payment confirmation, the session restores
+the payment, then a cancellation URL arrives. The payment sees the confirmation
+first, even if the root is still starting. Both URLs must go through the same
+entry point for this ordering. A targeted `payment.send(url)` bypasses the root's
+queue. Check access in the continuation before acting on an accepted answer.
+
+Ordinary delivery uses a snapshot, with ephemeral handlers before resident handlers.
+Children added later are outside that route. Send order governs synchronous
+routing. Asynchronous work can finish in a different order.
 
 Matching initializing residents queue in order. If one disappears before claiming
 the event, delivery continues along the original route. A replacement never inherits

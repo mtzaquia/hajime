@@ -13,10 +13,13 @@ depend on access readiness.
 
 ## Link an account
 
-The definition below delegates opening the bank app to the host. The bank returns
-an authorization in a separate event. Only the final continuation needs that answer.
+Forward every incoming URL once with `app.send(url)`, including the launch URL.
+The app restores outstanding links before root readiness. Each link has one
+matcher for both cold and warm returns.
 
 ```swift
+import Foundation
+
 struct OpenBank: Request {
     let transaction: Int
 }
@@ -27,87 +30,88 @@ struct Authorization: Sendable {
 
 struct LinkAccount: Ephemeral, Swappable {
     let id: Int
-    let complete: @Sendable (Int, Authorization) async throws -> String
+    let parse: @Sendable (URL, Int) -> Authorization?
+    let claimAndComplete: @Sendable (Int, Authorization) async throws -> String
 
-    var steps: Steps<String, Authorization> {
+    var steps: Steps<String, URL> {
         Step("open") { link in
             try await link.request(OpenBank(transaction: id))
         }
 
-        Awaiting { authorization in
-            Step("complete") { try await complete(id, authorization) }
+        Awaiting { url in
+            if let authorization = parse(url, id) {
+                return .handled(authorization)
+            }
+            return .pass
+        } then: { authorization in
+            Step("complete") { try await claimAndComplete(id, authorization) }
+        }
+    }
+}
+
+struct BankingSession: Resident {
+    let pendingLinks: @Sendable () async throws -> [LinkAccount]
+
+    var steps: Startup {
+        Step("restore-links") { session in
+            for link in try await pendingLinks() {
+                await session.spawn(link, from: .awaiting)
+            }
+        }
+    }
+}
+
+struct BankingApp: Resident {
+    let session: BankingSession
+
+    var steps: Startup {
+        Step("session") { app in
+            let banking = await app.spawn(session)
+            try await banking.ready()
         }
     }
 }
 
 @MainActor
-func acceptClaimedReturn(
-    session: Execution<Session>, link: LinkAccount, authorization: Authorization
-) async throws -> String? {
-    guard let work = session.resume(link, with: authorization) else { return nil }
-    return try await work.value
+func receive(_ url: URL, in app: Execution<BankingApp>) {
+    app.send(url)
 }
 ```
 
-For a new transaction, register an `.handle(OpenBank.self)` provider and call
-`session.spawn(link)`. On return, call `acceptClaimedReturn` only after claiming
-the matching transaction. Its `session` uses the [quick start](../README.md#five-minute-start)
-definition. The executable example also gates access before completion.
+For a new link, persist the pending transaction and call `banking.spawn(link)`.
+Register a [request handler](events.md#request-an-answer) for `OpenBank` on
+the session or root. Finish that request when the provider opens.
 
-1. Save a transaction tied to the authenticated user. Start an ephemeral keyed by its ID.
-2. Ask the host to open the external URL. The host finishes that request when opening succeeds.
-3. Suspend at the single `Awaiting` declaration. The provider can still observe scene changes
-   through `.on` and pass them to analytics.
-4. Forward the return URL to the root. The session validates the return and claims the
-   transaction. Check scheme, destination, user binding, correlation, expiry and cancellation.
-5. Call `session.resume(link, with: authorization)`. A matching live execution keeps its
-   original definition. A missing execution starts directly at the continuation with
-   the supplied dependencies.
-6. Ask for access inside the continuation before updating the account. Both paths execute
-   the same steps. The continuation gets a typed answer, with no persisted Swift task.
+On relaunch, load only outstanding transactions for the authenticated user.
+`spawn(link, from: .awaiting)` skips opening the provider and registers the
+matcher even if no URL has arrived. A matching `Swappable` execution is reused
+through teardown. After removal the same call creates a fresh execution.
+
+**Wait for the session's readiness during root startup.** Registration of a
+child alone does not delay its parent. Waiting for the link's `value` here
+could block the queued callback that completes it. The [executable example](../Tests/HajimeConsumerTests/AppScenarios.swift)
+also checks access before completing the operation.
 
 ## Handle early and duplicate callbacks
 
-**Each execution accepts at most one answer.** If the callback has the execution
-handle, call `work.resume(with: authorization)` directly on every matching return.
-Hajime makes the check and acceptance atomic, even when callbacks race. You can
-discard the result or use it to run a side effect only for the accepted answer.
-
-```swift
-@MainActor
-func receiveAuthorization(_ authorization: Authorization, for work: Execution<LinkAccount>) {
-    guard work.resume(with: authorization) else { return }
-    print("Authorization accepted")
-}
-```
-
-You need no separate flag or `.awaiting` check to reject duplicate callbacks.
-An answer can arrive while the bank app is still opening. Hajime buffers it
-until execution reaches `Awaiting`. Earlier steps can still fail. Use
-`try await work.value` to observe completion.
-
-If the app starts an SDK outside the execution, it must also
-[prevent a late start after cancellation](ownership.md#prevent-a-late-sdk-start).
-Accepting an answer alone leaves that work under the app's control.
-
-| State of the matching execution | `work.resume(with:)` | `session.resume(_:with:)` |
-| --- | --- | --- |
-| Preparing or waiting, no answer yet | `true` | Existing execution |
-| Answer already accepted, including during completion | `false` | `nil` |
-| Stopping | `false` | `nil` |
-| Removed after teardown, no replacement | `false` on the old handle | Restored execution if the parent is open |
-
-**Use parent-side resumption only after validating and claiming the transaction.**
-It looks up the current swappable child by type and ID. A closed parent returns
-`nil`. An open parent can restore a missing child, so retrying a rejected direct
-callback through the parent could start the work again. Persist claims and
-invalidate cancelled attempts to prevent replay across executions. A process
-kill does not guarantee cleanup.
+- Match the URL synchronously by scheme, destination and transaction. Return
+  `.pass` for unrelated events and `.handled(answer)` for a match. Keep the
+  matcher free of side effects. It can run again for a duplicate.
+- The first match reserves the answer immediately, even during preparation.
+  Use [one entry point](events.md#handle-a-cold-return) to preserve send order
+  across restoration. Earlier steps must succeed before `then` runs. Matching duplicates are consumed
+  until stopping begins. Use `try await work.value` for the final result.
+- Once the execution stops, it no longer intercepts events. The app must
+  validate user binding, expiry and cancellation, and atomically claim the
+  transaction in durable storage before applying effects. Handle stale provider
+  URLs at the root so they cannot trigger ordinary navigation.
+- When the app starts an SDK separately, [guard against a late start](ownership.md#prevent-a-late-sdk-start).
+  Process termination does not guarantee cleanup.
 
 ## Other integrations
 
 - **SSO during startup.** Register a login ephemeral before opening the provider.
-  Intercept its return inside that ephemeral and resume the exact handle. This lets
+  Send the URL to the root. The login matcher can intercept during startup. This lets
   it finish even when ordinary app delivery is waiting for initialization.
 - **Payments.** Use the transaction ID for independent concurrent payments.
   [Choose a final step](plans.md#choose-a-final-step-from-a-callback) from the verified payment status.

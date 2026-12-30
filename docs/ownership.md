@@ -1,7 +1,7 @@
 # Own and replace executions
 
 Definitions can be values or classes. An `Execution<Definition>` holds one execution.
-Calling `spawn` twice starts two executions even with the same definition instance.
+Two ordinary `spawn` calls start two executions even with the same definition instance.
 
 ## Choose an identity
 
@@ -14,6 +14,12 @@ Calling `spawn` twice starts two executions even with the same definition instan
 Matching is local to one parent. Use an immutable business ID. Mutating an ID
 during execution is unsupported. A lookup sees the replacement immediately,
 while its work waits for predecessor cleanup. Rapid replacements preserve that chain.
+The [display name](diagnostics.md#name-an-execution) never participates in matching.
+
+The table describes ordinary `spawn`. [Restoration](scenarios.md#link-an-account)
+with `from: .awaiting` reuses a matching swappable child until it leaves the tree.
+The original definition and instrumentation stay in effect. Use plain `spawn`
+to start a new attempt.
 
 ## Stop and clean up
 
@@ -40,7 +46,7 @@ these signals can the session use?
 
 | Question | What to check |
 | --- | --- |
-| Did this callback reserve the answer? | The `Bool` returned by `execution.resume(with:)`. There is no separate query for a previously accepted answer. |
+| Did a particular callback complete the operation? | `send` returns immediately. Observe the execution’s `value` for completion. |
 | Has teardown begun? | `execution.outcome != nil`, including during `.stopping`. |
 | Has cleanup finished? | `execution.isTerminal`. |
 

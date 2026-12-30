@@ -1,7 +1,7 @@
 # Declare work
 
 Use `var steps: Startup` on a resident. A finite child declares `Steps<Void>`
-or `Steps<Output>`. A [restorable child](scenarios.md) also specifies its answer type.
+or `Steps<Output>`. A [restorable child](scenarios.md) also specifies its event type.
 The same builder checks all three shapes. Use the optional step closure
 parameter for the typed execution.
 
@@ -113,12 +113,14 @@ can be skipped.
 
 ## Choose a final step from a callback
 
-Hajime builds the body of `Awaiting` on the main actor when execution reaches
-that point with an accepted answer. An `if` inside it reads state at that time.
+The last declaration in `Steps<Output, Event>` is `Awaiting`. Its first closure
+matches events on the main actor from registration. The second builds the
+remaining steps once preparation succeeds and an answer is available. An
+`if` inside `then` reads state at that time.
 
 For example, a payment provider can authorize a payment for later capture or
 capture it immediately. Once the app has [verified the return](scenarios.md#handle-early-and-duplicate-callbacks),
-it resumes the checkout with the provider's status.
+it sends the provider's status to that checkout with `checkout.send(status)`.
 
 ```swift
 struct Receipt: Sendable { let id: String }
@@ -133,7 +135,7 @@ struct Checkout: Ephemeral, Swappable {
     let capture: @Sendable (String) async throws -> Receipt
 
     var steps: Steps<Receipt, PaymentReturn> {
-        Awaiting { reply in complete(reply) }
+        Awaiting { .handled($0) } then: { reply in complete(reply) }
     }
 
     @StepBuilder
@@ -151,15 +153,22 @@ Both branches produce the `Receipt` the caller awaits through `checkout.value`.
 Only the selected step appears in progress. Use a single step with the decision
 inside its closure if you want both paths to share one progress entry.
 
+An event and its answer can have different types. In the [bank example](scenarios.md#link-an-account)
+a URL produces an authorization. Swift infers the answer when the first return
+is `.handled(value)`. If a guard returns `.pass` first, specify the matcher's
+return type, for example `Awaiting { url -> EventMatch<Authorization> in … }`.
+When sending through a shared root, correlate the callback to its transaction
+before returning `.handled`. A matcher that accepts every event of its type is
+best reserved for a dedicated event or a targeted send.
+
 ## Infer the result in a custom protocol
 
 For a generic `F: Ephemeral`, the result of `try await work.value` is
 `F.Body.Output`. The `Steps<Receipt, PaymentReturn>` declaration above already
-supplies `Receipt` as the output and `PaymentReturn` as the callback answer.
+supplies `Receipt` as the output and `PaymentReturn` as the event.
 
-If your app groups flows that share a callback type, Swift may ask each
-conformer to declare `typealias Value`. Give the associated type a default
-once on the app's protocol.
+If an app protocol groups flows that share a callback type and each flow
+provides its own `steps`, you can default its `Value` to `Body.Output`.
 
 ```swift
 protocol PaymentFlow: Ephemeral where Body == Steps<Value, PaymentReturn> {
@@ -171,6 +180,39 @@ extension Checkout: PaymentFlow {}
 
 Generic code can now use `F.Value` for any `F: PaymentFlow`. For `Checkout`,
 Swift infers `Value` as `Receipt` even though a helper builds the final step.
+
+### Share default steps
+
+When the protocol supplies a default implementation of `steps`, the associated
+type default alone can fail to infer `Value` for custom bodies. Redeclare
+`steps` in the protocol so Swift sees `Value` directly in its return type.
+
+```swift
+protocol OutsideWait: Ephemeral where Body == Steps<Value, Result<Value, any Error>> {
+    associatedtype Value: Sendable
+    @MainActor var steps: Steps<Value, Result<Value, any Error>> { get }
+}
+
+extension OutsideWait {
+    @MainActor @Builder<Self, Body> var steps: Body {
+        Awaiting { .handled($0) } then: { result in Step("receive") { try result.get() } }
+    }
+}
+
+struct ConsentWait: OutsideWait {
+    typealias Value = Bool
+}
+
+struct CodeWait: OutsideWait {
+    var steps: Steps<String, Result<String, any Error>> {
+        Awaiting { .handled($0) } then: { result in Step("normalize") { try result.get().uppercased() } }
+    }
+}
+```
+
+`ConsentWait` supplies only its result type and uses the shared body.
+`CodeWait` supplies its own body, so Swift infers `String`. The explicit
+`@Builder<Self, Body>` on the extension allows its final `Awaiting`.
 
 ## Release readiness
 
