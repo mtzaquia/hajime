@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Supply a handler directly to `execution.request` for one callback. A matching key and request type on the same execution withdraw the previous request and wait for cleanup before starting the new handler.
+- Use `execution.request { pending in … }` for an SDK callback without declaring a request type. The same key on the same execution replaces the previous call and joins its cleanup, even when answer types differ.
 - Caller cancellation now reports `.reader` to both request cleanup and the caller. A later owner stop or replacement preserves the first accepted withdrawal.
 - Observe `execution.hasAcceptedAnswer` on split ephemerals. The first accepted answer sets it immediately, even during preparation. It survives failure, cancellation and cleanup.
 

@@ -80,7 +80,8 @@ Keep that ID immutable even for class definitions. Lookup with `app[Session.self
 the current execution immediately. `try await app.ready(Session.self)` follows replacements.
 
 For one SDK callback, [provide a request handler at the call site](docs/events.md#handle-an-sdk-callback-at-the-call-site)
-(unreleased). Cancelling the caller or ending the session withdraws the request and waits for cleanup.
+(unreleased). Capture inputs in the closure and call `pending.finish(with:)` from the SDK callback.
+Cancelling the caller or ending the session withdraws the request and waits for cleanup.
 
 ## Handle a return URL
 

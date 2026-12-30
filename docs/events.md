@@ -75,14 +75,10 @@ interaction. Registering a duplicate handler on the same definition is a program
 ## Handle an SDK callback at the call site
 
 **Unreleased.** When only the feature imports the SDK, supply its handler directly.
-The request belongs to the session. This call bypasses lookup and leaves the
-session's registered handlers unchanged.
+Capture the SDK and its inputs in the closure. The session owns this interaction.
+There is no `Request` type to declare and the call bypasses handler lookup.
 
 ```swift
-struct BankSignIn: Request {
-    typealias Answer = String
-}
-
 @MainActor protocol BankSheet {
     func present(completion: @escaping @Sendable (Result<String, any Error>) -> Void)
     func dismiss() async
@@ -90,7 +86,7 @@ struct BankSignIn: Request {
 
 @MainActor
 func signIn(session: Execution<Session>, sheet: any BankSheet) async throws -> String {
-    try await session.request(BankSignIn(), key: "login") { @MainActor pending in
+    try await session.request(key: "login") { @MainActor pending in
         pending.onStop { @MainActor _ in await sheet.dismiss() }
         sheet.present { result in pending.finish(with: result) }
     }
@@ -98,6 +94,21 @@ func signIn(session: Execution<Session>, sheet: any BankSheet) async throws -> S
 ```
 
 Await dismissal inside the hook so the caller can safely present the next sheet.
+
+Here the function's `String` return type provides the answer type. Swift can also
+infer it from a single SDK callback. In a longer handler, give the receiving
+variable a type, such as `let token: String = try await session.request { … }`.
+For a callback with no value, use `pending.finish()` directly.
+
+```swift
+@MainActor
+func confirm(session: Execution<Session>, window: Window) async throws {
+    try await session.request { @MainActor pending in
+        window.present { pending.finish() }
+    }
+}
+```
+
 For work that must outlive a caller, serve multiple readers or resume after relaunch,
 [spawn an ephemeral](scenarios.md) instead.
 
@@ -105,9 +116,10 @@ For work that must outlive a caller, serve multiple readers or resume after rela
 
 Omit `key:` for independent calls. If only one login sheet can be visible, give
 each attempt the same stable key. The key can be any `Hashable & Sendable` value.
-Hajime matches the **execution, request type and key**. Other sessions and other
-request types can use the same key independently. The input's other fields play
-no part in matching.
+Hajime matches the **execution and key**. On the same session, a confirmation
+returning `Void` can replace a sign-in returning `String` if both use the same key.
+Use distinct keys for interactions that can coexist. Other sessions can reuse
+the key independently.
 
 The last call registered wins. It withdraws the previous pending call with
 `.replaced` and waits for its handler and cleanup before presenting. If a third
@@ -117,7 +129,9 @@ waits for dismissal. A handler or cleanup that tries to replace itself throws
 
 ## Answer and clean up
 
-Both forms use the same responder. Retain it in the callback. Call `finish()` for
+Both forms use the same responder. Retain it in the callback. If you need to
+store one, use `PendingRequest<PresentLock>` for a registered handler or
+`RequestResponder<Void, String>` for the local sign-in example. Call `finish()` for
 a void answer or `finish(with:)` for a result, from any executor. The first call
 reserves the answer. Later calls and callbacks after withdrawal return `false`.
 An answer received during setup remains provisional until the handler returns
