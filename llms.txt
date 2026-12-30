@@ -1,7 +1,7 @@
 # Hajime
 
 > Swift lifecycle orchestration for iOS 17+ and macOS 14+. Swift 6.3+, no package dependencies. Use plain import Hajime.
-> These instructions target [2.0.0-beta.12](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.12). For a 1.1.0 checkout, use the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
+> These instructions describe the checkout. See the [2.0.0-beta.12 guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.12/llms.txt) for the published API. For a 1.1.0 checkout, use the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
 
 ## Choose an owner
 
@@ -21,6 +21,7 @@
 
 - [Events and requests](docs/events.md). Decide synchronously in .on and attach async work to .pass or .handled. send returns Void. Put fallback handling at the root. Use request for an answer from the nearest handler. Finish the request or throw. Retain the responder for callbacks.
 - [External operations](docs/scenarios.md). Use Steps<Output, Event> with one final `Awaiting { event in … } then: { answer in … }`. Return .pass or .handled(answer) synchronously. An early match is buffered. Matching duplicates are consumed while active. Await value for completion.
+- [Answer acceptance](docs/scenarios.md#observe-answer-acceptance) (unreleased). Only `Steps<Output, Event>` executions expose observable `hasAcceptedAnswer`. It becomes true on the first accepted match and stays true even after failure or cancellation. A queued send may match later. Read `value` for completion.
 - [Cold recovery](docs/scenarios.md#link-an-account). Restore outstanding children with `session.spawn(link, from: .awaiting)` before root readiness. Wait for the session, never the suspended link, during startup. Always call app.send(url). Through one entry point, a new matcher sees older queued events of its type before a later send. Matching can precede readiness. Check access in the continuation. The app owns persistence, correlation, validation, atomic claims and access.
 - [SDK cancellation](docs/ownership.md#prevent-a-late-sdk-start). Accepting an answer or scheduling stop in a Task can leave outcome nil. If the app starts an SDK separately, record cancellation synchronously and check it before starting.
 

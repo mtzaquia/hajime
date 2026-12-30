@@ -20,6 +20,7 @@ struct BootLabTests {
             lab.openAccount()
             #expect(!lab.showAccount && lab.access.isLocked)
             lab.access.setLocked(false)
+            #expect(!lab.access.isLocked)
             await wait { lab.showAccount }
         }
         #expect(lab.events.filter { $0.message == "Account opened" }.count == 4)

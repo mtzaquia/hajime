@@ -81,6 +81,11 @@ Each request accepts one answer. A split ephemeral also accepts one answer at
 its `Awaiting` boundary. For a fresh attempt, use ordinary `spawn`. Use `send` for events that can travel through the tree. It returns
 `Void` and routing may continue after the call returns.
 
+When replacing an app-side callback flag, use
+[`hasAcceptedAnswer`](scenarios.md#observe-answer-acceptance) on a split
+ephemeral (unreleased). It records acceptance even if preparation later fails.
+Keep using `value` for the final result.
+
 ## Reconnect observers and timing
 
 - Read `state` and `isReady` on the main actor. A resident starts in

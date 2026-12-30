@@ -46,16 +46,17 @@ these signals can the session use?
 
 | Question | What to check |
 | --- | --- |
-| Did a particular callback complete the operation? | `send` returns immediately. Observe the execution’s `value` for completion. |
+| Has this split execution taken an answer? | [`execution.hasAcceptedAnswer`](scenarios.md#observe-answer-acceptance) (unreleased). |
+| Did the operation succeed? | Await `execution.value` for the final result. |
 | Has teardown begun? | `execution.outcome != nil`, including during `.stopping`. |
 | Has cleanup finished? | `execution.isTerminal`. |
 
-**None of these checks alone prevents a late start.** Hajime can buffer an
-[accepted answer](scenarios.md#handle-early-and-duplicate-callbacks) while
-preparation runs. If the app defines a `.cancelled` answer, Hajime treats it
-like any other value for `Awaiting`. At that point `outcome` can still be `nil`.
+If the app defines a `.cancelled` answer, Hajime treats it like any other
+accepted answer. To avoid opening an SDK after an answer or stop, check
+`!execution.hasAcceptedAnswer && execution.outcome == nil` on the main actor
+immediately before starting the SDK.
 
-Likewise, `Task { await execution.stop() }` schedules a stop. A synchronous
+`Task { await execution.stop() }` only schedules a stop. A synchronous
 `start()` can run before that task reaches `stop()` on the main actor.
 If the app owns both calls, serialize them on the same actor. Have `cancel()`
 mark the session cancelled **before** scheduling the stop, and have `start()`

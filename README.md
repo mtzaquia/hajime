@@ -88,6 +88,10 @@ Restore outstanding operations before root readiness. The same matcher handles
 URLs that arrived before or after registration, in send order through that root.
 See the [banking example](docs/scenarios.md#link-an-account).
 
+On `main`, [observe `hasAcceptedAnswer`](docs/scenarios.md#observe-answer-acceptance)
+on a split ephemeral to hide a prompt as soon as its answer is accepted.
+Await `value` for the final result. This property is unreleased.
+
 ## Debug a lifecycle
 
 Set `Hajime.debug = .normal` before starting the root to see step timings,

@@ -108,6 +108,37 @@ also checks access before completing the operation.
 - When the app starts an SDK separately, [guard against a late start](ownership.md#prevent-a-late-sdk-start).
   Process termination does not guarantee cleanup.
 
+## Observe answer acceptance
+
+On `main`, an execution with `Steps<Output, Event>` exposes the observable
+`hasAcceptedAnswer` property. A gate can hide its prompt immediately while
+the continuation still runs. This API is unreleased.
+
+```swift
+struct UnlockPrompt: Ephemeral {
+    var steps: Steps<Void, Void> {
+        Awaiting { .handled($0) } then: { _ in Step("dismiss") {} }
+    }
+}
+
+@MainActor
+func shouldShowPrompt(_ gate: Execution<UnlockPrompt>) -> Bool {
+    gate.outcome == nil && !gate.hasAcceptedAnswer
+}
+```
+
+The property starts false on a fresh or restored execution. It changes once,
+when the matcher accepts an answer. A pass or an unanswered stop leaves it
+false. Acceptance survives preparation failure, replacement and teardown.
+An ordinary replacement starts fresh. Restoring a matching live execution
+preserves its answer.
+
+Read this as the history of the execution. A queued event can match later,
+and an earlier event can win while a later `send` is being routed. To tell
+whether a particular request reply won, use `pending.finish(with:)` on its
+[responder](events.md#request-an-answer). To wait for a split operation to
+finish, await `work.value`.
+
 ## Other integrations
 
 - **SSO during startup.** Register a login ephemeral before opening the provider.

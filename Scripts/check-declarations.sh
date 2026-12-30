@@ -61,3 +61,8 @@ reject 'Steps<Int, Int>' 'Awaiting { n in Step("obsolete") { n } }'
 check 'Startup' 'Step("restore") { app in await app.spawn(Child(), from: .awaiting) }' 'struct Child: Ephemeral { var steps: Steps<Void, Int> { Awaiting { .handled($0) } then: { _ in Step("end") {} } } };' Resident || { cat "$dir/log"; exit 1; }
 reject 'Startup' 'Step("bad") { app in await app.spawn(Child(), from: .awaiting) }' 'struct Child: Ephemeral { var steps: Steps<Void> { Step("noop") {} } };' Resident
 reject 'Startup' 'Step("bad") { app in await app.spawn(Child(), from: .awaiting) }' 'struct Child: Resident {};' Resident
+
+# Acceptance is available only on split executions, including a single Void event.
+check 'Steps<Void, Void>' 'Awaiting { .handled($0) } then: { _ in Step("end") {} }' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };' || { cat "$dir/log"; exit 1; }
+reject 'Steps<Void>' 'Step("run") {}' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };'
+reject 'Startup' 'Step("run") {}' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };' Resident

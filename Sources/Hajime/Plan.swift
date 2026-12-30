@@ -31,10 +31,16 @@ public protocol StepList<Output>: Sendable {
     /// If a protocol supplies default steps, declare `steps` in that protocol
     /// with the result type in its signature so custom bodies can infer it.
     associatedtype Output: Sendable
+    /// The corresponding single-event body used to constrain split-only execution APIs.
+    associatedtype SplitBody: Sendable = Never
 }
 
 /// Finite declarations with zero or one typed suspension point.
 public struct StepsBody<Owner: Cycle, Output: Sendable, each Event: Sendable>: StepList {
+    /// An empty pack becomes one `Void` argument, while a single event stays
+    /// unchanged. Only a split body equals its projection, even for a `Void` event.
+    public typealias SplitBody = StepsBody<Owner, Output, (repeat each Event)>
+
     let nodes: [Instruction]
 }
 

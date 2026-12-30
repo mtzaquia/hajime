@@ -97,6 +97,8 @@ enum Phase {
     }
     var jobs: [UUID: Job] = [:]
     var suspension: Suspension?
+    private lazy var acceptance = Revision()
+    private var accepted = false
     var output: (any Sendable)?
     lazy var admission = Waiters()
     var predecessor: Task<Void, Never>?
@@ -118,6 +120,22 @@ enum Phase {
     var observedPhase: Phase {
         _ = status.value
         return phase
+    }
+
+    var hasAcceptedAnswer: Bool {
+        _ = acceptance.value
+        return accepted
+    }
+
+    func offer(_ event: any Sendable) -> Bool {
+        guard let suspension, let build = suspension.interceptor.match(event) else { return false }
+        // Keep only the fact of acceptance after teardown releases the matcher.
+        // Duplicates are consumed without notifying observers again.
+        if suspension.answers.reserve(.success(build)) {
+            accepted = true
+            acceptance.publish()
+        }
+        return true
     }
 
     var closed: Bool { phase.outcome != nil }

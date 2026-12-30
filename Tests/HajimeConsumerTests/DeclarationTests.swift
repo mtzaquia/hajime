@@ -72,7 +72,9 @@ private struct CodeWait: OutsideWait {
     let app = Hajime.start(Root())
     @MainActor func run<W: OutsideWait>(_ wait: W, answer: W.Value) async throws -> W.Value {
         let work = app.spawn(wait)
+        #expect(!work.hasAcceptedAnswer)
         work.send(Result<W.Value, any Error>.success(answer))
+        #expect(work.hasAcceptedAnswer)
         return try await work.value
     }
 

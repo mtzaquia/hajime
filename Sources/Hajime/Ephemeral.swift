@@ -36,10 +36,14 @@ struct Interceptor: Sendable {
 @MainActor struct Suspension {
     let interceptor: Interceptor
     let answers = AnswerChannel<Interceptor.Build>()
+}
 
-    func offer(_ event: any Sendable) -> Bool {
-        guard let build = interceptor.match(event) else { return false }
-        answers.reserve(.success(build))
-        return true
-    }
+extension Execution where Definition: Ephemeral, Definition.Body == Definition.Body.SplitBody {
+    /// Whether this execution's ``Awaiting`` has accepted its first matching answer.
+    ///
+    /// This observable property becomes true synchronously at acceptance, even
+    /// during preparation. It stays true through failure, cancellation and cleanup.
+    /// Stopping without an answer leaves it false. A queued event can match later.
+    /// Await ``value`` for the final result.
+    public var hasAcceptedAnswer: Bool { node.hasAcceptedAnswer }
 }

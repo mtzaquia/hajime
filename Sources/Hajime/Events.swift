@@ -190,8 +190,8 @@ extension CycleNode {
     private func intercept(_ event: any Sendable, with matchers: [Recipient]) -> Bool {
         for recipient in matchers {
             guard !closed else { return true }
-            guard let node = recipient.node, !node.closed, let suspension = node.suspension else { continue }
-            let consumed = suspension.offer(event)
+            guard let node = recipient.node, !node.closed else { continue }
+            let consumed = node.offer(event)
             node.timing.info.log(.routed(passes: !consumed))
             if consumed { return true }
         }

@@ -72,20 +72,25 @@ private struct Payment: Ephemeral, Swappable {
     let log = Log()
     let payment = Payment(id: 5, log: log)
     let live = app.spawn(payment)
+    #expect(!live.hasAcceptedAnswer)
     #expect(live.stepCount == 1)
     let match = app.spawn(payment, from: .awaiting)
     app.send(Answer(code: 6))
     #expect(match === live)
+    #expect(match.hasAcceptedAnswer)
+    #expect(live.outcome == nil)
     app.send(Answer(code: 7))
     live.send(Answer(code: 8))
     #expect(try await live.value == 11)
     #expect(log.entries == [5, 100, 6])
     #expect(live.stepCount == 3)
+    #expect(live.hasAcceptedAnswer)
     live.send(Answer(code: 9))
     #expect(try await live.value == 11)
     await app.stop()
     let rejected = app.spawn(payment, from: .awaiting)
     #expect(rejected.isTerminal)
+    #expect(!rejected.hasAcceptedAnswer)
 }
 
 @Test @MainActor func coldReturnSkipsPreparation() async throws {
@@ -120,6 +125,10 @@ private struct Payment: Ephemeral, Swappable {
     let work = app.spawn(FailureCase())
     work.send(1)
     await #expect(throws: Problem.offline) { try await work.value }
+    #expect(work.hasAcceptedAnswer)
+    let unanswered = app.spawn(FailureCase())
+    await #expect(throws: Problem.offline) { try await unanswered.value }
+    #expect(!unanswered.hasAcceptedAnswer)
     await app.stop()
 }
 
@@ -132,9 +141,12 @@ private struct Payment: Ephemeral, Swappable {
     let app = Hajime.start(Root())
     let work = app.spawn(Consent(gate: Gate()))
     try await until { if case .awaiting = work.state { true } else { false } }
+    #expect(!work.hasAcceptedAnswer)
     work.send(())
+    #expect(work.hasAcceptedAnswer)
     try await until { work.outcome != nil }
     #expect(!work.isTerminal)
+    #expect(work.hasAcceptedAnswer)
     app.send(())
     #expect(app.spawn(work.definition, from: .awaiting) === work)
     await work.definition.gate.release()
@@ -149,6 +161,7 @@ private struct Payment: Ephemeral, Swappable {
     let app = Hajime.start(Root())
     let work = app.spawn(OptionalResult(), from: .awaiting)
     work.send(Int?.none)
+    #expect(work.hasAcceptedAnswer)
     #expect(try await work.value == nil)
     await app.stop()
 }
@@ -232,10 +245,12 @@ private struct Fallback: Resident {
     app.send(Return(id: 1, code: "duplicate"))
     let work = app.spawn(Transfer(id: 1, log: log), from: .awaiting)
     #expect(log.entries == [-1, -1])
+    #expect(!work.hasAcceptedAnswer)
     await gate.release()
     try await app.ready()
     try await until { work.isTerminal }
     #expect(try await work.value == "first")
+    #expect(work.hasAcceptedAnswer)
     #expect(log.entries == [-1, -1, 1, 1, 200])
     await app.stop()
 }
@@ -266,6 +281,7 @@ private struct Fallback: Resident {
     #expect(log.entries.isEmpty)
     await restored.stop()
     app.send(Return(id: 1, code: "late"))
+    #expect(!restored.hasAcceptedAnswer)
     #expect(log.entries == [-1])
     await #expect(throws: CancellationReason.explicit) { try await restored.value }
     await app.stop()
@@ -356,5 +372,51 @@ private struct Fallback: Resident {
     original.send(1)
     await #expect(throws: CancellationReason.replaced) { try await original.value }
     #expect(log.entries.isEmpty)
+    await app.stop()
+}
+
+@Test @MainActor func acceptanceIsObservableOnceAndIndependentOfCompletion() async throws {
+    let app = Hajime.start(Root())
+    let work = app.spawn(Transfer(id: 1, log: Log()), from: .awaiting)
+    let notifications = Log()
+    withObservationTracking {
+        _ = work.hasAcceptedAnswer
+    } onChange: {
+        MainActor.assumeIsolated {
+            #expect(work.hasAcceptedAnswer)
+            notifications.entries.append(1)
+        }
+    }
+
+    try await until { if case .awaiting = work.state { true } else { false } }
+    app.send(Return(id: 2, code: "unrelated"))
+    #expect(!work.hasAcceptedAnswer)
+    #expect(notifications.entries.isEmpty)
+    app.send(Return(id: 1, code: "first"))
+    #expect(notifications.entries == [1])
+    #expect(work.outcome == nil)
+
+    withObservationTracking {
+        _ = work.hasAcceptedAnswer
+    } onChange: {
+        Issue.record("Duplicates and teardown must not republish acceptance")
+    }
+    work.send(Return(id: 1, code: "duplicate"))
+    #expect(try await work.value == "first")
+    #expect(work.hasAcceptedAnswer)
+    await app.stop()
+}
+
+@Test @MainActor func replacingAnAnsweredExecutionStartsWithAFreshWait() async throws {
+    let app = Hajime.start(Root())
+    let initial = app.spawn(Transfer(id: 1, log: Log()))
+    initial.send(Return(id: 1, code: "first"))
+    let replacement = app.spawn(initial.definition)
+    await #expect(throws: CancellationReason.replaced) { try await initial.value }
+    #expect(initial.hasAcceptedAnswer)
+    #expect(!replacement.hasAcceptedAnswer)
+    app.send(Return(id: 1, code: "second"))
+    #expect(replacement.hasAcceptedAnswer)
+    #expect(try await replacement.value == "second")
     await app.stop()
 }

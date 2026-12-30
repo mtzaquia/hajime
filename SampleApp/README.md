@@ -40,7 +40,9 @@ On cold launch the first link starts services. The resident queues delivery
 until navigation is ready. Go back and open the same URL again for a warm link.
 **Open account** uses the same entry point. Services handle `OpenAccount`.
 Unlocking sends `Unlocked()` to the root. The current lock intercepts it in
-`Awaiting` even while services are starting. The [banking scenario](../Tests/HajimeConsumerTests/AppScenarios.swift)
+`Awaiting` even while services are starting. The lock switch reads
+`hasAcceptedAnswer` on the prompt, so it updates as soon as the answer matches.
+Navigation already waiting on that prompt still awaits its `value`. The [banking scenario](../Tests/HajimeConsumerTests/AppScenarios.swift)
 also restores an outstanding operation before readiness and sends the same URL
 through the root on cold and warm starts.
 

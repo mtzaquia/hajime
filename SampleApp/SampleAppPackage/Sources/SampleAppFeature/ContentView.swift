@@ -225,8 +225,14 @@ private struct OpenAccount: Sendable {}
 @Observable
 @MainActor
 final class AccountAccess {
-    fileprivate private(set) var gate: Execution<Unlock>?
+    private var prompt: Execution<Unlock>?
     let application: Execution<Application>
+
+    fileprivate var gate: Execution<Unlock>? {
+        guard let prompt, !prompt.hasAcceptedAnswer else { return nil }
+        return prompt
+    }
+
     var isLocked: Bool { gate != nil }
 
     init(instrumentation: Instrumentation) {
@@ -234,12 +240,11 @@ final class AccountAccess {
     }
 
     func setLocked(_ locked: Bool) {
+        guard locked != isLocked else { return }
         if locked {
-            guard gate == nil else { return }
-            gate = application.spawn(Unlock())
+            prompt = application.spawn(Unlock())
         } else {
             application.send(Unlocked())
-            gate = nil
         }
     }
 }

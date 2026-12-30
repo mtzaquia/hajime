@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Observe `execution.hasAcceptedAnswer` on split ephemerals. The first accepted answer sets it immediately, even during preparation. It survives failure, cancellation and cleanup.
+
 ## 2.0.0-beta.12
 
 Hajime 2 lets the app own a tree of services and short-lived operations, from session startup to a payment that resumes after relaunch.

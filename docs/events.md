@@ -19,6 +19,8 @@ Independent event jobs can overlap. `send` returns `Void`. A queued event or
 an asynchronous pass can reach its next handler after `send` returns. Put
 fallback navigation in the root handler so it only runs if the event reaches
 the root. Use a [request](#request-an-answer) when the caller needs a reply.
+For a split operation, [observe answer acceptance](scenarios.md#observe-answer-acceptance)
+on the execution itself.
 
 ## Handle a cold return
 
