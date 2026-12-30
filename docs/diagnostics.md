@@ -36,8 +36,30 @@ step that began without a matching completion.
 The switch is independent of instrumentation. `.disabled` silences signposts and
 custom timing hooks. Optional logs compile out of release builds. Background
 failure, event error, prolonged wait and teardown diagnostics remain active at
-every level. Keep sensitive data out of step names. Neither level prints business
-IDs, callback values, request contents or error descriptions.
+every level. Hajime omits business IDs, callback values, request contents and
+error descriptions. Keep sensitive data out of cycle and step names.
+
+## Name an execution
+
+By default the display name is the definition's type name. Implement
+`Cycle.name` to distinguish operations that use the same definition.
+
+```swift
+struct BankConnection: Resident, Swappable {
+    let reconnect: Bool
+
+    var name: String { reconnect ? "Bank.Reconnect" : "Bank.Connect" }
+}
+```
+
+Hajime reads `name` once at registration. Logs, signposts, interval hooks and
+measurements use that same `execution.info.name`. Choose from a small set of
+public labels. Check existing `name: String` properties for sensitive values.
+
+Both operations above occupy the same slot under one parent. Changing the
+label leaves `app[BankConnection.self]` and `app.ready(BankConnection.self)`
+unchanged. Use a [stable ID](ownership.md#choose-an-identity) for independent
+connections that can each be replaced.
 
 ## Measure intervals
 

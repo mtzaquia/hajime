@@ -28,6 +28,37 @@ import os
     #expect(matches.withLock { $0 } == [first.info, replacement.info])
 }
 
+@Test @MainActor func diagnosticNamesAreCapturedOnceAndDoNotControlReplacement() async throws {
+    struct Provider: Resident, Swappable {
+        let id: Int
+        let label: OSAllocatedUnfairLock<String>
+        var name: String { label.withLock { $0 } }
+    }
+    let starts = OSAllocatedUnfairLock(initialState: [ExecutionInfo]())
+    let app = Hajime.start(Root(), instrumentation: .intervals { interval in
+        guard interval.scope == .startup, interval.execution.is(Provider.self) else { return nil }
+        starts.withLock { $0.append(interval.execution) }
+        return { measurement in #expect(measurement.execution == interval.execution) }
+    })
+    let label = OSAllocatedUnfairLock(initialState: "Bank.Connect")
+    let first = app.spawn(Provider(id: 1, label: label))
+    label.withLock { $0 = "Bank.Reconnect" }
+    try await first.ready()
+    let sibling = app.spawn(Provider(id: 2, label: .init(initialState: "Bank.Connect")))
+    try await sibling.ready()
+    let replacement = app.spawn(Provider(id: 1, label: label))
+    try await replacement.ready()
+
+    #expect(first.info.name == "Bank.Connect")
+    #expect(sibling.info.name == first.info.name)
+    #expect(replacement.info.name == "Bank.Reconnect")
+    #expect(app[Provider.self, id: 1] === replacement)
+    #expect(app[Provider.self, id: 2] === sibling)
+    #expect(first.isTerminal)
+    #expect(starts.withLock { $0 } == [first.info, sibling.info, replacement.info])
+    await app.stop()
+}
+
 private struct Consent: Request {}
 private struct Pipeline: Resident {
     var requests: Requests { .handle(Consent.self) { request in request.finish() } }

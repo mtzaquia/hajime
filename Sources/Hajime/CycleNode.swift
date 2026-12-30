@@ -104,7 +104,7 @@ enum Phase {
         _ definition: C, resident: Bool, parent: CycleNode? = nil, instrumentation: Instrumentation? = nil
     ) {
         timing = Timing(
-            info: ExecutionInfo(C.self, parentID: parent?.id),
+            info: ExecutionInfo(definition, parentID: parent?.id),
             configuration: instrumentation ?? parent?.timing.configuration ?? .automatic
         )
         self.parent = parent

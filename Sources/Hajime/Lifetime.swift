@@ -72,6 +72,12 @@ public enum EphemeralState: Sendable {
 
 /// A sendable definition. Each execution owns its own state.
 public protocol Cycle: Sendable {
+    /// The display name for logs, signposts and instrumentation. Defaults to the type name.
+    ///
+    /// Hajime reads this once at registration. Choose a short, stable label from a
+    /// fixed set. Labels are public. Omit identifiers, payloads and personal data.
+    /// Changing the label has no effect on lookup or replacement.
+    var name: String { get }
     /// Synchronous routing decisions installed before startup.
     var events: Events { get }
     /// Capabilities available to this execution and its descendants.
@@ -100,6 +106,7 @@ extension Cycle {
     /// main-actor state with `@MainActor`.
     public typealias StepBuilder = Builder<Self, Steps<Void>>
 
+    public var name: String { String(describing: Self.self) }
     public var events: Events { .init() }
     public var requests: Requests { .init() }
     public func onStop(_ outcome: Outcome) async {}

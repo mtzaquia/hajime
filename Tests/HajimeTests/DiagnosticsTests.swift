@@ -6,7 +6,7 @@ import Testing
 private struct Session: Resident {}
 
 private let execution = ExecutionInfo(
-    Session.self,
+    Session(),
     parentID: nil,
     id: UUID(uuidString: "12345678-1234-1234-1234-123456789ABC")!
 )
@@ -45,8 +45,16 @@ private let execution = ExecutionInfo(
         LogEvent.routed(passes: false).message(for: execution)
             == #"[event][12345678] ✓ handled cycle="Session""#
     )
-    let other = ExecutionInfo(Session.self, parentID: execution.id)
+    let other = ExecutionInfo(Session(), parentID: execution.id)
     #expect(LogEvent.queued.message(for: other) != LogEvent.queued.message(for: execution))
+}
+
+@Test func diagnosticsUseTheRegisteredCycleName() {
+    struct Provider: Resident {
+        let name: String
+    }
+    let info = ExecutionInfo(Provider(name: "Bank.Connect"), parentID: nil)
+    #expect(LogEvent.began(.startup).message(for: info).hasSuffix(#"cycle="Bank.Connect""#))
 }
 
 @Test func processWideLoggingIsLazyAndSafeAcrossActors() async {

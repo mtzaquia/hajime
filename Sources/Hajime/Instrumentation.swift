@@ -29,15 +29,15 @@ public struct ExecutionInfo: Sendable, Equatable, Identifiable {
     public let id: UUID
     /// The direct parent's execution ID, or `nil` for a root.
     public let parentID: UUID?
-    /// The definition's display name. Distinct types can share a name.
+    /// The definition's ``Cycle/name`` at registration. Distinct executions can share a name.
     public let name: String
     private let definitionType: ObjectIdentifier
 
-    init<C: Cycle>(_ type: C.Type, parentID: UUID?, id: UUID = UUID()) {
+    init<C: Cycle>(_ definition: C, parentID: UUID?, id: UUID = UUID()) {
         self.id = id
         self.parentID = parentID
-        name = String(describing: type)
-        definitionType = ObjectIdentifier(type)
+        name = definition.name
+        definitionType = ObjectIdentifier(C.self)
     }
 
     /// Matches the exact definition type registered for this execution.
