@@ -28,7 +28,7 @@ import os
 struct Key: Hashable {
     let type: ObjectIdentifier
     let id: AnyHashable
-    init(_ type: Any.Type, _ id: any Hashable) {
+    init<C: Swappable>(_ type: C.Type, _ id: C.ID) {
         self.type = ObjectIdentifier(type)
         self.id = AnyHashable(id)
     }
@@ -100,7 +100,7 @@ enum Phase {
     private lazy var acceptance = Revision()
     private var accepted = false
     var output: (any Sendable)?
-    var keyedRequests: [Key: (slot: UUID, job: UUID)] = [:]
+    var keyedRequests: [AnyHashable: (slot: UUID, job: UUID)] = [:]
     var predecessor: Task<Void, Never>?
 
     init<C: Cycle>(

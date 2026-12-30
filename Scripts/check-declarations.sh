@@ -66,3 +66,9 @@ reject 'Startup' 'Step("bad") { app in await app.spawn(Child(), from: .awaiting)
 check 'Steps<Void, Void>' 'Awaiting { .handled($0) } then: { _ in Step("end") {} }' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };' || { cat "$dir/log"; exit 1; }
 reject 'Steps<Void>' 'Step("run") {}' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };'
 reject 'Startup' 'Step("run") {}' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };' Resident
+
+# Only registered requests take an input. Local callbacks are typed by their answer.
+check 'Startup' 'Step("ask") { app in try await app.request { pending in pending.finish() } }' '' Resident || { cat "$dir/log"; exit 1; }
+reject 'Startup' 'Step("bad") { app in try await app.request(Prompt(), key: "login") { $0.finish() } }' 'struct Prompt: Request {};' Resident
+reject 'Startup' 'Step("bad") { app in try await app.request { pending in _ = pending.input; pending.finish() } }' '' Resident
+reject 'Startup' 'Step("bad") { app in let _: String = try await app.request { $0.finish(with: .success(1)) } }' '' Resident

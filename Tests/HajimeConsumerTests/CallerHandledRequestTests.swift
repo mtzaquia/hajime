@@ -1,31 +1,30 @@
 import Hajime
 import Testing
 
-private struct SignIn: Request {
-    typealias Answer = Int
-    let account: Int
-}
-
 @MainActor private final class Sheet {
-    var pending: PendingRequest<SignIn>?
+    var pending: RequestResponder<Void, Int>?
     var stop: Outcome?
     var dismissed = false
 }
 
 @Test @MainActor func localHandlerAppliesToOneCallAndKeepsIsolation() async throws {
+    struct SignIn: Request {
+        typealias Answer = Int
+        let account: Int
+    }
     struct Host: Resident {
         var requests: Requests {
-            .handle(SignIn.self) { $0.finish(with: .success(1)) }
+            .handle(SignIn.self) { $0.finish(with: .success($0.input.account)) }
         }
     }
     let app = Hajime.start(Host())
     let session = app.spawn(Session())
     let sheet = Sheet()
-    let input = SignIn(account: 42)
-    let reply = try await session.request(input) { @MainActor pending in
+    let account = 42
+    let reply: Int = try await session.request { @MainActor pending in
         sheet.pending = pending
         pending.onStop { @MainActor outcome in sheet.stop = outcome }
-        #expect(pending.finish(with: .success(pending.input.account)))
+        #expect(pending.finish(with: .success(account)))
     }
     #expect(reply == 42)
     guard case .finished = sheet.stop else {
@@ -33,16 +32,15 @@ private struct SignIn: Request {
         return
     }
     #expect(sheet.pending?.finish(with: .success(2)) == false)
-    #expect(try await session.request(input) == 1)
+    #expect(try await session.request(SignIn(account: 1)) == 1)
     await app.stop()
 }
 
 @Test @MainActor func localRequestJoinsCleanupOnInitiationFailure() async throws {
     let app = Hajime.start(Root())
     let sheet = Sheet()
-    let input = SignIn(account: 1)
     await #expect(throws: Problem.offline) {
-        try await app.request(input) { pending in
+        let _: Int = try await app.request { pending in
             pending.onStop { @MainActor outcome in sheet.stop = outcome }
             #expect(pending.finish(with: .success(1)))
             throw Problem.offline
@@ -54,7 +52,7 @@ private struct SignIn: Request {
     }
     #expect(failure.error as? Problem == .offline)
     await #expect(throws: RequestError.abandoned) {
-        try await app.request(input) { _ in }
+        try await app.request { _ in }
     }
     await app.stop()
 }
@@ -65,9 +63,9 @@ private struct SignIn: Request {
     let session = app.spawn(Session())
     let sheet = Sheet()
     let dismiss = Gate()
-    let caller = Task {
+    let caller = Task<Int, any Error> {
         defer { #expect(sheet.dismissed) }
-        return try await session.request(SignIn(account: 1)) { @MainActor pending in
+        return try await session.request { @MainActor pending in
             sheet.pending = pending
             pending.onStop { @MainActor outcome in
                 #expect(!Task.isCancelled)
@@ -109,8 +107,8 @@ private struct SignIn: Request {
     let app = Hajime.start(Root())
     let sheet = Sheet()
     let dismiss = Gate()
-    let first = Task {
-        try await app.request(SignIn(account: 1), key: "login") { @MainActor pending in
+    let first = Task<Int, any Error> {
+        try await app.request(key: "login") { @MainActor pending in
             sheet.pending = pending
             pending.onStop { @MainActor outcome in
                 sheet.stop = outcome
@@ -121,46 +119,43 @@ private struct SignIn: Request {
     }
     try await until { sheet.pending != nil }
     let middle = Task {
-        try await app.request(SignIn(account: 2), key: "login") { pending in
+        try await app.request(key: "login") { pending in
             Issue.record("Superseded while queued")
-            pending.finish(with: .success(2))
+            pending.finish()
         }
     }
     try await until { sheet.stop != nil }
     #expect(sheet.pending?.finish(with: .success(1)) == false)
-    let last = Task {
-        try await app.request(SignIn(account: 3), key: "login") { @MainActor pending in
+    let last = Task<String, any Error> {
+        try await app.request(key: "login") { @MainActor pending in
             #expect(sheet.dismissed)
-            pending.finish(with: .success(pending.input.account))
+            pending.finish(with: .success("latest"))
         }
     }
     await #expect(throws: CancellationReason.replaced) { try await middle.value }
     #expect(!sheet.dismissed)
     await dismiss.release()
     await #expect(throws: CancellationReason.replaced) { try await first.value }
-    #expect(try await last.value == 3)
+    #expect(try await last.value == "latest")
     await app.stop()
 }
 
-@Test @MainActor func requestKeysAreLocalToExecutionAndTypeAndOptional() async throws {
-    struct Other: Request {}
+@Test @MainActor func requestKeysAreLocalToExecutionAndOptional() async throws {
     enum Slot { case login, consent }
     let app = Hajime.start(Root())
     let child = app.spawn(Session())
     let keyed = Sheet()
     let unkeyed = Sheet()
-    let input = SignIn(account: 1)
-    let first = Task {
-        try await app.request(input, key: Slot.login) { @MainActor in keyed.pending = $0 }
+    let first = Task<Int, any Error> {
+        try await app.request(key: Slot.login) { @MainActor in keyed.pending = $0 }
     }
-    let second = Task {
-        try await app.request(input) { @MainActor in unkeyed.pending = $0 }
+    let second = Task<Int, any Error> {
+        try await app.request { @MainActor in unkeyed.pending = $0 }
     }
     try await until { keyed.pending != nil && unkeyed.pending != nil }
-    try await app.request(Other(), key: Slot.login) { $0.finish() }
-    #expect(try await child.request(input, key: Slot.login) { $0.finish(with: .success(3)) } == 3)
-    #expect(try await app.request(input, key: Slot.consent) { $0.finish(with: .success(4)) } == 4)
-    #expect(try await app.request(input) { $0.finish(with: .success(5)) } == 5)
+    #expect(try await child.request(key: Slot.login) { $0.finish(with: .success(3)) } == 3)
+    #expect(try await app.request(key: Slot.consent) { $0.finish(with: .success(4)) } == 4)
+    #expect(try await app.request { $0.finish(with: .success(5)) } == 5)
     #expect(keyed.pending?.finish(with: .success(1)) == true)
     #expect(unkeyed.pending?.finish(with: .success(2)) == true)
     #expect(try await first.value == 1)
@@ -170,13 +165,12 @@ private struct SignIn: Request {
 
 @Test @MainActor func keyedRequestCannotReplaceItselfDuringInitiationOrCleanup() async throws {
     let app = Hajime.start(Root())
-    let input = SignIn(account: 1)
     @Sendable func nested() async {
         await #expect(throws: DependencyCycle.self) {
-            try await app.request(input, key: 1, timeout: .seconds(1)) { $0.finish(with: .success(2)) }
+            try await app.request(key: 1, timeout: .seconds(1)) { $0.finish() }
         }
     }
-    let answer = try await app.request(input, key: 1) { pending in
+    let answer: Int = try await app.request(key: 1) { pending in
         await nested()
         pending.onStop { _ in await nested() }
         pending.finish(with: .success(1))
@@ -187,35 +181,33 @@ private struct SignIn: Request {
 
 @Test @MainActor func preCancelledAndExpiredCallsLeaveExistingRequestAlone() async throws {
     let app = Hajime.start(Root())
-    let input = SignIn(account: 1)
     let sheet = Sheet()
-    let first = Task {
-        try await app.request(input, key: 1) { @MainActor in sheet.pending = $0 }
+    let first = Task<Int, any Error> {
+        try await app.request(key: 1) { @MainActor in sheet.pending = $0 }
     }
     try await until { sheet.pending != nil }
     let cancelled = Task {
-        try await app.request(input, key: 1) { _ in Issue.record("Already cancelled") }
+        try await app.request(key: 1) { _ in Issue.record("Already cancelled") }
     }
     cancelled.cancel()
     await #expect(throws: CancellationReason.reader) { try await cancelled.value }
     await #expect(throws: Timeout.self) {
-        try await app.request(input, key: 1, timeout: .zero) { _ in Issue.record("Already expired") }
+        try await app.request(key: 1, timeout: .zero) { _ in Issue.record("Already expired") }
     }
     #expect(sheet.pending?.finish(with: .success(1)) == true)
     #expect(try await first.value == 1)
     await app.stop()
     await #expect(throws: CancellationReason.parentStopped) {
-        try await app.request(input) { _ in Issue.record("Closed owner") }
+        try await app.request { _ in Issue.record("Closed owner") }
     }
 }
 
 @Test @MainActor func finalAnswerSurvivesCancellationAndQueuedTimeoutDuringCleanup() async throws {
     let app = Hajime.start(Root())
-    let input = SignIn(account: 1)
     let sheet = Sheet()
     let dismiss = Gate()
-    let first = Task {
-        try await app.request(input, key: "login") { @MainActor pending in
+    let first = Task<Int, any Error> {
+        try await app.request(key: "login") { @MainActor pending in
             pending.onStop { @MainActor outcome in
                 sheet.stop = outcome
                 await dismiss.wait()
@@ -227,7 +219,7 @@ private struct SignIn: Request {
     try await until { sheet.stop != nil }
     first.cancel()
     await #expect(throws: Timeout.self) {
-        try await app.request(input, key: "login", timeout: .milliseconds(20)) { _ in
+        try await app.request(key: "login", timeout: .milliseconds(20)) { _ in
             Issue.record("Started before the previous sheet was dismissed")
         }
     }
@@ -242,7 +234,7 @@ private struct SignIn: Request {
     let app = Hajime.start(Root())
     let sheet = Sheet()
     await #expect(throws: Problem.offline) {
-        try await app.request(SignIn(account: 1)) { @MainActor pending in
+        let _: Int = try await app.request { @MainActor pending in
             sheet.pending = pending
             pending.onStop { @MainActor outcome in sheet.stop = outcome }
             await Task.detached {
@@ -256,5 +248,24 @@ private struct SignIn: Request {
         return
     }
     #expect(failure.error as? Problem == .offline)
+    await app.stop()
+}
+
+@Test @MainActor func sdkCallbackInfersAnswerAndVoidNeedsNoAnnotation() async throws {
+    let app = Hajime.start(Root())
+    @Sendable func present(_ callback: @escaping @Sendable (Result<String, any Error>) -> Void) {
+        callback(.success("confirmed"))
+    }
+    let reply = try await app.request { pending in
+        present { result in pending.finish(with: result) }
+    }
+    #expect(reply == "confirmed")
+
+    let sheet = Sheet()
+    try await app.request { pending in
+        pending.onStop { @MainActor _ in sheet.dismissed = true }
+        pending.finish()
+    }
+    #expect(sheet.dismissed)
     await app.stop()
 }

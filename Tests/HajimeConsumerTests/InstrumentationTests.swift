@@ -168,3 +168,16 @@ private struct Pipeline: Resident {
     #expect(states == ["initializing", "ready", "stopping", "replaced"])
     await app.stop()
 }
+
+@Test @MainActor func callbackMeasurementsOmitKeysAndAnswerTypes() async throws {
+    let names = OSAllocatedUnfairLock(initialState: [String]())
+    let app = Hajime.start(Root(), instrumentation: .measurements { measurement in
+        guard case .request(let name) = measurement.scope else { return }
+        names.withLock { $0.append(name) }
+    })
+    let answer: Int = try await app.request(key: "private") { $0.finish(with: .success(1)) }
+    #expect(answer == 1)
+    try await app.request { $0.finish() }
+    #expect(names.withLock { $0 } == ["Callback", "Callback"])
+    await app.stop()
+}
