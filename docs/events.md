@@ -1,5 +1,9 @@
 # Route events and request capabilities
 
+An event enters the tree at the execution you send it to. A request
+starts with the execution asking for help and looks up toward the root.
+The same operation can use both.
+
 ## Decide where a callback belongs
 
 Consider a bank authorization. The SDK can deliver the very same URL in
@@ -11,17 +15,49 @@ three different ways. Follow the path by which it arrives.
 | A host presenting a sheet for a registered request | The handler captures the pending request and calls `pending.finish(with: result)`. |
 | The app delegate, possibly after relaunch | Call `app.send(url)`. An active or [restored child](scenarios.md#link-an-account) matches the transaction. |
 
-A step can call an async SDK directly. For a callback-only SDK, keep the
-adapter and cancellation handling in the feature if it owns the interaction.
-A request is useful when the feature delegates to a provider in the tree.
-A child is useful when the operation needs its own lifetime, event handlers
-or shared result.
+In the [banking example](scenarios.md#link-an-account), the request to
+open the browser ends when the browser opens. The account link lives on.
+It needs its own lifetime because the bank can return long after the
+request has finished.
 
 ## Send an event
 
-Forward a platform value once with `app.send(url)`. Each definition registers
-at most one handler per concrete Sendable type in `var events: Events`.
-Each handler makes a synchronous decision on the main actor.
+Forward each platform event once, usually at the root. Use `.on` to react
+whenever an event reaches a handler. Use `Awaiting` when one matching event should
+supply the input to the rest of an ephemeral's steps.
+
+For example, extend the [quick start](../README.md#five-minute-start) so
+the payment SDK sees app activity for as long as a transfer is active.
+
+```swift
+enum AppActivity: Sendable { case foreground, background }
+
+extension Transfer {
+    var events: Events {
+        .on(AppActivity.self) { activity in
+            print("Payment SDK", activity)
+            return .pass
+        }
+    }
+}
+
+extension Session {
+    var events: Events {
+        .on(AppActivity.self) { activity in
+            print("Session analytics", activity)
+            return .handled
+        }
+    }
+}
+```
+
+Call `app.send(AppActivity.foreground)` after spawning the transfer.
+The SDK sees the event first and passes it to session analytics.
+After `transfer.value` returns, only analytics sees the next event.
+The transfer's `Awaiting` matcher still accepts only `BankReturn`.
+
+Each definition can register at most one `.on` per event type. Matching uses the exact
+runtime type. The decision runs synchronously on the main actor.
 
 | Decision | Result |
 | --- | --- |
@@ -30,25 +66,36 @@ Each handler makes a synchronous decision on the main actor.
 | `.handled { owner in … }` | Consume, then run owned work |
 | `.pass { owner in … }` | Run owned work before continuing |
 
-The trailing closure is ordinary async throwing Swift. An error is logged by type.
+A trailing closure runs as owned async work. Hajime logs errors by type.
 A failed pass continues if its owner survives. Stopping that work ends the route.
-Independent event jobs can overlap. `send` returns `Void`. A queued event or
-an asynchronous pass can reach its next handler after `send` returns. Put
-fallback navigation in the root handler so it only runs if the event reaches
-the root. Use a [request](#request-an-answer) when the caller needs a reply.
-For a split operation, [observe answer acceptance](scenarios.md#observe-answer-acceptance)
-on the execution itself.
+
+`send` returns `Void`. Delivery can continue after it returns, so put
+fallback navigation in the root handler. To check whether a specific
+operation has accepted an answer, [observe that execution](scenarios.md#observe-answer-acceptance).
+
+## Follow the route
+
+1. **Match an answer.** Active `Awaiting` matchers in the receiving subtree
+   run first, even during preparation. A match reserves the answer
+   and consumes the event. A pass lets the next matcher try.
+2. **Wait for startup if necessary.** An initializing entry point queues
+   unclaimed events until it becomes ready.
+3. **Run ordinary handlers.** Ephemerals go first, then residents. A handler
+   can consume the event, so an ancestor is never guaranteed to see it.
+
+Within each group, Hajime visits newer sibling subtrees first and descendants
+before their parents. Ordinary delivery uses a snapshot. A child created by
+a handler joins future routes. An initializing resident on the route holds
+delivery until ready. If it stops before claiming the event, routing continues
+along the original snapshot. Its replacement does not inherit the queue.
+
+Reentrant sends through the same entry point join its queue in order. Separate
+events can finish their asynchronous work in a different order.
 
 ## Handle a cold return
 
-Hajime first offers the event to live `Awaiting` matchers of its exact runtime
-type, including during preparation. It visits newest subtrees first, descendants
-before parents. A matcher returns `.pass` or `.handled(answer)`. A match consumes
-the event before ordinary handlers run. Reentrant sends join the entry point's queue.
-
-An initializing entry point holds unclaimed events for ordinary delivery.
-Register [restored children](scenarios.md#link-an-account) before that entry
-point becomes ready. Restore each child once. For a live child, send the event
+Register [restored children](scenarios.md#link-an-account) before the root
+becomes ready. Restore each child once. For a live child, send the event
 directly through the root. Another spawn would replace the child.
 
 A new matcher sees the older queued events of its type when the next event
@@ -61,14 +108,8 @@ first, even if the root is still starting. Both URLs must go through the same
 entry point for this ordering. A targeted `payment.send(url)` bypasses the root's
 queue. Check access in the continuation before acting on an accepted answer.
 
-Ordinary delivery uses a snapshot, with ephemeral handlers before resident handlers.
-Children added later are outside that route. Send order governs synchronous
-routing. Asynchronous work can finish in a different order.
-
-Matching initializing residents queue in order. If one disappears before claiming
-the event, delivery continues along the original route. A replacement never inherits
-its predecessor's queue. A root shutdown ends pending delivery. Handle stale provider
-URLs explicitly so they cannot fall through to general navigation.
+Root shutdown ends pending delivery. Handle stale provider URLs explicitly
+so they cannot fall through to general navigation.
 
 ## Request an answer
 

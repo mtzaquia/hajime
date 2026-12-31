@@ -5,6 +5,38 @@ or `Steps<Output>`. A [restorable child](scenarios.md) also specifies its event 
 The same builder checks all three shapes. Use the optional step closure
 parameter for the typed execution.
 
+## Choose how work runs
+
+A `Step` gives an operation a name, progress and a place in the sequence.
+Keep ordinary function calls inside it. Split them into steps when order,
+conditions or separate timing matter. For work that needs its own lifetime,
+[spawn a child](ownership.md).
+
+| Requirement | Declaration |
+| --- | --- |
+| Load the profile before configuring its SDK | Two consecutive steps |
+| Load independent preferences together and wait for both | `Parallel { … }` |
+| Warm a cache without delaying startup | `Background { … }` |
+| Give the cache a head start, then continue even if it is still running | `Background(waitingUpTo: .milliseconds(300)) { … }` |
+
+`Parallel` starts sibling declarations concurrently. Directly nested `Parallel`
+groups flatten into one group. A failed branch cancels all outstanding siblings
+before the group waits for them to return.
+
+Only residents can use `Background`. A positive budget delays the next
+declaration until completion or expiry. Failure before expiry fails startup,
+even if reporting or sibling cleanup crosses the deadline. Once released,
+work continues under the resident. A later failure ends that group and appears
+in [progress](progress.md) without revoking readiness.
+
+Parallel branches inside one `Background` share a budget. Separate background
+groups inside `Parallel` have independent budgets. Flattening stops at the
+background boundary. Directly nesting background groups is unsupported.
+
+To wait for an optional operation and continue after a recoverable failure,
+catch that specific error inside a required step. Let cancellation and
+unexpected errors propagate.
+
 ## Reuse steps
 
 Use `@StepBuilder` on a computed property or function to extract declarations.
@@ -108,7 +140,8 @@ after restoration finishes. Capturing a Boolean before startup would freeze
 the earlier value.
 
 A false builder `if` omits the step from `stepCount` and progress. A false
-`.when` keeps the step in the count and emits `.skipped`. Only `Void` steps
+`.when` keeps the step in the count and emits `.skipped` unless the step
+was [cancelled during evaluation](progress.md#track-work). Only `Void` steps
 can be skipped.
 
 ## Choose a final step from a callback
@@ -210,24 +243,11 @@ struct CodeWait: OutsideWait {
 }
 ```
 
+This pattern assumes a shared result or an independently owned wait. For
+a single SDK callback already tied to its caller, use [ordinary Swift](events.md#decide-where-a-callback-belongs).
+If multiple waits can accept the same `Result` type, send to the intended
+execution directly or correlate the event before accepting it.
+
 `ConsentWait` supplies only its result type and uses the shared body.
 `CodeWait` supplies its own body, so Swift infers `String`. The explicit
 `@Builder<Self, Body>` on the extension allows its final `Awaiting`.
-
-## Release readiness
-
-`Parallel` starts sibling declarations concurrently. Directly nested `Parallel`
-groups flatten into one group. A failed branch cancels all outstanding siblings
-before the group waits for them to return.
-
-`Background` starts an owned sequence during resident startup. With no positive
-budget, startup immediately continues. A positive
-budget delays the next declaration until completion or expiry. Expiry leaves the
-original operation running. An earlier failure stays fatal even if reporting
-or sibling cleanup crosses the deadline. A later failure stops its group,
-appears in [progress](progress.md) and leaves readiness intact.
-
-Flattening stops at `Background`. Use parallel branches inside one background
-group to share a budget. Use separate background groups inside a parallel block
-for independent budgets. Directly nesting background groups is unsupported.
-Only residents can declare them.

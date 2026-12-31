@@ -4,21 +4,33 @@ Each `Hajime.start` creates an independent tree. Retain its root handle for
 as long as that tree should live. To restart the whole tree in order, await
 `app.stop()` before starting the next root.
 
+## Choose a parent
+
+Put work under the execution whose end should stop it. A child can outlive
+the screen awaiting its result, but it cannot outlive its parent.
+
+| Work | Owner | Why |
+| --- | --- | --- |
+| Push token availability | App | A sign-out should leave registration intact. |
+| Profile and SDK identity | Session | Signing out must clear that user's identity. |
+| Bank transfer | Session | Closing a screen can leave the transfer active. Signing out cancels it. |
+| Navigation that must stop on relock | Access resident | Replacing access cancels pending navigation. |
+
+For a local call with the same lifetime as its step, await it directly.
+A [request handler](events.md#request-an-answer) can live higher in the tree
+than the work that uses it.
+
 ## Replace a child
 
 Each parent has at most one active direct child of each concrete type.
 Spawning the same type again replaces the previous execution. This applies to
 residents and ephemerals, including repeated use of the same class instance.
 
-| Call | Effect |
-| --- | --- |
-| `app.spawn(Session(user: "Ada"))` | Start a new session and stop the previous session with its descendants. |
-| `app[Session.self]` | Read the active session immediately, or `nil` if absent or stopping. |
-| `try await app.ready(Session.self)` | Wait for a ready session, following replacements. |
-| `session.spawn(Transfer(id: 42))` | Start a transfer, replacing any previous transfer under this session. |
-| `session.spawn(Transfer(id: 42), from: .awaiting)` | Start a new transfer at its callback boundary, replacing any previous transfer. |
+In the [quick start](../README.md#five-minute-start), `app.spawn(Session(user: "Ada"))`
+replaces the session and its transfers. `session.spawn(Transfer(id: 42))`
+replaces only the transfer under that session. Read the current child with
+`app[Session.self]` or [wait for readiness](bootstrap.md#choose-the-right-wait).
 
-The examples use the [quick start's definitions](../README.md#five-minute-start).
 The definition's properties, display name and any `Identifiable.id` have no
 effect on replacement. Each execution gets its own `info.id` for diagnostics.
 Two parents can each run a `Transfer`. Under one parent, model concurrent

@@ -7,12 +7,33 @@
 
 <a href="https://www.buymeacoffee.com/mtzaquia" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" style="height: 30px !important;" ></a>
 
-Hajime coordinates application and feature lifetimes in Swift. A **resident** starts services and stays ready. An **ephemeral** finishes with a value. Both can own children, receive events and request capabilities from the surrounding hierarchy.
+Hajime coordinates startup and routes app events through a tree of Swift
+lifecycles. A session can prepare navigation, a transfer can temporarily
+intercept its bank callback, and signing out can stop both together.
 
-- Start required work in order or in parallel. Give background work a readiness budget.
-- Replace an authenticated session and join its entire subtree before beginning new work.
-- Route early callbacks and resume a suspended operation after a cold launch.
-- Observe each execution's state, step progress and timing.
+**Choose who owns the work first.** A `Resident` becomes ready and stays
+alive, like the app or a signed-in session. An `Ephemeral` runs to a result,
+like a transfer. Both can receive events, ask for help and own children.
+An `Execution` is the handle for one run of either definition.
+
+## Choose how to run an interaction
+
+Start with plain Swift. If a feature already knows which SDK to call and
+which operation owns the callback, keep that code together. A call awaited
+inside a step already runs as part of that step.
+
+| What do you need? | Use | Example |
+| --- | --- | --- |
+| Order work inside one lifetime | [`Step`, `Parallel`, `Background`](docs/plans.md) | Restore the session before loading a profile. Give cache warming 300 ms before startup continues. |
+| Keep a service available after startup | [`Resident` and `ready()`](docs/bootstrap.md) | Hold navigation until routes are installed. |
+| Run a finite operation with its own lifetime | [`spawn` an `Ephemeral`](docs/ownership.md) | Keep a transfer alive after its screen closes. Await its `value` from another screen. |
+| Ask a registered provider for one answer | [`request`](docs/events.md#request-an-answer) | Ask the native app to present an unlock screen. |
+| Deliver something that happened | [`send` and `.on`](docs/events.md#send-an-event) | Let a temporary SDK session see a foreground event and pass it on. |
+| Continue a specific operation when an event matches | [`Awaiting` inside an ephemeral](docs/scenarios.md#link-an-account) | Accept the return URL for this transfer and finish it once. |
+
+**What if the caller goes away?** Cancelling a task awaiting a request
+withdraws the pending interaction. Cancelling a task awaiting a child's
+`value` leaves the child running. Ending the owning session stops both.
 
 ## Install
 
@@ -28,18 +49,27 @@ in your Swift package dependencies.
 Add `.product(name: "Hajime", package: "hajime")` to your target. Upgrading
 from 1.1.0? Start with the [migration guide](docs/migration.md).
 
-This guide describes the checkout, including unreleased replacement rules.
+These guides describe the checkout. Replacement by type, request cancellation
+changes and `hasAcceptedAnswer` are [unreleased](CHANGELOG.md#unreleased).
 For the pinned version, use the [beta.12 guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.12/README.md).
 
 ## Five-minute start
 
-The app starts a session, then waits for a bank to confirm a transfer. The app
-forwards every return event to the root. Only the matching transfer accepts it.
+Forward both bank callbacks to the app. The root handles a stale callback
+for transfer 7. The live transfer intercepts its own callback for 42 before
+the root handler sees it.
 
 ```swift
 import Hajime
 
-struct Application: Resident {}
+struct Application: Resident {
+    var events: Events {
+        .on(BankReturn.self) { _ in
+            print("No matching transfer")
+            return .handled
+        }
+    }
+}
 
 struct Session: Resident {
     let user: String
@@ -69,7 +99,8 @@ struct Transfer: Ephemeral {
 
 @MainActor
 func demo() async throws {
-    let app: Execution<Application> = Hajime.start(Application())
+    let app = Hajime.start(Application())
+    try await app.ready()
     let session = app.spawn(Session(user: "Ada"))
     try await session.ready()
     let transfer = session.spawn(Transfer(id: 42))
@@ -81,76 +112,27 @@ func demo() async throws {
 }
 ```
 
-`spawn` returns once registered. From another actor, `await app.spawn(...)` waits for the actor hop.
-Use `ready()` to wait for startup or `value` to wait for completion and cleanup.
-In a real app, retain the root at your application or scene boundary.
+The app sends each event **once**. The transfer chooses which event to take.
+When it ends, its handler disappears. The root keeps handling future events.
 
-Hajime builds `steps` on the main actor. Each operation keeps its own isolation.
-Extract [reusable steps](docs/plans.md#reuse-steps) with `@StepBuilder`.
-Use [`.when`](docs/plans.md#choose-when-to-evaluate-a-condition) for conditions
-that depend on earlier steps, such as whether session restoration succeeded.
+Keep the root at the application or scene boundary. `start` and `spawn` return
+after registration. Use `ready()` for required startup work and `value` for a
+finite result after cleanup. From another actor, `await app.spawn(…)` waits
+for the main-actor hop.
 
-**Each parent has at most one active child of each concrete type.** Spawning
-another `Session` replaces the current session and stops its subtree. Spawning
-another `Transfer` under that session replaces the transfer, even with a
-different transaction ID. Use the ID to match callbacks. Separate roots and
-different parents [own their children independently](docs/ownership.md).
-
-Read `app[Session.self]` for the current handle or `try await app.ready(Session.self)`
-to follow replacements until ready.
-
-### Choose how to run an interaction
-
-**Start with plain Swift.** A step already belongs to its cycle. Call the
-service directly. An SDK callback can stay a callback when the feature owns
-the result and cleanup.
-
-| In a bank transfer | Use |
-| --- | --- |
-| The feature loads a quote or receives an SDK completion directly | An ordinary Swift call or callback |
-| The feature needs the host to unlock the app and waits for one answer | [`try await access.request(Unlock())`](docs/events.md#request-an-answer). The nearest registered handler answers. |
-| The transfer must keep listening after the screen closes | [`session.spawn(Transfer(id: 42))`](docs/ownership.md). Cancelling a reader leaves the child running. |
-| A return arrives at the app delegate and the app needs to find its recipient | [`app.send(event)`](docs/events.md#send-an-event). The transfer can intercept it. |
-
-**Cancelling the caller withdraws a pending request. Cancelling a reader of
-a child's `value` leaves the child alive.** A session ending stops both.
-
-When shared code owns startup and the native app owns presentation,
-[inject the native handlers](docs/scenarios.md#inject-native-handlers) through
-the root's initializer. The shared root adds its own handlers to that collection.
-
-## Handle a return URL
-
-Call `app.send(url)` on both cold and warm launches. Use `Steps<Output, URL>`
-and a final `Awaiting { … } then: { … }` to match a return and continue once.
-For a saved operation, `session.spawn(operation, from: .awaiting)` starts a fresh
-execution that skips preparation. Restore once before root readiness. Spawning
-again replaces the wait. The same matcher handles cold and warm returns.
-See the [banking example](docs/scenarios.md#link-an-account).
-
-On `main`, [observe `hasAcceptedAnswer`](docs/scenarios.md#observe-answer-acceptance)
-on a split ephemeral to hide a prompt as soon as its answer is accepted.
-Await `value` for the final result. This property is unreleased.
-
-## Debug a lifecycle
-
-Set `Hajime.debug = .normal` before starting the root to see step timings,
-requests and cleanup in Console. Use `.trace` to follow event routing and parallel
-branches. The default is `.off`.
-
-Filter [measurements](docs/diagnostics.md#measure-intervals) with
-`measurement.execution.is(Session.self)` to follow sessions across replacements.
-Override [`Cycle.name`](docs/diagnostics.md#name-an-execution) to
-label different uses of one definition in logs and traces.
+**One parent owns one active child per concrete type.** Spawning another
+`Transfer` under this session replaces the first, even with a different
+transaction ID. Use the ID to match callbacks. [Choose a parent](docs/ownership.md)
+based on when the work should stop.
 
 ## Documentation
 
-- [Start a resident](docs/bootstrap.md) and choose when to allow access.
-- [Declare work](docs/plans.md) with conditions, parallel branches and background budgets.
-- [Own and replace children](docs/ownership.md) and coordinate cleanup.
-- [Route events and requests](docs/events.md) through the hierarchy.
-- [Resume an external flow](docs/scenarios.md) or integrate an SDK.
-- [Observe progress](docs/progress.md), [handle errors](docs/errors.md) and [measure timings](docs/diagnostics.md).
+- [Start a resident](docs/bootstrap.md) and decide what readiness means for navigation and access.
+- [Declare steps](docs/plans.md), reuse them, evaluate conditions and run independent work concurrently.
+- [Own and replace children](docs/ownership.md) and join cleanup on sign-out.
+- [Route events and requests](docs/events.md) and decide who should receive a callback.
+- [Inject native handlers and restore a bank link](docs/scenarios.md) on cold and warm starts.
+- [Observe progress](docs/progress.md), [handle errors](docs/errors.md) and [trace execution](docs/diagnostics.md) with `Hajime.debug` or instrumentation.
 - Consult the [LLM guide](llms.txt) for API choices and examples.
 
 ## Sample app

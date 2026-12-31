@@ -30,6 +30,12 @@ so a late measurement from a previous boot stays out of the new timeline.
 
 ## Route an account link
 
+The lab models a lock that can exist before any navigation starts. Each
+navigation waits on the same ephemeral. Cancelling one navigation leaves
+the lock in place. In the [banking guide](../docs/scenarios.md#inject-native-handlers),
+the access resident asks the window to present a lock for one pending
+request. Cancelling the requester withdraws that prompt.
+
 Run once to install the app. Quit it, then run this with one simulator booted.
 
 ```sh
@@ -42,9 +48,7 @@ until navigation is ready. Go back and open the same URL again for a warm link.
 Unlocking sends `Unlocked()` to the root. The current lock intercepts it in
 `Awaiting` even while services are starting. The lock switch reads
 `hasAcceptedAnswer` on the prompt, so it updates as soon as the answer matches.
-Navigation already waiting on that prompt still awaits its `value`. The [banking scenario](../Tests/HajimeConsumerTests/AppScenarios.swift)
-also restores an outstanding operation before readiness and sends the same URL
-through the root on cold and warm starts.
+Navigation already waiting on that prompt still awaits its `value`.
 
 Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
 ephemeral per lock. The lab finds the active prompt with `application[Unlock.self]`.

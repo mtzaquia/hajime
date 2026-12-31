@@ -1,9 +1,18 @@
 # Integrate native services and restore callbacks
 
-A shared banking module decides **when** to unlock and link an account.
-The native app presents the lock and opens the bank. Both use Hajime's
-[registered requests](events.md#request-an-answer). The [executable example](../Tests/HajimeConsumerTests/AppScenarios.swift)
-exercises cold and warm returns with simulated services.
+A shared Swift module owns the session and decides when an account can be
+linked. The native app presents the lock, opens the bank and forwards URLs.
+Here is what happens when the user returns with the app locked.
+
+1. The native app sends the URL to the root. The live or restored `LinkAccount`
+   accepts its own callback.
+2. The link requests `RequireAccess`. The shared root waits for `Access` to
+   become ready. Other services can keep running.
+3. The user unlocks. The native handler finishes the pending `Unlock` request.
+   The access resident becomes ready and the link can complete.
+
+The [consumer tests](../Tests/HajimeConsumerTests/AppScenarios.swift) exercise
+cold and warm returns with simulated services.
 
 ## Inject native handlers
 
@@ -92,20 +101,19 @@ final class BankWindow {
 }
 ```
 
-**Both sets of handlers belong to the same root.** A nearer registration
-on a child wins for its subtree. Registering a type twice on one owner
-fails a precondition. Native code cannot name the private `RequireAccess`.
-If a host omits a handler, the first request for it throws `RequestError.unhandled`.
-Test each host's registrations. The example uses one window per root and one
-unlock prompt at a time.
+**Both sets of handlers belong to the same root.** Native code cannot name
+the private `RequireAccess`. Registering a type twice on one owner fails a
+precondition. A child can supply a [nearer handler](events.md#request-an-answer)
+for its subtree. Test each host's registrations because a missing handler
+fails when requested. This window assumes one unlock prompt at a time.
 
 ## Launch and relock
 
-The root waits for session restoration. Access can still be locked when the
-root becomes ready. Protected work requests `RequireAccess`, which waits for
-the current `Access` to become ready. Spawn a new `Access()` under the root
-from the shared module to relock. Its unlock request must be able to run
-without first requiring access.
+The root waits for session restoration. It can become ready while the app
+is locked. To relock, spawn a new `Access()` under the root from the shared
+module. Pending `app.ready(Access.self)` calls follow the replacement.
+[Choose the access resident as owner](bootstrap.md#decide-what-should-wait-for-unlock)
+for work that must also stop on relock.
 
 ## Link an account
 
@@ -193,17 +201,13 @@ public func isWaitingForBank(in app: Execution<BankingApp>) -> Bool {
 }
 ```
 
-The property starts false on a fresh or restored execution. It changes once,
-when the matcher accepts an answer. A pass or an unanswered stop leaves it
-false. Acceptance survives preparation failure, replacement and teardown.
-Every replacement starts with `hasAcceptedAnswer == false`, including a
-restoration. An earlier handle retains its own history.
+`hasAcceptedAnswer` records this execution's history. It starts false, changes
+once on acceptance and stays true through failure or teardown. A replacement
+or restoration has its own history. A queued event can win during a later
+`send`, so the flag cannot identify which send matched.
 
-Read this as the history of the execution. A queued event can match later,
-and an earlier event can win while a later `send` is being routed. To tell
-whether a particular request reply won, use `pending.finish(with:)` on its
-[responder](events.md#request-an-answer). To wait for a split operation to
-finish, await `work.value`.
+For the final result, await `link.value`. For a [request](events.md#answer-and-clean-up),
+`pending.finish(with:)` tells the provider whether it reserved the answer.
 
 ## Other integrations
 
