@@ -28,16 +28,25 @@ residents and ephemerals, including repeated use of the same class instance.
 
 In the [quick start](../README.md#five-minute-start), `app.spawn(Session(user: "Ada"))`
 replaces the session and its transfers. `session.spawn(Transfer(id: 42))`
-replaces only the transfer under that session. Read the current child with
-`app[Session.self]` or [wait for readiness](bootstrap.md#choose-the-right-wait).
+replaces only the transfer under that session. Use `try await app[ready: Session.self]`
+to [wait for a ready session](bootstrap.md#choose-the-right-wait).
+
+Read `app[current: Session.self]` to observe the current session, even during
+startup. When the child changes, SwiftUI can read the subscript again to
+get the replacement. It returns `nil` as soon as the child begins stopping.
+This also works for ephemerals, such as `session[current: Transfer.self]`.
+
+**Keep the handle for a specific attempt.** An SDK callback can arrive after
+another transfer has started. Capture the original handle from `spawn` or
+validate the transaction ID before sending a callback to the current child.
 
 The definition's properties, display name and any `Identifiable.id` have no
 effect on replacement. Each execution gets its own `info.id` for diagnostics.
 Two parents can each run a `Transfer`. Under one parent, model concurrent
 transactions in a service or give separate features distinct cycle types.
 
-Lookup switches to the replacement immediately. Its matcher can accept an
-early callback, but its steps wait for the predecessor's work and cleanup.
+The replacement’s matcher can accept an early callback immediately. Its steps
+wait for the predecessor’s work and cleanup.
 Rapid replacements preserve that order. A previous handle keeps its own
 outcome. An active execution ends with `.replaced`, while an execution
 already stopping keeps the outcome it has committed.
@@ -56,8 +65,8 @@ The same applies when cleanup stops a replacement waiting for that cleanup.
 A closed parent rejects new work with a terminal cancelled handle.
 
 A cancelled task can still spawn children. Call `Task.checkCancellation()` first if
-stale work must be suppressed. Cancelling a task reading `value` or `ready()` only
-cancels that wait. Use `stop()` to interrupt the owner. Keep operations cooperative.
+stale work must be suppressed. Cancelling a task awaiting `value`, `ready()` or a
+child subscript cancels only that wait. Use `stop()` to interrupt the owner. Keep operations cooperative.
 A step that ignores cancellation holds up teardown and replacements.
 
 A [request](events.md#request-an-answer) belongs to its caller and the requesting

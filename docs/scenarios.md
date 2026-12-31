@@ -42,7 +42,7 @@ public struct BankingApp: Resident {
 
     public var requests: Requests {
         platform.handle(RequireAccess.self) { app, pending in
-            try await app.ready(Access.self)
+            _ = try await app[ready: Access.self]
             pending.finish()
         }
     }
@@ -111,7 +111,8 @@ fails when requested. This window assumes one unlock prompt at a time.
 
 The root waits for session restoration. It can become ready while the app
 is locked. To relock, spawn a new `Access()` under the root from the shared
-module. Pending `app.ready(Access.self)` calls follow the replacement.
+module. A pending `try await app[ready: Access.self]` waits through relocks and failed
+unlock attempts. The app spawns a new `Access` to retry.
 [Choose the access resident as owner](bootstrap.md#decide-what-should-wait-for-unlock)
 for work that must also stop on relock.
 
@@ -189,15 +190,15 @@ Wait for the session's readiness during root startup. Waiting for the link's
 An execution with `Steps<Output, Event>` exposes the observable
 `hasAcceptedAnswer` property. The window can stop showing
 “Waiting for bank” as soon as the callback matches, even if the user
-still needs to unlock before linking completes. Expose that decision from
-the shared module so the window can call `isWaitingForBank(in: app)` without
-knowing the internal link type.
+still needs to unlock before linking completes. Read `current:` at each
+level in the shared module so the window can observe the active link
+without knowing its internal type.
 
 ```swift
 @MainActor
 public func isWaitingForBank(in app: Execution<BankingApp>) -> Bool {
-    guard let link = app[BankingSession.self]?[LinkAccount.self] else { return false }
-    return link.outcome == nil && !link.hasAcceptedAnswer
+    guard let link = app[current: BankingSession.self]?[current: LinkAccount.self] else { return false }
+    return !link.hasAcceptedAnswer
 }
 ```
 

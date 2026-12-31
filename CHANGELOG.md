@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Wait for several residents with `try await Hajime.ready(app[ready: Session.self], entry[ready: Run.self])`. All dependencies must be ready together, even across separate roots. One optional timeout covers the whole group.
+- Use `try await app[ready: Session.self]` to wait for a ready direct resident through failed attempts, stops and replacements. An optional `timeout:` covers the whole wait. `session.ready()` still reports the outcome of that attempt.
+- Use `app[current: Session.self]` for immediate, observable lookup of a resident or ephemeral. The labelled subscripts replace `app[Session.self]` and `app.ready(Session.self)`.
+
 ## 2.0.0-beta.13
 
 Hajime 2 coordinates app startup, signed-in sessions and temporary operations that intercept app events.

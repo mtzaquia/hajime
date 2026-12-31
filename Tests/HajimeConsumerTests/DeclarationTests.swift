@@ -163,15 +163,17 @@ private struct Confirm: Ephemeral {
     Hajime.debug = level
     let app: Execution<Root> = Hajime.start(Root())
     let session: Execution<Session> = app.spawn(Session())
-    let active: Execution<Session>? = app[Session.self]
+    let active: Execution<Session> = try await app[ready: Session.self, timeout: .seconds(2)]
     #expect(active === session)
     let pending: Execution<Link> = session.spawn(Link(id: 1))
     let resumed: Execution<Link> = session.spawn(Link(id: 1), from: .awaiting)
     session.send(Reply(code: 7))
     #expect(resumed !== pending)
-    #expect(session[Link.self] === resumed)
+    #expect(session[current: Link.self] === resumed)
+    #expect(resumed.hasAcceptedAnswer)
     await #expect(throws: CancellationReason.replaced) { try await pending.value }
     #expect(try await resumed.value == 7)
-    #expect(session[Link.self] == nil)
+    #expect(resumed.isTerminal)
+    #expect(session[current: Link.self] == nil)
     await app.stop()
 }

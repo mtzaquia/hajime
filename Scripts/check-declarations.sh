@@ -75,9 +75,17 @@ reject 'Startup' 'helper' "$startup @StepBuilder var helper: Steps<Void> { Paral
 
 # Child lookup uses the definition type alone. Only residents have readiness.
 child='struct Child: Resident, Identifiable { let id: Int };'
-reject 'Startup' 'Step("bad") { app in _ = await app[Child.self, id: 1] }' "$child" Resident
-reject 'Startup' 'Step("bad") { app in try await app.ready(Child.self, id: 1) }' "$child" Resident
-reject 'Steps<Void>' 'Step("bad") { work in try await work.ready(Self.self) }'
+check 'Startup' 'Step("lookup") { app in let _: Execution<Child> = try await app[ready: Child.self, timeout: .seconds(1)] }' "$child" Resident || { cat "$dir/log"; exit 1; }
+check 'Steps<Void>' 'Step("lookup") { @MainActor app in let _: Execution<Self>? = app[current: Self.self] }' || { cat "$dir/log"; exit 1; }
+check 'Startup' 'Step("one") { app in let child = try await app[ready: Child.self]; let _: Execution<Child> = child }' "$child" Resident || { cat "$dir/log"; exit 1; }
+check 'Startup' 'Step("both") { app in let (a, b) = try await Hajime.ready(app[ready: Child.self], app[ready: Self.self]); let _: Execution<Child> = a; let _: Execution<Self> = b }' "$child" Resident || { cat "$dir/log"; exit 1; }
+reject 'Steps<Void>' 'Step("bad") { app in _ = try await Hajime.ready(app[ready: Child.self], app[ready: Self.self]) }' "$child"
+reject 'Startup' 'Step("bad") { app in _ = try await Hajime.ready(app[current: Child.self], app[ready: Self.self]) }' "$child" Resident
+reject 'Startup' 'Step("bad") { app in _ = try await app[Child.self] }' "$child" Resident
+reject 'Startup' 'Step("bad") { @MainActor app in _ = app[ready: Child.self] }' "$child" Resident
+reject 'Startup' 'Step("bad") { app in _ = try await app[ready: Child.self, id: 1] }' "$child" Resident
+reject 'Startup' 'Step("bad") { app in try await app.ready(Child.self) }' "$child" Resident
+reject 'Steps<Void>' 'Step("bad") { work in _ = try await work[ready: Self.self] }'
 
 # A split is the only legal restoration boundary. Matching is synchronous.
 check 'Steps<Int, String>' 'Awaiting { event -> EventMatch<Int> in guard let n = Int(event) else { return .pass }; return .handled(n) } then: { n in Step("end") { n } }' || { cat "$dir/log"; exit 1; }

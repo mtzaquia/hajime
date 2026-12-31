@@ -41,7 +41,7 @@ private struct App: Resident {
     }
     var requests: Requests {
         platform.handle(RequireAccess.self) { app, request in
-            try await app.ready(Access.self)
+            _ = try await app[ready: Access.self]
             request.finish()
         }
     }
@@ -121,7 +121,7 @@ private struct Link: Ephemeral {
     let callback = URL(string: "demo://bank/1")!
     app.send(callback)
     app.send(account)
-    let session = try await app.ready(Banking.self, timeout: .seconds(2))
+    let session = try await app[ready: Banking.self, timeout: .seconds(2)]
     try await until { host.pending != nil && host.saved == nil }
     #expect(host.opened.isEmpty && host.navigation.isEmpty && host.linked.isEmpty)
     host.pending?.finish()
@@ -153,7 +153,7 @@ private struct Link: Ephemeral {
     }
     let host = Host()
     let app = Hajime.start(App(host: host, platform: host.platform))
-    let bank = try await app.ready(Banking.self, timeout: .seconds(2))
+    let bank = try await app[ready: Banking.self, timeout: .seconds(2)]
     let preview = bank.spawn(Preview())
     let input = OpenURL(url: URL(string: "https://bank.example/")!)
     try await preview.request(input)

@@ -1,7 +1,7 @@
 # Hajime
 
 > Swift lifecycle orchestration for iOS 17+ and macOS 14+. Swift 6.3+, no package dependencies. Use plain import Hajime.
-> Use the [2.0.0-beta.13 package pin](README.md#install). For 1.1.0, see the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
+> Labelled subscripts and Hajime.ready are unreleased. For [2.0.0-beta.13](README.md#install), use its [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md). For 1.1.0, see the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
 
 ## Choose the smallest tool
 
@@ -13,8 +13,9 @@
 
 ## Own the lifetime
 
-- [Registration](docs/ownership.md). Retain the root Execution from Hajime.start. Roots are independent. Every spawn, including restoration, replaces the active direct child of that concrete type. Lookup switches immediately. New work waits for predecessor cleanup.
-- [Readiness](docs/bootstrap.md#choose-the-right-wait). app[Session.self] reads the active child. session.ready() waits for one attempt. app.ready(Session.self) waits for creation and follows replacements. Failed startup is replayed until replacement. Explicitly await required children.
+- [Registration](docs/ownership.md). Retain the root Execution from Hajime.start. Roots are independent. Every spawn, including restoration, replaces the active direct child of that concrete type. Observe app[current: Child.self] for an active resident or ephemeral, including startup. It returns nil when absent or stopping. Keep the spawn handle for attempt-specific callbacks. New work waits for predecessor cleanup.
+- [Readiness](docs/bootstrap.md#choose-the-right-wait). Use try await session.ready() for required startup and a specific attempt’s error. Use let session = try await app[ready: Session.self] for a ready direct resident across absence, failure, explicit child stop and replacement. The app starts retries. One optional timeout spans the wait. Reader cancellation or owner shutdown ends it.
+- [Multiple dependencies](docs/bootstrap.md#wait-for-two-residents). Use let (session, run) = try await Hajime.ready(app[ready: Session.self], entry[ready: Run.self]). Pass the lookups directly, without inner awaits. Results follow argument order. One trailing timeout: applies to the whole group. Child replacements are followed. Any parent closing ends the wait. Act synchronously on the main actor or recheck after suspending.
 - [Cancellation](docs/errors.md). Await stop() outside the subtree to join it. Catch domain errors directly. CancellationReason.isCancellation(error) covers Swift and Hajime cancellation. For requests the first accepted withdrawal wins.
 
 ## Declare work

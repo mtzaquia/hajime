@@ -57,8 +57,8 @@ measurements use that same `execution.info.name`. Choose from a small set of
 public labels. Check existing `name: String` properties for sensitive values.
 
 Spawning a second `BankConnection` under the same parent [replaces the first](ownership.md#replace-a-child)
-even when the label changes. Both `app[BankConnection.self]` and
-`app.ready(BankConnection.self)` select the child by type.
+even when the label changes. `try await app[ready: BankConnection.self]`
+selects a ready resident by type.
 
 ## Measure intervals
 

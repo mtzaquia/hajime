@@ -228,7 +228,7 @@ final class AccountAccess {
     let application: Execution<Application>
 
     fileprivate var gate: Execution<Unlock>? {
-        guard let prompt = application[Unlock.self], !prompt.hasAcceptedAnswer else { return nil }
+        guard let prompt = application[current: Unlock.self], !prompt.hasAcceptedAnswer else { return nil }
         return prompt
     }
 

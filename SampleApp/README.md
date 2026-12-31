@@ -51,7 +51,7 @@ Unlocking sends `Unlocked()` to the root. The current lock intercepts it in
 Navigation already waiting on that prompt still awaits its `value`.
 
 Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
-ephemeral per lock. The lab finds the active prompt with `application[Unlock.self]`.
+ephemeral per lock. The lab observes the active prompt with `application[current: Unlock.self]`.
 An immediate relock replaces the old prompt and navigation waits for the new
 one. A second link under the same services execution replaces the previous
 navigation operation.

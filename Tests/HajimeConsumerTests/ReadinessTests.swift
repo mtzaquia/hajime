@@ -7,25 +7,185 @@ private struct Locked: Resident {
     var steps: Startup { Step("lock") { await gate.wait() } }
 }
 
-private struct Failed: Resident {
-    var steps: Startup { Step("fail") { throw Problem.offline } }
-}
-
 @Test @MainActor func readinessFollowsOnlyTheLatestChild() async throws {
     let app = Hajime.start(Root())
     let gate = Gate()
-    let reader = Task { try await app.ready(Locked.self, timeout: .seconds(2)) }
-    await Task.yield()
+    let entered = Log()
+    let reader = Task {
+        entered.entries.append(1)
+        return try await app[ready: Locked.self, timeout: .seconds(2)]
+    }
+    try await until { !entered.entries.isEmpty }
     let old = app.spawn(Locked(gate: gate))
     let latest = app.spawn(Locked(gate: gate))
     await #expect(throws: CancellationReason.replaced) { try await old.ready() }
-    await #expect(throws: Timeout.self) { try await app.ready(Locked.self, timeout: .zero) }
+    await #expect(throws: Timeout.self) { _ = try await app[ready: Locked.self, timeout: .zero] }
     await gate.release()
     let received = try await reader.value
     #expect(received === latest)
-    let failed = app.spawn(Failed())
+    #expect(try await app[ready: Locked.self, timeout: .zero] === latest)
+    await app.stop()
+}
+
+@Test @MainActor func availabilitySurvivesFailureAndExplicitStopWithoutRetrying() async throws {
+    struct Run: Resident {
+        let fails: Bool
+        var steps: Startup {
+            Step("launch") { if fails { throw Problem.offline } }
+        }
+    }
+
+    let app = Hajime.start(Root())
+    let entered = Log()
+    func reader() -> Task<Execution<Run>, any Error> {
+        Task { @MainActor in
+            entered.entries.append(1)
+            return try await app[ready: Run.self, timeout: .seconds(2)]
+        }
+    }
+    let beforeCreation = reader()
+    try await until { entered.entries.count == 1 }
+    let failed = app.spawn(Run(fails: true))
+    await #expect(throws: Problem.offline) { try await failed.ready() }
     try await until { failed.isTerminal }
-    await #expect(throws: Problem.offline) { try await app.ready(Failed.self) }
+    #expect(app[current: Run.self] == nil)
+    await #expect(throws: Timeout.self) { _ = try await app[ready: Run.self, timeout: .zero] }
+
+    let afterFailure = reader()
+    try await until { entered.entries.count == 2 }
+    let stopped = app.spawn(Run(fails: false))
+    await stopped.stop()
+    await #expect(throws: CancellationReason.explicit) { try await stopped.ready() }
+    let retry = app.spawn(Run(fails: false))
+    #expect(try await beforeCreation.value === retry)
+    #expect(try await afterFailure.value === retry)
+    #expect(retry.isReady)
+    await app.stop()
+}
+
+@Test @MainActor func relockingWhileWaitingForAnotherRootRequiresTheNewRun() async throws {
+    let entry = Hajime.start(Root())
+    let app = Hajime.start(Root())
+    let first = entry.spawn(Locked(gate: Gate()))
+    await first.definition.gate.release()
+    try await first.ready()
+    let entered = Log()
+    let delivery = Task { @MainActor in
+        entered.entries.append(1)
+        return try await Hajime.ready(
+            entry[ready: Locked.self],
+            app[ready: Session.self],
+            timeout: .seconds(2)
+        )
+    }
+
+    try await until { entered.entries == [1] }
+    let next = entry.spawn(Locked(gate: Gate()))
+    let session = app.spawn(Session())
+    try await session.ready()
+    await next.definition.gate.release()
+    let (run, active) = try await delivery.value
+    #expect(run === next)
+    #expect(active === session)
+    await entry.stop()
+    await app.stop()
+}
+
+@Test @MainActor func groupedWaitReleasesStoppedChildrenWhileAnotherChildIsMissing() async throws {
+    let app = Hajime.start(Root())
+    weak var previous: Execution<Session>?
+    do {
+        let session = app.spawn(Session())
+        try await session.ready()
+        previous = session
+    }
+    let entered = Log()
+    let reader = Task { @MainActor in
+        entered.entries.append(1)
+        return try await Hajime.ready(
+            app[ready: Session.self], app[ready: Workspace.self], timeout: .seconds(2)
+        )
+    }
+    try await until { !entered.entries.isEmpty }
+    await app[current: Session.self]?.stop()
+    #expect(previous == nil)
+    let retry = app.spawn(Session())
+    app.spawn(Workspace(id: 1))
+    let (active, _) = try await reader.value
+    #expect(active === retry)
+    await app.stop()
+}
+
+@Test @MainActor func groupedWaitHandlesSiblingsAndDuplicateLookups() async throws {
+    let app = Hajime.start(Root())
+    let entered = Log()
+    let waiting = Task { @MainActor in
+        entered.entries.append(1)
+        return try await Hajime.ready(
+            app[ready: Session.self], app[ready: Workspace.self], app[ready: Session.self],
+            timeout: .seconds(2)
+        )
+    }
+    try await until { !entered.entries.isEmpty }
+    let session = app.spawn(Session())
+    let workspace = app.spawn(Workspace(id: 1))
+    let (a, b, c) = try await waiting.value
+    #expect(a === session && b === workspace && c === session)
+    let (first, second, again) = try await Hajime.ready(
+        app[ready: Session.self],
+        app[ready: Workspace.self],
+        app[ready: Session.self],
+        timeout: .zero
+    )
+    #expect(first === session && second === workspace && again === session)
+    await app.stop()
+}
+
+@Test @MainActor func cancellingOrExpiringAGroupOnlyRemovesThatReader() async throws {
+    let app = Hajime.start(Root())
+    let entered = Log()
+    func reader() -> Task<(Execution<Session>, Execution<Workspace>), any Error> {
+        Task { @MainActor in
+            entered.entries.append(1)
+            return try await Hajime.ready(
+                app[ready: Session.self], app[ready: Workspace.self], timeout: .seconds(2)
+            )
+        }
+    }
+    let cancelled = reader()
+    let survivor = reader()
+    try await until { entered.entries.count == 2 }
+    cancelled.cancel()
+    await #expect(throws: CancellationReason.reader) { _ = try await cancelled.value }
+    await #expect(throws: Timeout.self) {
+        _ = try await Hajime.ready(
+            app[ready: Session.self], app[ready: Workspace.self], timeout: .milliseconds(5)
+        )
+    }
+    let session = app.spawn(Session())
+    let workspace = app.spawn(Workspace(id: 1))
+    let (a, b) = try await survivor.value
+    #expect(a === session && b === workspace)
+    await app.stop()
+}
+
+@Test @MainActor func timingOutOrCancellingALookupLeavesOtherReadersWaiting() async throws {
+    let app = Hajime.start(Root())
+    let entered = Log()
+    let cancelled = Task {
+        entered.entries.append(1)
+        return try await app[ready: Session.self]
+    }
+    let surviving = Task {
+        entered.entries.append(2)
+        return try await app[ready: Session.self, timeout: .seconds(2)]
+    }
+    try await until { entered.entries.count == 2 }
+    cancelled.cancel()
+    await #expect(throws: CancellationReason.reader) { try await cancelled.value }
+    await #expect(throws: Timeout.self) { _ = try await app[ready: Session.self, timeout: .milliseconds(5)] }
+    let session = app.spawn(Session())
+    #expect(try await surviving.value === session)
     await app.stop()
 }
 
@@ -106,8 +266,12 @@ private struct Failed: Resident {
 
 @Test @MainActor func waiterRechecksAfterReadyNotification() async throws {
     let app = Hajime.start(Root())
-    let request = Task { try await app.ready(Session.self, timeout: .seconds(1)) }
-    await Task.yield()
+    let entered = Log()
+    let request = Task {
+        entered.entries.append(1)
+        return try await app[ready: Session.self, timeout: .seconds(2)]
+    }
+    try await until { !entered.entries.isEmpty }
     let first = app.spawn(Session())
     withObservationTracking {
         _ = first.isReady
@@ -116,8 +280,26 @@ private struct Failed: Resident {
     }
     let current = try await request.value
     #expect(current !== first)
-    #expect(current === app[Session.self])
+    #expect(try await app[ready: Session.self, timeout: .zero] === current)
     await app.stop()
+}
+
+@Test @MainActor func startupCannotWaitForItselfThroughItsParent() async throws {
+    struct Service: Resident {
+        let parent: Execution<Root>
+        var steps: Startup {
+            Step("loop") {
+                _ = try await Hajime.ready(
+                    parent[ready: Session.self], parent[ready: Self.self], timeout: .seconds(2)
+                )
+            }
+        }
+    }
+
+    let root = Hajime.start(Root())
+    let service = root.spawn(Service(parent: root))
+    await #expect(throws: DependencyCycle.self) { try await service.ready() }
+    await root.stop()
 }
 
 @Test @MainActor func ownValueFailsImmediatelyDuringStartup() async throws {
@@ -144,9 +326,9 @@ private struct Failed: Resident {
         }
 
         @MainActor func onStop(_ outcome: Outcome) async {
-            guard case .cancelled(.replaced) = outcome, let next = parent[Self.self] else { return }
+            guard case .cancelled(.replaced) = outcome, let next = parent[current: Self.self] else { return }
             await #expect(throws: DependencyCycle.self) {
-                try await parent.ready(Self.self, timeout: .milliseconds(250))
+                _ = try await parent[ready: Self.self, timeout: .milliseconds(250)]
             }
             await #expect(throws: DependencyCycle.self) {
                 try await next.request(Prompt(), timeout: .milliseconds(250))
@@ -170,7 +352,7 @@ private struct Failed: Resident {
         let parent: Execution<Root>
         func onStop(_ outcome: Outcome) async {
             await #expect(throws: DependencyCycle.self) {
-                try await parent.ready(Self.self, timeout: .milliseconds(250))
+                _ = try await parent[ready: Self.self, timeout: .milliseconds(250)]
             }
         }
     }
@@ -185,14 +367,14 @@ private struct Failed: Resident {
     struct Child: Resident {
         let root: Execution<Root>
         @MainActor func onStop(_ outcome: Outcome) async {
-            guard let next = root[Session.self] else {
+            guard let next = root[current: Session.self] else {
                 Issue.record("Missing replacement")
                 return
             }
             await next.stop()
-            // The stopped replacement is hidden but still waiting for this cleanup.
+            // The stopped replacement is still waiting for this cleanup.
             await #expect(throws: DependencyCycle.self) {
-                try await root.ready(Session.self, timeout: .milliseconds(250))
+                _ = try await root[ready: Session.self, timeout: .milliseconds(250)]
             }
         }
     }
@@ -213,7 +395,7 @@ private struct Failed: Resident {
     let entered = Log()
     let reader = Task {
         entered.entries.append(1)
-        return try await app.ready(Locked.self)
+        return try await app[ready: Locked.self]
     }
     try await until { !entered.entries.isEmpty }
     let stop = Task {
@@ -295,7 +477,7 @@ private struct Failed: Resident {
     func lookup<C: Resident>(_ type: C.Type) -> Task<Void, any Error> {
         Task { @MainActor in
             log.entries.append(1)
-            try await transfer.ready(type, timeout: .seconds(2))
+            _ = try await transfer[ready: type, timeout: .seconds(2)]
         }
     }
     let lookups = [lookup(Workspace.self), lookup(Session.self), lookup(Root.self)]

@@ -32,7 +32,8 @@ private struct Cleanup: Resident {
     }
     let rejected = root.spawn(Session())
     #expect(rejected.isTerminal)
-    #expect(root[Session.self] == nil)
+    #expect(root[current: Session.self] == nil)
+    await #expect(throws: CancellationReason.parentStopped) { _ = try await root[ready: Session.self] }
 }
 
 @Test @MainActor func replacementIsLocalToTheDirectParentAndIgnoresBusinessIDs() async throws {
@@ -42,14 +43,13 @@ private struct Cleanup: Resident {
     let nested = session.spawn(Workspace(id: 1))
     let next = root.spawn(Workspace(id: 2))
 
-    #expect(root[Workspace.self] === next)
-    #expect(root[Session.self] === session)
-    #expect(session[Workspace.self] === nested)
+    #expect(root[current: Workspace.self] === next)
+    #expect(session[current: Workspace.self] === nested)
+    #expect(try await root[ready: Session.self] === session)
     await #expect(throws: CancellationReason.replaced) { try await first.ready() }
-    #expect(try await root.ready(Workspace.self) === next)
-    #expect(try await session.ready(Workspace.self) === nested)
+    #expect(try await root[ready: Workspace.self] === next)
+    #expect(try await session[ready: Workspace.self] === nested)
     #expect(first.isTerminal)
-    #expect(root[Workspace.self] === next)
     await root.stop()
 }
 
@@ -60,12 +60,12 @@ private struct Cleanup: Resident {
     let b = second.spawn(Session())
     try await a.ready()
     try await b.ready()
-    #expect(first[Session.self] === a)
-    #expect(second[Session.self] === b)
+    #expect(first[current: Session.self] === a)
+    #expect(second[current: Session.self] === b)
     await first.stop()
     #expect(a.isTerminal)
     #expect(b.isReady)
-    #expect(second[Session.self] === b)
+    #expect(second[current: Session.self] === b)
     await second.stop()
 }
 
@@ -86,27 +86,60 @@ private struct Cleanup: Resident {
     let log = Log()
     let first = app.spawn(Refresh(attempt: 1, log: log))
     let next = app.spawn(Refresh(attempt: 2, log: log))
-    #expect(app[Refresh.self] === next)
+    #expect(app[current: Refresh.self] === next)
     await #expect(throws: CancellationReason.replaced) { try await first.value }
     #expect(try await next.value == 2)
     #expect(log.entries == [-1, 2, -2])
-    #expect(app[Refresh.self] == nil)
+    #expect(next.isTerminal)
+    #expect(app[current: Refresh.self] == nil)
     await app.stop()
 }
 
-@Test @MainActor func observerSeesReplacementAndCanReplaceAgain() async {
+@Test @MainActor func currentTracksRegistrationReplacementAndStop() async throws {
+    let root = Hajime.start(Root())
+    let log = Log()
+    func observeNextChange() {
+        withObservationTracking {
+            _ = root[current: Workspace.self]
+        } onChange: {
+            MainActor.assumeIsolated {
+                log.entries.append(root[current: Workspace.self]?.definition.id ?? 0)
+            }
+        }
+    }
+
+    #expect(root[current: Workspace.self] == nil)
+    observeNextChange()
+    let first = root.spawn(Workspace(id: 1))
+    #expect(root[current: Workspace.self] === first)
+    observeNextChange()
+    let second = root.spawn(Workspace(id: 2))
+    #expect(root[current: Workspace.self] === second)
+    #expect(!second.isReady)
+    try await second.ready()
+    observeNextChange()
+    await second.stop()
+    #expect(root[current: Workspace.self] == nil)
+    #expect(log.entries == [1, 2, 0])
+    await root.stop()
+}
+
+@Test @MainActor func observerSeesReplacementAndCanReplaceAgain() async throws {
     let app = Hajime.start(Root())
     let original = app.spawn(Session())
     withObservationTracking {
         _ = original.state
     } onChange: {
         MainActor.assumeIsolated {
-            #expect(app[Session.self] !== original)
+            #expect(original.outcome != nil)
+            #expect(app[current: Session.self] !== original)
             app.spawn(Session())
         }
     }
     let between = app.spawn(Session())
-    #expect(app[Session.self] !== between)
+    await #expect(throws: CancellationReason.replaced) { try await between.ready() }
+    let latest = try await app[ready: Session.self, timeout: .seconds(2)]
+    #expect(latest !== between && latest !== original)
     await app.stop()
     #expect(between.isTerminal)
     #expect(original.isTerminal)
@@ -156,7 +189,7 @@ actor Gate {
     let first = app.spawn(instance)
     try await first.ready()
     let current = app.spawn(instance)
-    #expect(app[Service.self] === current)
+    #expect(app[current: Service.self] === current)
     #expect(current !== first)
     await #expect(throws: CancellationReason.replaced) { try await first.ready() }
     try await current.ready()

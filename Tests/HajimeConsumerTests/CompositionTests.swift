@@ -23,7 +23,7 @@ private extension Cycle {
     }
     let app = Hajime.start(Launch())
     try await app.ready()
-    let session = try #require(app[Session.self])
+    let session = try await app[ready: Session.self, timeout: .seconds(2)]
     let child = try await app.spawn(Identify()).value
     #expect(child !== session)
     #expect(child.isTerminal)

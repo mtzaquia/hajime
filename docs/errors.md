@@ -9,6 +9,12 @@ cancellation. Use `catch let cause as CancellationReason` to distinguish
 `.reader`, `.explicit`, `.replaced` and `.parentStopped`. A cancelled reader leaves
 other readers and the execution alone. Cancelling a task awaiting `request` withdraws the interaction.
 
+`try await app[ready: Session.self]` waits across failed and stopped children. It
+throws `.reader` when the caller cancels and `.parentStopped` when `app` closes.
+Use `session.ready()` to handle a specific startup error. A grouped
+`Hajime.ready` wait ends if any selected parent closes. Its timeout covers
+every dependency and replacement.
+
 A readiness `Timeout` ends that wait. A timeout on `request` cancels the pending work
 and joins its cleanup. `RequestError.unhandled` means no handler was registered.
 `RequestError.abandoned` means the handler released its last unanswered reply.

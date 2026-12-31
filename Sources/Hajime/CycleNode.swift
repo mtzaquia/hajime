@@ -63,7 +63,6 @@ enum Phase {
     var draining = false
     let waiters = Waiters()
     let progress = ProgressFeed()
-    var failures: [ObjectIdentifier: any Error] = [:]
     var publishState: ((Phase) -> Void)?
     nonisolated let timing: Timing
     nonisolated var id: UUID { timing.info.id }
@@ -74,7 +73,7 @@ enum Phase {
 
     // Retain stopping children for teardown. Only the newest registration
     // of each type participates in lookup.
-    private var currentChildren: [ObjectIdentifier: Child] = [:]
+    private(set) var currentChildren: [ObjectIdentifier: Child] = [:]
     private(set) var children: [Child] = []
     private let membership = Revision()
     private let status = Revision()
@@ -148,14 +147,6 @@ enum Phase {
         return child
     }
 
-    func waitForChild(_ type: ObjectIdentifier, until deadline: Waiters.Deadline?) async throws {
-        // A stopping child is hidden from lookup but still joins its
-        // predecessors. Check the same dependencies as for a live child.
-        if predecessorContainsCaller { throw DependencyCycle() }
-        if let prior = currentChildren[type]?.node, prior.closed { try prior.checkWait() }
-        try await waiters.wait(type, until: deadline)
-    }
-
     func install(_ child: CycleNode, handle: any Sendable) {
         guard !closed else {
             child.cleanup = nil
@@ -167,7 +158,6 @@ enum Phase {
         children.append(entry)
         var pending: [CycleNode] = []
         let type = child.definitionType
-        failures[type] = nil
         let previous = currentChildren.updateValue(entry, forKey: type)?.node
         if let previous {
             child.timing.info.log(.replacing(previous.id))
@@ -305,15 +295,6 @@ enum Phase {
 
     private func notifyStop() {
         waiters.wakeOnStop(resident: resident)
-        if resident, case .stopping(let outcome) = phase, let parent,
-            !parent.closed, parent.currentChildren[definitionType]?.node === self
-        {
-            if case .failed(let failure) = outcome {
-                parent.failures[definitionType] = failure.error
-            }
-            parent.waiters.wake(definitionType, error: outcome.error)
-        }
-
         suspension?.answers.withdraw()
         suspension = nil
         events.removeAll()
@@ -321,6 +302,9 @@ enum Phase {
         drainInbox()
         for job in jobs.values { job.cancel() }
         status.publish()
-        parent?.membership.publish()
+        // Replacement publishes the new registration in install.
+        if let parent, parent.currentChildren[definitionType]?.node === self {
+            parent.membership.publish()
+        }
     }
 }

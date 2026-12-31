@@ -40,7 +40,8 @@ withdraws the pending interaction. Cancelling a task awaiting a child's
 Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
 Pin [Hajime 2.0.0-beta.13](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.13)
-in your Swift package dependencies.
+in your Swift package dependencies. The labelled subscripts and `Hajime.ready`
+are unreleased. For the pinned package, use its [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md).
 
 ```swift
 .package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.13")
@@ -115,6 +116,14 @@ Keep the root at the application or scene boundary. `start` and `spawn` return
 after registration. Use `ready()` for required startup work and `value` for a
 finite result after cleanup. From another actor, `await app.spawn(…)` waits
 for the main-actor hop.
+
+[Choose the right wait](docs/bootstrap.md#choose-the-right-wait) for your caller.
+
+- `app[current: Session.self]` reads the active child immediately, even during startup.
+- `try await session.ready()` waits for that attempt and reports its failure.
+- `try await app[ready: Session.self]` waits for a ready resident across retries and replacements.
+- `try await Hajime.ready(app[ready: Session.self], entry[ready: Run.self])` waits for
+  [both residents to be ready together](docs/bootstrap.md#wait-for-two-residents).
 
 **One parent owns one active child per concrete type.** Spawning another
 `Transfer` under this session replaces the first, even with a different

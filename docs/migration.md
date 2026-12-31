@@ -36,15 +36,21 @@ concrete type. Spawning the next session replaces the previous one.
 ```swift
 @MainActor
 func switchUser(_ user: String, in app: Execution<Application>) async throws {
-    app.spawn(Session(user: user))
-    try await app.ready(Session.self)
+    let session = app.spawn(Session(user: user))
+    try await session.ready()
 }
 ```
 
-- To preserve `waitUntilReady()` across restarts, wait on the parent with
-  `app.ready(Session.self)`. It can wait before creation and follows replacements.
+- To observe the active child from a view, read `app[current: Session.self]`.
+  It includes initializing children and returns `nil` when the child stops.
+- For work that can survive a restart, replace `waitUntilReady()` with
+  `let session = try await app[ready: Session.self]`. It waits through absence, failure,
+  explicit child stops and replacement until a direct child becomes ready.
+  Your app decides when to retry.
 - To wait for one attempt, keep the handle from `spawn` and call `session.ready()`.
   Replacement ends that wait with `CancellationReason.replaced`.
+- When routing needs several ready residents, [wait for them together](bootstrap.md#wait-for-two-residents)
+  with `try await Hajime.ready(app[ready: Session.self], entry[ready: Run.self])`.
 - For independent sessions, such as separate windows, give each its own
   [parent or root](ownership.md#replace-a-child).
 

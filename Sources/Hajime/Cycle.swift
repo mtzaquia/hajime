@@ -85,7 +85,7 @@ public enum Hajime {
 
     /// Register a resident, replacing any direct child of the same type.
     ///
-    /// Lookup returns the new execution immediately. Its startup waits for
+    /// Returns the new execution immediately. Its startup waits for
     /// predecessor cleanup. Call `ready()` on the handle to wait for startup.
     @discardableResult
     public func spawn<C: Resident>(_ definition: C, instrumentation: Instrumentation? = nil) -> Execution<C> {
@@ -109,7 +109,7 @@ public enum Hajime {
     /// Register a fresh split ephemeral at its suspension point, skipping preparation.
     ///
     /// This replaces any direct child of the same type and starts without an
-    /// answer. Use the subscript to find a live child and `send` to deliver a callback.
+    /// answer. Keep the returned handle to send a callback to this attempt.
     @discardableResult
     public func spawn<C: Ephemeral, T, E>(
         _ definition: C, from position: StartPosition, instrumentation: Instrumentation? = nil
@@ -141,9 +141,13 @@ public enum Hajime {
         return handle
     }
 
-    /// The active direct child of this type, including during initialization.
-    /// Returns `nil` when the child is absent or has begun stopping.
-    public subscript<C: Cycle>(_ type: C.Type) -> Execution<C>? {
+    /// The active direct child of this type, including during startup.
+    ///
+    /// This observable lookup returns `nil` while the child is absent or stopping.
+    /// Read it again to see a replacement. A captured handle always identifies
+    /// the same attempt. Use `try await parent[ready: Child.self]` to wait for
+    /// a ready resident.
+    public subscript<C: Cycle>(current type: C.Type) -> Execution<C>? {
         node.active(ObjectIdentifier(type))?.handle as? Execution<C>
     }
 

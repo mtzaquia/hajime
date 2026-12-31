@@ -119,7 +119,7 @@ private struct Listener: Resident {
     #expect(log.entries.isEmpty)
     app.send(3)
     await gate.release()
-    try await app.ready(Listener.self)
+    _ = try await app[ready: Listener.self]
     #expect(log.entries == [1, 2, 3])
     await app.stop()
 }
@@ -198,7 +198,7 @@ private struct Listener: Resident {
     app.spawn(listener.definition)
     #expect(store.events.last == 4)
     await gate.release()
-    try await app.ready(Listener.self)
+    _ = try await app[ready: Listener.self]
     #expect(log.entries.isEmpty)
     await app.stop()
 }
