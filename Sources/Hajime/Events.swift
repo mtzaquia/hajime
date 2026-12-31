@@ -65,7 +65,7 @@ public struct EventHandlers<C: Cycle>: Sendable {
     }
 }
 
-extension Execution {
+extension Execution where Definition: Cycle {
     /// Offer an event to matching ``Awaiting`` declarations in this subtree first.
     /// A match reserves the answer synchronously. An initializing entry point holds
     /// unclaimed events for ordinary handlers until ready. A new matcher sees
@@ -77,14 +77,14 @@ extension Execution {
 
     func configure() {
         node.requests = definition.requests.entries.mapValues { handler in
-            { [self] pending in try await handler(self, pending) }
+            { [self] input, reply in try await handler(self, input, reply) }
         }
         node.events = definition.events.entries.mapValues { handler in
             { [self] event, rest in
                 let response = handler(event)
                 node.timing.info.log(.routed(passes: response.passes))
                 guard let work = response.work else { return response.passes }
-                node.launch {
+                node.work.launch {
                     do { try await ExecutionOwner(self.node.id).run { try await work(self) } } catch {
                         if !CancellationReason.isCancellation(error) {
                             Logger(subsystem: "eu.lelfe.hajime", category: "events")

@@ -45,31 +45,10 @@ final class Budget: Sendable {
 }
 
 extension CycleNode {
-    /// All unstructured tasks belong to the node. Join takes a stable snapshot
-    /// once registration closes, including work released from startup.
-    @discardableResult
-    func launch(
-        priority: TaskPriority? = nil,
-        _ body: @escaping @MainActor @Sendable () async -> Void
-    ) -> Task<Void, Never>? {
-        guard !closed else { return nil }
-        let token = UUID()
-        let prior = predecessor
-        let task = Task(priority: priority) {
-            defer { jobs[token] = nil }
-            await prior?.value
-            guard !closed, !Task.isCancelled else { return }
-            predecessor = nil
-            await body()
-        }
-        jobs[token] = Job(task: task, withdraw: nil)
-        return task
-    }
-
     func start(_ instructions: [Instruction], owner: any Sendable, from position: StartPosition? = nil) {
         executionSpan = timing.begin(resident ? .startup : .execution)
         progress.discover(instructions)
-        launch {
+        work.launch {
             do {
                 let work: [Instruction]
                 if case .awaiting = position {
@@ -208,7 +187,7 @@ extension CycleNode {
         let channel = duration > .zero ? AsyncStream<Result<Void, any Error>>.makeStream() : nil
         let span = channel == nil ? nil : timing.begin(.readinessBudget)
         let budget = Budget(duration)
-        let driver = launch(priority: nodes.minimumPriority) {
+        let driver = work.launch(priority: nodes.minimumPriority) {
             let result: Result<Void, any Error>
             do {
                 _ = try await self.execute(nodes, owner: owner, budget: budget)

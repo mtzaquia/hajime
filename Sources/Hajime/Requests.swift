@@ -21,6 +21,7 @@
 //
 
 import Foundation
+import Observation
 import os
 
 /// An application capability with a single typed answer.
@@ -28,144 +29,138 @@ public protocol Request: Sendable {
     associatedtype Answer: Sendable = Void
 }
 
-/// No handler was registered, or a handler released its last responder without answering.
+/// No handler was registered, or a handler released its last reply without answering.
 public enum RequestError: Error, Equatable { case unhandled, abandoned }
-
-/// A registered handler receives the request input and answers with its declared type.
-public typealias PendingRequest<Input: Request> = RequestResponder<Input, Input.Answer>
-
-/// A single-use responder that can escape to an SDK callback.
-/// Caller-handled requests have no input and infer the answer from the call site.
-public final class RequestResponder<Input: Sendable, Answer: Sendable>: Sendable {
-    private let source: Input
-    private let context: RequestContext<Answer>
-
-    fileprivate init(_ input: Input, _ context: RequestContext<Answer>) {
-        self.source = input
-        self.context = context
-    }
-
-    deinit { context.answers.reserve(.failure(RequestError.abandoned)) }
-
-    /// Reserve a result from any executor. Returns false for duplicate or withdrawn requests.
-    @discardableResult public func finish(with result: Result<Answer, any Error>) -> Bool {
-        context.answers.reserve(result)
-    }
-
-    /// Reserve a successful void answer. The handler must still return successfully.
-    @discardableResult public func finish() -> Bool where Answer == Void {
-        finish(with: .success(()))
-    }
-
-    /// Register one cleanup during initiation. The caller waits for it on every outcome.
-    /// On cancellation it can run concurrently with the rest of the handler.
-    public func onStop(_ cleanup: @escaping @isolated(any) @Sendable (Outcome) async -> Void) {
-        context.register { await cleanup($0) }
-    }
-}
-
-extension RequestResponder where Input: Request, Answer == Input.Answer {
-    /// The value supplied by the requesting operation.
-    public var input: Input { source }
-}
 
 /// Nearest registration wins, even during startup.
 public struct RequestHandlers<C: Cycle>: Sendable {
-    var entries: [ObjectIdentifier: @Sendable (Execution<C>, any Sendable) async throws -> Void] = [:]
+    var entries: [ObjectIdentifier: @Sendable (Execution<C>, any Sendable, any Sendable) async throws -> Void] = [:]
 
-    /// Start a chain. Resolve each request at its nearest registered provider.
+    /// Register a handler receiving the reply alone.
     public static func handle<R: Request>(
         _ type: R.Type,
-        _ body: @escaping @isolated(any) @Sendable (Execution<C>, PendingRequest<R>) async throws -> Void
+        _ body: @escaping @isolated(any) @Sendable (Reply<R.Answer>) async throws -> Void
     ) -> Self { Self().handle(type, body) }
 
-    /// Start a chain. Resolve each request at its nearest registered provider.
+    /// Register a handler receiving the input and reply.
     public static func handle<R: Request>(
-        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (PendingRequest<R>) async throws -> Void
+        _ type: R.Type,
+        _ body: @escaping @isolated(any) @Sendable (R, Reply<R.Answer>) async throws -> Void
     ) -> Self { Self().handle(type, body) }
 
-    /// Append a distinct request type. A second registration of the same type is invalid.
-    public func handle<R: Request>(
-        _ type: R.Type, _ body: @escaping @isolated(any) @Sendable (PendingRequest<R>) async throws -> Void
-    ) -> Self { handle(type) { _, request in try await body(request) } }
+    /// Register a handler receiving the provider's execution, input and reply.
+    public static func handle<R: Request>(
+        _ type: R.Type,
+        _ body: @escaping @isolated(any) @Sendable (Execution<C>, R, Reply<R.Answer>) async throws -> Void
+    ) -> Self { Self().handle(type, body) }
 
-    /// Append a distinct request type. A second registration of the same type is invalid.
+    /// Register a handler receiving the reply alone.
     public func handle<R: Request>(
         _ type: R.Type,
-        _ body: @escaping @isolated(any) @Sendable (Execution<C>, PendingRequest<R>) async throws -> Void
+        _ body: @escaping @isolated(any) @Sendable (Reply<R.Answer>) async throws -> Void
+    ) -> Self { handle(type) { _, _, reply in try await body(reply) } }
+
+    /// Register a handler receiving the input and reply.
+    public func handle<R: Request>(
+        _ type: R.Type,
+        _ body: @escaping @isolated(any) @Sendable (R, Reply<R.Answer>) async throws -> Void
+    ) -> Self { handle(type) { _, input, reply in try await body(input, reply) } }
+
+    /// Register a handler receiving the provider's execution, input and reply.
+    public func handle<R: Request>(
+        _ type: R.Type,
+        _ body: @escaping @isolated(any) @Sendable (Execution<C>, R, Reply<R.Answer>) async throws -> Void
     ) -> Self {
         var copy = self
         let key = ObjectIdentifier(type)
         precondition(entries[key] == nil, "Duplicate request registration")
-        copy.entries[key] = { owner, pending in try await body(owner, pending as! PendingRequest<R>) }
+        copy.entries[key] = { owner, input, reply in
+            try await body(owner, input as! R, reply as! Reply<R.Answer>)
+        }
         return copy
     }
 }
 
-private final class RequestContext<Answer: Sendable>: Sendable {
+@MainActor @Observable final class Interaction<Answer: Sendable>: ExecutionStorage {
+    typealias Definition = Result<Answer, any Error>
     let answers: AnswerChannel<Answer>
-    typealias Cleanup = @Sendable (Outcome) async -> Void
     let owner: ExecutionOwner
+    let work: WorkLifetime
+    private(set) var outcome: Outcome?
+    private(set) var isTerminal = false
 
-    init(owner: ExecutionOwner, answers: AnswerChannel<Answer>) {
+    init(owner: ExecutionOwner, answers: AnswerChannel<Answer>, work: WorkLifetime) {
         self.owner = owner
         self.answers = answers
+        self.work = work
     }
 
-    private struct State {
-        var closed: Outcome?
-        var lateCleanup: Task<Void, Never>?
-        var cleanup: Cleanup?
-        var installed = false
-    }
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    func release() { answers.reserve(.failure(RequestError.abandoned)) }
 
-    func register(_ cleanup: @escaping Cleanup) {
-        let late: Outcome? = state.withLock {
-            precondition(!$0.installed, "Only one request cleanup is allowed")
-            $0.installed = true
-            if $0.closed == nil { $0.cleanup = cleanup }
-            return $0.closed
+    func stop() async {
+        answers.withdraw(CancellationReason.explicit)
+        if !owner.containsCaller { await work.completion?.value }
+    }
+
+    // Setup can still be presenting a sheet when cancellation arrives. The
+    // second side to arrive runs cleanup, always outside the lock.
+    private enum Hook {
+        case open
+        case registered(WorkLifetime.Cleanup)
+        case stopping(Outcome)
+        case consumed(Task<Void, Never>?)
+    }
+    private nonisolated let hook = OSAllocatedUnfairLock(initialState: Hook.open)
+
+    nonisolated func register(_ cleanup: @escaping WorkLifetime.Cleanup) {
+        let late: Outcome? = hook.withLock { state in
+            switch state {
+            case .open:
+                state = .registered(cleanup)
+                return nil
+            case .stopping(let outcome):
+                state = .consumed(nil)
+                return outcome
+            default: preconditionFailure("Only one reply cleanup is allowed")
+            }
         }
-        // Cancellation may interrupt presentation before the handler has
-        // registered its cleanup. Start it promptly, then join after initiation.
         if let late {
             let task = Task { [owner] in await owner.run { await cleanup(late) } }
-            state.withLock { $0.lateCleanup = task }
+            hook.withLock { $0 = .consumed(task) }
         }
     }
 
-    private var lateCleanup: Task<Void, Never>? { state.withLock { $0.lateCleanup } }
-
-    private func takeCleanup(_ outcome: Outcome) -> Cleanup? {
-        state.withLock { current in
-            current.closed = outcome
-            let cleanup = current.cleanup
-            current.cleanup = nil
-            return cleanup
+    private func stop(with outcome: Outcome) async {
+        self.outcome = outcome
+        let cleanup: WorkLifetime.Cleanup? = hook.withLock { state in
+            if case .registered(let cleanup) = state {
+                state = .consumed(nil)
+                return cleanup
+            }
+            state = .stopping(outcome)
+            return nil
         }
+        if let cleanup { await owner.run { await cleanup(outcome) } }
+        await work.join()
+        // Joining setup guarantees that any late registration has returned.
+        if case .consumed(let task) = hook.withLock({ $0 }) { await task?.value }
+        isTerminal = true
     }
 
-    @MainActor private var started = false
-
-    @MainActor func run<Input: Sendable>(
-        _ input: Input,
-        handler: @escaping @isolated(any) @Sendable (RequestResponder<Input, Answer>) async throws -> Void,
-        after predecessor: Task<Void, Never>?, deadline: ContinuousClock.Instant?,
-        deliver: (Result<Answer, any Error>) -> Void
+    func run(
+        _ handler: @escaping @Sendable (Interaction<Answer>) async throws -> Void,
+        deadline: ContinuousClock.Instant?, deliver: (Result<Answer, any Error>) -> Void
     ) async {
-        let initiation = Task { [self] in
-            await predecessor?.value
+        work.launch { [self] in
             guard answers.isOpen else { return }
             if let deadline, deadline <= .now {
                 answers.withdraw(Timeout())
                 return
             }
-            started = true
             do {
                 try await owner.run { [self] in
                     guard answers.isOpen else { return }
-                    try await handler(RequestResponder(input, self))
+                    try await handler(self)
                 }
                 answers.prepared()
             } catch {
@@ -180,114 +175,93 @@ private final class RequestContext<Answer: Sendable>: Sendable {
         }
         let reply = await answers.result()
         timer?.cancel()
-        if !started {
-            // No provider to clean up. Release this caller now, but keep the
-            // predecessor in the chain for the next replacement and owner stop.
-            deliver(reply)
-            await initiation.value
-            return
-        }
-
         let outcome: Outcome
         switch reply {
         case .success: outcome = .finished
         case .failure(let error):
-            initiation.cancel()
+            work.cancel()
             outcome = Outcome(failure: error)
         }
-        // Dismissal can be what lets initiation return. Join both paths,
-        // including a hook installed while initiation was being cancelled.
-        if let cleanup = takeCleanup(outcome) {
-            await owner.run { await cleanup(outcome) }
-        }
-        await initiation.value
-        await lateCleanup?.value
-        deliver(reply)
+
+        // If still queued, release this caller immediately. Its lifetime still
+        // joins the predecessor for the next replacement and parent shutdown.
+        let started = work.started
+        if !started { deliver(reply) }
+        await stop(with: outcome)
+        if started { deliver(reply) }
     }
 }
 
 extension CycleNode {
-    typealias Handler = @Sendable (any Sendable) async throws -> Void
+    typealias Handler = @Sendable (any Sendable, any Sendable) async throws -> Void
     func handler(_ key: ObjectIdentifier) -> Handler? {
         requests[key] ?? parent?.handler(key)
     }
-
-    // The job starts immediately so it can observe withdrawal during the wait.
-    // Only the provider waits for predecessor cleanup before starting.
-    fileprivate func launchRequest(
-        key: AnyHashable?, withdraw: @escaping @Sendable (any Error) -> Void,
-        run: @escaping @MainActor (ExecutionOwner, Task<Void, Never>?) async -> Void
-    ) throws {
-        guard !closed else { throw phase.outcome?.error ?? CancellationReason.parentStopped }
-        if Task.isCancelled { throw CancellationReason.reader }
-
-        // A slot survives rapid replacements. Each invocation gets its own job.
-        let previous = key.flatMap { keyedRequests[$0] }
-        let slot = key.map { _ in previous?.slot ?? UUID() }
-        let owner = try ExecutionOwner.request(on: id, slot: slot)
-        let prior = previous.flatMap { jobs[$0.job] }
-        let predecessor = prior?.task ?? self.predecessor
-        let token = UUID()
-        let task = Task {
-            await run(owner, predecessor)
-            jobs[token] = nil
-            if let key, keyedRequests[key]?.job == token { keyedRequests[key] = nil }
-        }
-        jobs[token] = Job(task: task, withdraw: withdraw)
-        if let key, let slot { keyedRequests[key] = (slot, token) }
-        prior?.withdraw?(CancellationReason.replaced)
-    }
 }
 
-extension Execution {
+extension Execution where Definition: Cycle {
     /// Ask the nearest registered handler on this execution or an ancestor.
-    /// Cancelling the caller withdraws this request and joins its cleanup.
+    /// Cancelling the caller withdraws the interaction and joins cleanup.
     public func request<R: Request>(_ input: R, timeout: Duration? = nil) async throws -> R.Answer {
         guard !node.closed else { throw CancellationReason.parentStopped }
         guard let handler = node.handler(ObjectIdentifier(R.self)) else { throw RequestError.unhandled }
-        return try await performRequest(input, name: String(describing: R.self), key: nil, timeout: timeout) {
-            try await handler($0)
+        return try await interact(name: String(describing: R.self), key: nil, timeout: timeout) { context in
+            try await handler(input, Reply(context))
         }
     }
 
-    /// Handle one callback locally. Capture any inputs and return the SDK's answer.
-    ///
-    /// Swift can infer the answer from a single callback. For a handler with
-    /// several statements, specify the result type on the receiving variable.
-    ///
-    /// Calls are independent by default. A matching key on this execution withdraws
-    /// the previous request even if the answer types differ. The new handler waits
-    /// for the previous handler and cleanup. Timeout includes that wait.
-    ///
-    /// The first withdrawal the request accepts wins. Caller cancellation reports
-    /// `.reader` once accepted, even if the owner subsequently stops. Register
-    /// `pending.onStop` during initiation to finish cleanup before this call returns.
-    public func request<Answer: Sendable>(
+    /// Run local work until it returns or the caller or cycle cancels it.
+    /// Both forms of `perform` share keys on this execution, across answer types.
+    /// A replacement waits for cleanup. The timeout includes time spent in the queue.
+    public func perform<Answer: Sendable>(
         key: (any Hashable & Sendable)? = nil, timeout: Duration? = nil,
-        _ handler: @escaping @isolated(any) @Sendable (RequestResponder<Void, Answer>) async throws -> Void
+        _ operation: @escaping @isolated(any) @Sendable () async throws -> Answer
     ) async throws -> Answer {
-        try await performRequest((), name: "Callback", key: key, timeout: timeout, handler: handler)
+        try await interact(name: "Operation", key: key, timeout: timeout) { context in
+            let answer = try await operation()
+            context.answers.reserve(.success(answer))
+        }
     }
 
-    /// Handle a callback with no return value. Call `pending.finish()` on success.
-    /// Keyed replacement and cleanup follow the same rules as for a typed answer.
-    public func request(
+    /// Start a callback and await its reply. Retain the execution until the SDK
+    /// answers. Register cleanup with `onStop` before returning from setup.
+    ///
+    /// The same key replaces either form of `perform`. The first accepted
+    /// withdrawal wins. The caller waits for setup and cleanup to return.
+    public func perform<Answer: Sendable>(
         key: (any Hashable & Sendable)? = nil, timeout: Duration? = nil,
-        _ handler: @escaping @isolated(any) @Sendable (RequestResponder<Void, Void>) async throws -> Void
-    ) async throws {
-        try await performRequest((), name: "Callback", key: key, timeout: timeout, handler: handler)
+        _ handler: @escaping @isolated(any) @Sendable (Reply<Answer>) async throws -> Void
+    ) async throws -> Answer {
+        try await callback(key: key, timeout: timeout, handler: handler)
     }
 
-    private func performRequest<Input: Sendable, Answer: Sendable>(
-        _ input: Input, name: String, key: (any Hashable & Sendable)?, timeout: Duration?,
-        handler: @escaping @isolated(any) @Sendable (RequestResponder<Input, Answer>) async throws -> Void
+    /// Perform a callback with no result. Call `finish()` to signal success.
+    public func perform(
+        key: (any Hashable & Sendable)? = nil, timeout: Duration? = nil,
+        _ handler: @escaping @isolated(any) @Sendable (Reply<Void>) async throws -> Void
+    ) async throws {
+        try await callback(key: key, timeout: timeout, handler: handler)
+    }
+
+    private func callback<Answer: Sendable>(
+        key: (any Hashable & Sendable)?, timeout: Duration?,
+        handler: @escaping @isolated(any) @Sendable (Reply<Answer>) async throws -> Void
+    ) async throws -> Answer {
+        try await interact(name: "Callback", key: key, timeout: timeout) { context in
+            try await handler(Reply(context))
+        }
+    }
+
+    private func interact<Answer: Sendable>(
+        name: String, key: (any Hashable & Sendable)?, timeout: Duration?,
+        handler: @escaping @Sendable (Interaction<Answer>) async throws -> Void
     ) async throws -> Answer {
         guard !node.closed else { throw CancellationReason.parentStopped }
         if Task.isCancelled { throw CancellationReason.reader }
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
         let span = node.timing.begin(.request(name: name))
         let answers = AnswerChannel<Answer>()
-        let requestKey = key.map { AnyHashable($0) }
+        let operationKey = key.map { AnyHashable($0) }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let deliver: @MainActor (Result<Answer, any Error>) -> Void = { reply in
@@ -299,9 +273,9 @@ extension Execution {
                 }
                 do {
                     if let deadline, deadline <= .now { throw Timeout() }
-                    try node.launchRequest(key: requestKey, withdraw: { answers.withdraw($0) }) { owner, previous in
-                        let context = RequestContext<Answer>(owner: owner, answers: answers)
-                        await context.run(input, handler: handler, after: previous, deadline: deadline, deliver: deliver)
+                    try node.launchInteraction(key: operationKey, withdraw: { answers.withdraw($0) }) { owner, work in
+                        let context = Interaction(owner: owner, answers: answers, work: work)
+                        await context.run(handler, deadline: deadline, deliver: deliver)
                     }
                 } catch {
                     deliver(.failure(error))

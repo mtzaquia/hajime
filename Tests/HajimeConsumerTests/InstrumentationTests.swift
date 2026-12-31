@@ -175,9 +175,10 @@ private struct Pipeline: Resident {
         guard case .request(let name) = measurement.scope else { return }
         names.withLock { $0.append(name) }
     })
-    let answer: Int = try await app.request(key: "private") { $0.finish(with: .success(1)) }
+    let answer: Int = try await app.perform(key: "private") { $0.finish(with: .success(1)) }
     #expect(answer == 1)
-    try await app.request { $0.finish() }
-    #expect(names.withLock { $0 } == ["Callback", "Callback"])
+    try await app.perform { $0.finish() }
+    try await app.perform(key: "private") { await Task.yield() }
+    #expect(names.withLock { $0 } == ["Callback", "Callback", "Operation"])
     await app.stop()
 }

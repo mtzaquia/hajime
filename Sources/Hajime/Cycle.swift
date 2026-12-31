@@ -45,26 +45,26 @@ public enum Hajime {
     }
 }
 
-/// One execution of a definition. Keep the root alive until shutdown.
-@MainActor public final class Execution<Definition: Cycle>: Observable {
-    /// The definition installed at registration. Its business identity must stay stable.
-    public nonisolated let definition: Definition
-    let node: CycleNode
-    /// Timing identity shared with this execution's measurements.
-    public nonisolated var info: ExecutionInfo { node.timing.info }
-    private let root: Bool
-    private let updates: Updates<Definition.State>
-    private let map: (Phase) -> Definition.State
+/// A stored callback execution. Retain the reply until the SDK answers.
+public typealias Reply<Answer: Sendable> = Execution<Result<Answer, any Error>>
 
-    /// The observable state of this individual execution.
-    public var state: Definition.State { map(node.observedPhase) }
-    /// The current state followed by every subsequent transition through teardown.
-    public var stateUpdates: AsyncStream<Definition.State> { updates.stream(replaying: [state]) }
+@MainActor protocol ExecutionStorage<Definition>: Sendable {
+    associatedtype Definition: Sendable
+    var outcome: Outcome? { get }
+    var isTerminal: Bool { get }
+    func stop() async
+    func release()
+}
 
-    init(
-        _ definition: Definition, node: CycleNode, root: Bool = false,
-        updates: Updates<Definition.State> = Updates(), map: @escaping (Phase) -> Definition.State
-    ) {
+@MainActor private final class CycleStorage<C: Cycle>: ExecutionStorage {
+    typealias Definition = C
+    nonisolated let definition: C
+    nonisolated let node: CycleNode
+    let root: Bool
+    let updates: Updates<C.State>
+    let map: (Phase) -> C.State
+
+    init(_ definition: C, node: CycleNode, root: Bool, updates: Updates<C.State>, map: @escaping (Phase) -> C.State) {
         self.definition = definition
         self.node = node
         self.root = root
@@ -76,11 +76,91 @@ public enum Hajime {
         }
     }
 
-    // Swift 6.3 can crash optimizing the isolated generic deinitializer.
-    @_optimize(none)
-    isolated deinit {
+    var outcome: Outcome? { node.observedPhase.outcome }
+    var isTerminal: Bool { node.observedPhase.isTerminal }
+
+    func stop() async {
+        let member = node.containsCaller
+        node.close(.cancelled(.explicit))
+        if !member { await node.teardown?.value }
+    }
+
+    func release() {
         if root { node.close(.cancelled(.explicit)) }
     }
+}
+
+/// A running cycle or a single reply. Keep the root alive until shutdown.
+@MainActor public final class Execution<Definition: Sendable>: Observable {
+    private nonisolated let storage: any ExecutionStorage<Definition>
+
+    init(
+        _ definition: Definition, node: CycleNode, root: Bool = false,
+        updates: Updates<Definition.State> = Updates(), map: @escaping (Phase) -> Definition.State
+    ) where Definition: Cycle {
+        storage = CycleStorage(definition, node: node, root: root, updates: updates, map: map)
+    }
+
+    nonisolated init<Answer>(_ reply: Interaction<Answer>) where Definition == Result<Answer, any Error> {
+        storage = reply
+    }
+
+    // Only the two constrained initializers above can select a backing type.
+    private nonisolated func reply<Answer>(for _: Answer.Type) -> Interaction<Answer>
+    where Definition == Result<Answer, any Error> {
+        storage as! Interaction<Answer>
+    }
+
+    // Swift 6.3 can crash optimizing the isolated generic deinitializer.
+    @_optimize(none)
+    isolated deinit { storage.release() }
+
+    /// The final outcome, fixed when teardown begins and available through cleanup.
+    /// An early answer is provisional until the handler returns successfully.
+    public var outcome: Outcome? { storage.outcome }
+
+    /// True only after work and cleanup have returned.
+    public var isTerminal: Bool { storage.isTerminal }
+
+    /// Cancel this subtree or reply. Wait for cleanup unless called from inside
+    /// the work being stopped. A scheduled stop takes effect on the main actor.
+    public func stop() async { await storage.stop() }
+
+    /// Reserve an answer from any executor. Duplicate and withdrawn replies return false.
+    @discardableResult
+    public nonisolated func finish<Answer: Sendable>(with result: Result<Answer, any Error>) -> Bool
+    where Definition == Result<Answer, any Error> {
+        reply(for: Answer.self).answers.reserve(result)
+    }
+
+    /// Reserve success for a callback that returns no value.
+    @discardableResult
+    public nonisolated func finish() -> Bool where Definition == Result<Void, any Error> {
+        finish(with: .success(()))
+    }
+
+    /// Register one cleanup during initiation. Cancellation may run it while the
+    /// handler is still active. The caller waits for both to finish.
+    public nonisolated func onStop<Answer: Sendable>(
+        _ cleanup: @escaping @isolated(any) @Sendable (Outcome) async -> Void
+    ) where Definition == Result<Answer, any Error> {
+        reply(for: Answer.self).register { await cleanup($0) }
+    }
+}
+
+extension Execution where Definition: Cycle {
+    private nonisolated var cycle: CycleStorage<Definition> { storage as! CycleStorage<Definition> }
+    nonisolated var node: CycleNode { cycle.node }
+
+    /// The definition installed at registration. Its business identity must stay stable.
+    public nonisolated var definition: Definition { cycle.definition }
+
+    /// Timing identity shared with this execution's measurements.
+    public nonisolated var info: ExecutionInfo { node.timing.info }
+    /// The observable state of this individual execution.
+    public var state: Definition.State { cycle.map(node.observedPhase) }
+    /// The current state followed by every subsequent transition through teardown.
+    public var stateUpdates: AsyncStream<Definition.State> { cycle.updates.stream(replaying: [state]) }
 
     /// Register a new child. A matching swappable predecessor is stopped and joined
     /// before the new work begins. Registration does not wait for readiness.
@@ -108,7 +188,7 @@ public enum Hajime {
         _ definition: C, from position: StartPosition, instrumentation: Instrumentation? = nil
     ) -> Execution<C> where C.Body == StepsBody<C, T, E> {
         if !node.closed, let key = (definition as? any Swappable)?.key,
-            let match = node.children.last(where: { $0.node.key == key })?.handle as? Execution<C> {
+            let match = node.current(key)?.handle as? Execution<C> {
             return match
         }
         return spawnEphemeral(definition, from: position, instrumentation: instrumentation)
@@ -146,24 +226,6 @@ public enum Hajime {
     /// The active direct child matching this business identity.
     public subscript<C: Swappable>(_ type: C.Type, id id: C.ID) -> Execution<C>? {
         node.active(Key(type, id))?.handle as? Execution<C>
-    }
-
-    /// The final outcome, fixed when teardown begins and available through cleanup.
-    ///
-    /// An ephemeral can already have accepted an answer while this is still `nil`.
-    public var outcome: Outcome? { node.observedPhase.outcome }
-    /// True only after work and cleanup have returned. During teardown this
-    /// remains `false` even though ``outcome`` is already available.
-    public var isTerminal: Bool { node.observedPhase.isTerminal }
-
-    /// Cancel this subtree and wait for cleanup unless called from within it.
-    ///
-    /// A stop takes effect when this method runs on the main actor. Scheduling
-    /// it in a new task leaves time for other code to run first.
-    public func stop() async {
-        let member = node.containsCaller
-        node.close(.cancelled(.explicit))
-        if !member { await node.teardown?.value }
     }
 }
 

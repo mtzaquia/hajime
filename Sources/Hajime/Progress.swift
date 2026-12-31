@@ -135,7 +135,7 @@ extension Array where Element == Instruction {
     }
 }
 
-extension Execution {
+extension Execution where Definition: Cycle {
     /// Discovered declarations, including skips. May increase upon resumption.
     public var stepCount: Int { node.progress.stepCount }
 

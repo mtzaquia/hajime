@@ -7,7 +7,7 @@ private struct Missing: Request {}
 private struct Prompt: Request {}
 
 @MainActor private final class UI {
-    var pending: PendingRequest<Prompt>?
+    var pending: Reply<Void>?
     var stopped: Outcome?
 }
 
@@ -79,7 +79,7 @@ private struct Host: Resident {
             Step("request") { app in try await app.request(Prompt(), timeout: .seconds(1)) }
         }
         var requests: Requests {
-            .handle(Prompt.self) { app, pending in
+            .handle(Prompt.self) { app, _, pending in
                 try await app.ready()
                 pending.finish()
             }
@@ -232,7 +232,7 @@ private struct Listener: Resident, Swappable {
         let ui: UI
         let gate: Gate
         var requests: Requests {
-            .handle(Prompt.self) { @MainActor owner, pending in
+            .handle(Prompt.self) { @MainActor owner, _, pending in
                 ui.pending = pending
                 do { try await Task.sleep(for: .seconds(20)) } catch {
                     pending.onStop { @MainActor outcome in
@@ -377,7 +377,7 @@ private struct Listener: Resident, Swappable {
 @Test @MainActor func requestHandlerMayStopItsOwnExecutionFromAnotherStartup() async throws {
     struct Service: Resident {
         var requests: Requests {
-            .handle(Prompt.self) { owner, _ in await owner.stop() }
+            .handle(Prompt.self) { owner, _, _ in await owner.stop() }
         }
     }
     struct Client: Resident {

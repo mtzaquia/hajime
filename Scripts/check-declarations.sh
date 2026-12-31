@@ -67,8 +67,17 @@ check 'Steps<Void, Void>' 'Awaiting { .handled($0) } then: { _ in Step("end") {}
 reject 'Steps<Void>' 'Step("run") {}' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };'
 reject 'Startup' 'Step("run") {}' '@MainActor func read(_ work: Execution<Self>) -> Bool { work.hasAcceptedAnswer };' Resident
 
-# Only registered requests take an input. Local callbacks are typed by their answer.
-check 'Startup' 'Step("ask") { app in try await app.request { pending in pending.finish() } }' '' Resident || { cat "$dir/log"; exit 1; }
+# Cycles own work. Replies expose completion only for the declared answer.
+check 'Startup' 'Step("ask") { app in try await app.perform { reply in reply.finish() } }' '' Resident || { cat "$dir/log"; exit 1; }
+check 'Startup' 'Step("ask") { app in let _: String = try await app.perform { "ok" } }' '' Resident || { cat "$dir/log"; exit 1; }
+check 'Startup' 'Step("ask") { app in try await app.request(Prompt()) }' 'struct Prompt: Request {}; var requests: Requests { .handle(Prompt.self) { input, reply in reply.finish() } };' Resident || { cat "$dir/log"; exit 1; }
+reject 'Startup' 'Step("bad") { app in try await app.request { $0.finish() } }' '' Resident
 reject 'Startup' 'Step("bad") { app in try await app.request(Prompt(), key: "login") { $0.finish() } }' 'struct Prompt: Request {};' Resident
-reject 'Startup' 'Step("bad") { app in try await app.request { pending in _ = pending.input; pending.finish() } }' '' Resident
-reject 'Startup' 'Step("bad") { app in let _: String = try await app.request { $0.finish(with: .success(1)) } }' '' Resident
+reject 'Startup' 'Step("bad") { app in try await app.perform { reply in _ = reply.input; reply.finish() } }' '' Resident
+reject 'Startup' 'Step("bad") { app in let _: String = try await app.perform { $0.finish(with: .success(1)) } }' '' Resident
+reject 'Startup' 'Step("bad") { app in app.finish() }' '' Resident
+reject 'Startup' 'Step("ok") {}' '@MainActor func bad(_ reply: Reply<String>) { reply.finish() };' Resident
+reject 'Startup' 'Step("ok") {}' '@MainActor func bad(_ reply: Reply<Self>) { reply.spawn(Self()) };' Resident
+reject 'Startup' 'Step("ok") {}' '@MainActor func bad(_ reply: Reply<Int>) { reply.send(1) };' Resident
+reject 'Startup' 'Step("ok") {}' '@MainActor func bad(_ reply: Reply<Void>) async throws { try await reply.perform {} };' Resident
+reject 'Startup' 'Step("ok") {}' '@MainActor func bad(_ reply: Reply<Void>) async throws { try await reply.ready() };' Resident
