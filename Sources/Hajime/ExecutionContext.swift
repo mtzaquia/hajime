@@ -160,8 +160,8 @@ extension CycleNode {
         let timing = self.timing
         let occurrence = UUID()
         let progress = self.progress
-        let task = Task(priority: op.priority) {
-            try await execution.run {
+        do {
+            return try await execution.run(priority: op.priority) {
                 for condition in op.conditions {
                     try Task.checkCancellation()
                     guard await condition() else {
@@ -182,16 +182,10 @@ extension CycleNode {
                     return result
                 } catch {
                     budget?.close()
-                    span?.finish(.init(Task.isCancelled ? CancellationError() : error))
-                    throw Task.isCancelled ? CancellationError() : error
+                    let failure = Task.isCancelled ? CancellationError() : error
+                    span?.finish(.init(failure))
+                    throw failure
                 }
-            }
-        }
-        do {
-            return try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
             }
         } catch {
             if CancellationReason.isCancellation(error) {
@@ -211,8 +205,8 @@ extension CycleNode {
     private func background(
         _ nodes: [Instruction], duration: Duration, owner: any Sendable
     ) async throws {
-        let channel = AsyncStream<Result<Void, any Error>>.makeStream()
-        let span = duration > .zero ? timing.begin(.readinessBudget) : nil
+        let channel = duration > .zero ? AsyncStream<Result<Void, any Error>>.makeStream() : nil
+        let span = channel == nil ? nil : timing.begin(.readinessBudget)
         let budget = Budget(duration)
         let driver = launch(priority: nodes.minimumPriority) {
             let result: Result<Void, any Error>
@@ -220,6 +214,7 @@ extension CycleNode {
                 _ = try await self.execute(nodes, owner: owner, budget: budget)
                 result = .success(())
             } catch { result = .failure(error) }
+            guard let channel else { return }
             budget.close()
             if !budget.released { channel.continuation.yield(result) }
             channel.continuation.finish()
@@ -228,7 +223,7 @@ extension CycleNode {
             span?.finish(.cancelled)
             throw CancellationError()
         }
-        guard duration > .zero else { return }
+        guard let channel else { return }
         let timer = Task {
             try await Task.sleep(until: budget.deadline, clock: .continuous)
             if budget.released {

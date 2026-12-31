@@ -125,3 +125,38 @@ private struct Work: Resident, Swappable {
     root = nil
     try await until { child.isTerminal }
 }
+
+@Test(arguments: [TaskPriority.userInitiated, .background])
+@MainActor func cancellationReachesStepsAcrossPriorities(_ priority: TaskPriority) async throws {
+    struct Boot: Resident {
+        let priority: TaskPriority
+        let log: Log
+        let gate: Gate
+
+        var steps: Startup {
+            Step("load", priority: priority) { @MainActor in
+                log.entries.append(1)
+                await gate.wait()
+                #expect(Task.isCancelled)
+                log.entries.append(2)
+            }
+            Step("after") { _ = Issue.record("Startup continued after cancellation") }
+        }
+    }
+
+    let log = Log()
+    let gate = Gate()
+    let app = Hajime.start(Boot(priority: priority, log: log, gate: gate))
+    try await until { log.entries == [1] }
+    let stop = Task { await app.stop() }
+    try await until { app.outcome != nil }
+    #expect(!app.isTerminal)
+    await gate.release()
+    await stop.value
+    #expect(log.entries == [1, 2])
+    var cancelled: [String] = []
+    for await step in app.progress {
+        if case .cancelled = step.phase { cancelled.append(step.name) }
+    }
+    #expect(cancelled == ["load"])
+}

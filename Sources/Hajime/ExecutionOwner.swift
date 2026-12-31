@@ -73,6 +73,19 @@ struct ExecutionOwner: Sendable {
         self.budget = budget
     }
 
+    // Keep the current task when its priority already matches. Otherwise a
+    // structured child inherits cancellation from startup or its parallel branch.
+    func run<T: Sendable>(
+        priority: TaskPriority, _ work: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        if priority == Task.currentPriority { return try await run(work) }
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask(priority: priority) { try await run(work) }
+            // addTask always creates one child, including on a cancelled task.
+            return try await group.next()!
+        }
+    }
+
     func run<T: Sendable>(_ work: @Sendable () async throws -> T) async rethrows -> T {
         let invocation = Invocation(self)
         defer { invocation.active.withLock { $0 = false } }
