@@ -72,25 +72,10 @@ URLs explicitly so they cannot fall through to general navigation.
 
 ## Request an answer
 
-Use `try await session.request(PresentLock())` when a feature needs the
-window to unlock the app. The feature declares what it needs. The window
-registers the implementation and owns the presentation code.
-
-```swift
-struct PresentLock: Request {}
-
-struct Window: Resident {
-    let present: @MainActor @Sendable (@escaping @MainActor () -> Void) -> Void
-    let dismiss: @MainActor @Sendable () async -> Void
-
-    var requests: Requests {
-        .handle(PresentLock.self) { @MainActor pending in
-            pending.onStop { @MainActor _ in await dismiss() }
-            present { pending.finish() }
-        }
-    }
-}
-```
+A request delegates one interaction to a registered provider. For example,
+an access resident can call `try await access.request(Unlock())` while the
+window supplies the presentation code. See [inject native handlers](scenarios.md#inject-native-handlers)
+for both sides of this example.
 
 Hajime checks the requesting execution and then its ancestors, even during
 startup. The nearest registration wins. Concurrent calls of the same type receive
@@ -99,7 +84,7 @@ independent pending requests. A missing handler throws
 
 A handler receives `PendingRequest<Input>`. Read `pending.input` for the
 supplied value. To use the provider's execution too, write
-`.handle(PresentLock.self) { provider, pending in … }`. For a typed result,
+`.handle(Unlock.self) { provider, pending in … }`. For a typed result,
 declare `typealias Answer` on the request and call `pending.finish(with: result)`.
 
 ## Answer and clean up

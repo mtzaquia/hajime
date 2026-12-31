@@ -74,7 +74,7 @@ and whether the work must survive cancellation of the caller.
 | Situation | Use |
 | --- | --- |
 | An SDK already exposes an async function that respects task cancellation | Call it directly in the step. The cycle already owns the step. |
-| A step delegates a capability to its host | Call `try await owner.request(…)`. Register [a handler](events.md#request-an-answer) on the nearest owner that can fulfill it. |
+| A step delegates a capability to its host | Call `try await owner.request(…)`. Register [a handler](events.md#request-an-answer) on the nearest owner that can fulfill it. A native app can [pass handlers to a shared root](scenarios.md#inject-native-handlers). |
 | The feature owns the SDK and its completion | Keep a plain Swift callback or async adapter in the feature. If the host owns presentation, [register a handler](events.md#request-an-answer) there and dismiss in `pending.onStop`. |
 | Several readers need the same result even if one reader cancels | Spawn one ephemeral and share its handle. An ordinary `Steps<Output>` body can return the result directly. |
 | The app receives a return event and must find the matching operation | Declare `Steps<Output, Event>` on an ephemeral. Match in `Awaiting { … } then: { … }`. Forward events with `app.send(event)` and await `work.value`. |

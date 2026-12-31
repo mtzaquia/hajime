@@ -16,10 +16,22 @@ private enum LinkFailure: Error { case stale }
     var navigation: [URL] = []
     var scenes: [String] = []
     var saved: Int?
+
+    var platform: App.Requests {
+        .handle(Unlock.self) { @MainActor pending in
+            self.pending = pending
+            pending.onStop { @MainActor _ in self.pending = nil }
+        }
+        .handle(OpenURL.self) { @MainActor pending in
+            self.opened.append(pending.input.url)
+            pending.finish()
+        }
+    }
 }
 
 private struct App: Resident {
     let host: Host
+    let platform: Requests
     var steps: Startup {
         Step("restore") { @MainActor app in
             let session = app.spawn(Banking(host: host))
@@ -28,16 +40,8 @@ private struct App: Resident {
         }
     }
     var requests: Requests {
-        .handle(Unlock.self) { @MainActor request in
-            host.pending = request
-            request.onStop { @MainActor _ in host.pending = nil }
-        }
-        .handle(RequireAccess.self) { app, request in
+        platform.handle(RequireAccess.self) { app, request in
             try await app.ready(Access.self)
-            request.finish()
-        }
-        .handle(OpenURL.self) { @MainActor request in
-            host.opened.append(request.input.url)
             request.finish()
         }
     }
@@ -112,7 +116,7 @@ private struct Link: Ephemeral {
 @Test @MainActor func bankReturnsAndOrdinaryLinksWaitForAccess() async throws {
     let host = Host()
     host.saved = 1
-    let app = Hajime.start(App(host: host))
+    let app = Hajime.start(App(host: host, platform: host.platform))
     let account = URL(string: "demo://account")!
     let callback = URL(string: "demo://bank/1")!
     app.send(callback)
@@ -139,6 +143,28 @@ private struct Link: Ephemeral {
     #expect(host.linked == [1, 2])
     #expect(host.opened.count == 1)
     await app.stop()
+}
+
+@Test @MainActor func injectedHandlersShareTheRootAndCloserProvidersStillWin() async throws {
+    struct Preview: Resident {
+        var requests: Requests {
+            .handle(OpenURL.self) { pending in pending.finish() }
+        }
+    }
+    let host = Host()
+    let app = Hajime.start(App(host: host, platform: host.platform))
+    let bank = try await app.ready(Banking.self, timeout: .seconds(2))
+    let preview = bank.spawn(Preview())
+    let input = OpenURL(url: URL(string: "https://bank.example/")!)
+    try await preview.request(input)
+    #expect(host.opened.isEmpty)
+    try await bank.request(input)
+    #expect(host.opened == [input.url])
+    try await until { host.pending != nil }
+    let pending = host.pending
+    await app.stop()
+    #expect(host.pending == nil)
+    #expect(pending?.finish() == false)
 }
 
 @Test @MainActor func ssoInterceptsBeforeApplicationReadiness() async throws {

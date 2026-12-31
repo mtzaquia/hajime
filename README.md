@@ -108,12 +108,16 @@ the result and cleanup.
 | In a bank transfer | Use |
 | --- | --- |
 | The feature loads a quote or receives an SDK completion directly | An ordinary Swift call or callback |
-| The feature needs the host to unlock the app and waits for one answer | [`try await session.request(PresentLock())`](docs/events.md#request-an-answer). The nearest registered handler answers. |
+| The feature needs the host to unlock the app and waits for one answer | [`try await access.request(Unlock())`](docs/events.md#request-an-answer). The nearest registered handler answers. |
 | The transfer must keep listening after the screen closes | [`session.spawn(Transfer(id: 42))`](docs/ownership.md). Cancelling a reader leaves the child running. |
 | A return arrives at the app delegate and the app needs to find its recipient | [`app.send(event)`](docs/events.md#send-an-event). The transfer can intercept it. |
 
 **Cancelling the caller withdraws a pending request. Cancelling a reader of
 a child's `value` leaves the child alive.** A session ending stops both.
+
+When shared code owns startup and the native app owns presentation,
+[inject the native handlers](docs/scenarios.md#inject-native-handlers) through
+the root's initializer. The shared root adds its own handlers to that collection.
 
 ## Handle a return URL
 
@@ -121,8 +125,7 @@ Call `app.send(url)` on both cold and warm launches. Use `Steps<Output, URL>`
 and a final `Awaiting { … } then: { … }` to match a return and continue once.
 For a saved operation, `session.spawn(operation, from: .awaiting)` starts a fresh
 execution that skips preparation. Restore once before root readiness. Spawning
-again replaces the wait. The same matcher handles URLs that arrived before
-or after registration, in send order through that root.
+again replaces the wait. The same matcher handles cold and warm returns.
 See the [banking example](docs/scenarios.md#link-an-account).
 
 On `main`, [observe `hasAcceptedAnswer`](docs/scenarios.md#observe-answer-acceptance)

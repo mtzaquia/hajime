@@ -1,19 +1,39 @@
 #!/bin/bash
-# Run after swift test. Verify rejected consumer programs against the built module.
+# Run after swift test. Compile the guides and check invalid consumer declarations.
 set -eu
 dir=$(mktemp -d)
-trap 'rm -f "$dir"/{Probe.swift,log}; rmdir "$dir"' EXIT
-typecheck() {
+trap 'rm -f "$dir"/{Probe.swift,Native.swift,log,SharedBanking.*}; rmdir "$dir"' EXIT
+compile() {
     swiftc -swift-version 6 -target "$(uname -m)-apple-macosx14.0" -module-cache-path "$PWD/.build/ModuleCache" \
-        -I .build/debug -I .build/debug/Modules -typecheck "$dir/Probe.swift" > "$dir/log" 2>&1
+        -I .build/debug -I .build/debug/Modules -I "$dir" "$@"
 }
-# The guide builds on the quick start. Exclude the SwiftPM manifest fragments.
-awk '
-    /^```swift$/ { swift = 1; next }
-    /^```$/ { swift = 0; next }
-    swift && !/^\.package\(/ { print }
+typecheck() {
+    compile -typecheck "$dir/Probe.swift" > "$dir/log" 2>&1
+}
+# Compile the banking declarations in their own module. The native example
+# must be able to use them through an ordinary public import.
+awk -v shared="$dir/SharedBanking.swift" -v native="$dir/Native.swift" '
+    /^```swift$/ { swift = 1; block = ""; next }
+    /^```$/ && swift {
+        if (block ~ /import SharedBanking/) {
+            print block > native
+        } else if (FILENAME == "docs/scenarios.md") {
+            print block > shared
+        } else {
+            print block
+        }
+        swift = 0
+    }
+    swift && !/^\.package\(/ { block = block $0 "\n" }
 ' README.md docs/*.md > "$dir/Probe.swift"
+compile -emit-module -module-name SharedBanking -emit-module-path "$dir/SharedBanking.swiftmodule" "$dir/SharedBanking.swift"
+compile -typecheck "$dir/Native.swift"
 typecheck || { cat "$dir/log"; exit 1; }
+printf 'import SharedBanking\nlet _ = RequireAccess.self\n' > "$dir/Probe.swift"
+if typecheck || ! grep -q 'Probe.swift:2:.*error:' "$dir/log"; then
+    echo "The shared access policy must stay private" >&2
+    exit 1
+fi
 
 check() {
     printf 'import Hajime\nstruct Probe: %s { %s var steps: %s { %s } }\n' "${4:-Ephemeral}" "${3:-}" "$1" "$2" > "$dir/Probe.swift"
