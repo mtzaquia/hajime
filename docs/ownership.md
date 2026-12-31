@@ -1,6 +1,6 @@
 # Own and replace executions
 
-Definitions can be values or classes. An `Execution<Definition>` holds one execution.
+Each `spawn` returns an `Execution<Definition>`. Definitions can be values or classes.
 Two ordinary `spawn` calls start two executions even with the same definition instance.
 
 ## Choose an identity
@@ -34,9 +34,11 @@ stale work must be suppressed. Cancelling a task reading `value` or `ready()` on
 cancels that wait. Use `stop()` to interrupt the owner. Keep operations cooperative.
 A step that ignores cancellation holds up teardown and replacements.
 
-A [request](events.md#request-an-answer) belongs to one caller and its execution.
-An already cancelled caller cannot start a request. Cancelling a pending call
-withdraws its callback and joins cleanup. Other calls continue independently.
+Both [requests](events.md#request-an-answer) and [operations](events.md#perform-work-locally)
+belong to one caller and its execution. An already cancelled caller cannot start
+either. Cancelling a pending call withdraws that call and joins its cleanup.
+A [reply’s cleanup](events.md#answer-and-clean-up) can interrupt setup. The
+cycle’s own cleanup waits for all of its work to return.
 
 Keep the external root handle out of long-lived closures owned by the tree.
 Use the supplied execution parameter or a weak capture. Public registration, lookup,

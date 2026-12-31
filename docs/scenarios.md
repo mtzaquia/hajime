@@ -135,8 +135,8 @@ preserves its answer.
 
 Read this as the history of the execution. A queued event can match later,
 and an earlier event can win while a later `send` is being routed. To tell
-whether a particular request reply won, use `pending.finish(with:)` on its
-[responder](events.md#request-an-answer). To wait for a split operation to
+whether a particular request reply won, use `reply.finish(with:)` on its
+[reply](events.md#answer-and-clean-up). To wait for a split operation to
 finish, await `work.value`.
 
 ## Other integrations

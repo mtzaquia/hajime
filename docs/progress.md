@@ -3,8 +3,6 @@
 Read `execution.state` from the main actor or iterate `execution.stateUpdates`
 for the current state and subsequent changes. A resident initializes then becomes
 ready. An ephemeral runs and may enter `.awaiting` at a suspension boundary.
-Normal async work and requests keep their current state.
-
 Both expose `.stopping(Outcome)` before terminal publication. At that point
 `outcome` is available and `isTerminal` is false. After cleanup, residents
 can be failed or cancelled. Ephemerals can also finish successfully.
@@ -17,9 +15,10 @@ Subscriptions are independent and nonthrowing. The stream ends after teardown.
 A replacement gets its own stream and IDs. Use the step ID to disambiguate repeated names.
 
 `stepCount` counts discovered declarations. The continuation adds to the total
-before its steps report. Restoration emits skips for bypassed steps. Neither
-groups, suspension, requests nor children count as steps. Unreached steps after
-failure need never emit a phase.
+before its steps report. Restoration emits skips for bypassed steps. Groups, suspension, requests,
+operations and children don't count as steps. During `perform` and `request`, the
+enclosing step stays in its current state. Unreached steps after failure need
+never emit a phase.
 
 A running step stays active as `.continuing` once its group releases readiness.
 Skips, success, failure and cancellation are terminal phases. A failed step carries

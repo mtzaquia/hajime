@@ -79,9 +79,21 @@ of its type under the same parent. Supply a stable `id` when multiple identities
 Keep that ID immutable even for class definitions. Lookup with `app[Session.self]` returns
 the current execution immediately. `try await app.ready(Session.self)` follows replacements.
 
-For one SDK callback, [provide a request handler at the call site](docs/events.md#handle-an-sdk-callback-at-the-call-site)
-(unreleased). Capture inputs in the closure and call `pending.finish(with:)` from the SDK callback.
-Cancelling the caller or ending the session withdraws the request and waits for cleanup.
+### Choose how to run an interaction
+
+Start with who owns the work. If the calling task alone owns it, use an ordinary
+Swift call. When a cycle needs to participate, choose by lifetime.
+
+| Need | Use | If the caller cancels |
+| --- | --- | --- |
+| A child that intercepts events, survives its caller or serves multiple readers | [`session.spawn(...)`](docs/ownership.md) | The child continues |
+| One answer from a capability supplied by a host | [`session.request(input)`](docs/events.md#request-an-answer) | Withdraw the pending request |
+| One local operation tied to the session | [`session.perform { … }`](docs/events.md#perform-work-locally) | Cancel the pending operation |
+
+For example, spawn a payment that receives a return URL, request access from the
+host before capture, and perform a refresh that should end on sign-out.
+Both `request` and `perform` join cleanup before returning. The checkout adds
+`perform` and [`Reply<Answer>`](docs/events.md#answer-and-clean-up) (unreleased).
 
 ## Handle a return URL
 

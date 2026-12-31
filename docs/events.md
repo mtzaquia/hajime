@@ -1,4 +1,4 @@
-# Route events and delegate requests
+# Events, requests and operations
 
 ## Send an event
 
@@ -52,31 +52,70 @@ URLs explicitly so they cannot fall through to general navigation.
 
 ## Request an answer
 
+Use `request` when a cycle needs a capability supplied by its host. Hajime
+searches the requesting execution and then its ancestors, even during startup.
+The nearest registration wins. Register each request type once per definition.
+
 ```swift
 struct PresentLock: Request {}
 
+struct OpenPage: Request {
+    typealias Answer = Bool
+    let path: String
+}
+
 struct Window: Resident {
     let present: @MainActor @Sendable (@escaping @MainActor () -> Void) -> Void
+    let open: @MainActor @Sendable (String) async throws -> Bool
 
     var requests: Requests {
-        .handle(PresentLock.self) { @MainActor pending in
-            present { pending.finish() }
+        .handle(PresentLock.self) { @MainActor reply in
+            present { reply.finish() }
+        }
+        .handle(OpenPage.self) { request, reply in
+            let opened = try await open(request.path)
+            reply.finish(with: .success(opened))
         }
     }
 }
 ```
 
-Use `try await owner.request(PresentLock())` inside a step. For a typed answer,
-declare `typealias Answer` on the request and use `finish(with: result)`.
-Lookup starts at the requesting execution and walks up to the first matching handler.
-The optional first handler argument is the provider's execution. The caller owns the
-interaction. Registering a duplicate handler on the same definition is a programmer error.
+A step can call `try await owner.request(PresentLock())` or
+`let opened = try await owner.request(OpenPage(path: "/profile"))`.
+
+The last argument is always the reply (unreleased).
+
+| Arguments | Available values |
+| --- | --- |
+| `reply` | Reply only |
+| `request, reply` | Typed input and reply |
+| `provider, request, reply` | The provider’s cycle execution, typed input and reply |
+
+The provider can use its own children to fulfill the request. The requesting
+cycle and calling task own the wait. See the [access gate](../Tests/HajimeConsumerTests/AppScenarios.swift).
+
+## Perform work locally
+
+**Unreleased.** Use `perform` when the caller already knows how to do the work.
+The calling task and cycle share ownership, just as they do for a request.
+Return a value from an async closure, or take a [reply](#handle-an-sdk-callback-at-the-call-site)
+when an SDK supplies a callback.
+
+```swift
+func refresh(
+    session: Execution<Session>,
+    load: @escaping @Sendable () async throws -> String
+) async throws -> String {
+    try await session.perform(key: "refresh", timeout: .seconds(10)) {
+        try await load()
+    }
+}
+```
 
 ## Handle an SDK callback at the call site
 
-**Unreleased.** When only the feature imports the SDK, supply its handler directly.
-Capture the SDK and its inputs in the closure. The session owns this interaction.
-There is no `Request` type to declare and the call bypasses handler lookup.
+Capture inputs directly and retain the reply in the callback. A local operation
+needs no request declaration or handler lookup.
 
 ```swift
 @MainActor protocol BankSheet {
@@ -86,64 +125,59 @@ There is no `Request` type to declare and the call bypasses handler lookup.
 
 @MainActor
 func signIn(session: Execution<Session>, sheet: any BankSheet) async throws -> String {
-    try await session.request(key: "login") { @MainActor pending in
-        pending.onStop { @MainActor _ in await sheet.dismiss() }
-        sheet.present { result in pending.finish(with: result) }
+    try await session.perform(key: "login") { @MainActor reply in
+        reply.onStop { @MainActor _ in await sheet.dismiss() }
+        sheet.present { result in reply.finish(with: result) }
     }
 }
-```
 
-Await dismissal inside the hook so the caller can safely present the next sheet.
-
-Here the function's `String` return type provides the answer type. Swift can also
-infer it from a single SDK callback. In a longer handler, give the receiving
-variable a type, such as `let token: String = try await session.request { … }`.
-For a callback with no value, use `pending.finish()` directly.
-
-```swift
 @MainActor
 func confirm(session: Execution<Session>, window: Window) async throws {
-    try await session.request { @MainActor pending in
-        window.present { pending.finish() }
+    try await session.perform { @MainActor reply in
+        window.present { reply.finish() }
     }
 }
 ```
 
-For work that must outlive a caller, serve multiple readers or resume after relaunch,
-[spawn an ephemeral](scenarios.md) instead.
+The return type of `signIn` supplies the answer type. Swift can also infer the type
+from a single SDK callback. In a longer handler, give the receiving variable a
+type, such as `let token: String = try await session.perform { reply in … }`.
 
 ### Choose a key
 
-Omit `key:` for independent calls. If only one login sheet can be visible, give
-each attempt the same stable key. The key can be any `Hashable & Sendable` value.
-Hajime matches the **execution and key**. On the same session, a confirmation
-returning `Void` can replace a sign-in returning `String` if both use the same key.
-Use distinct keys for interactions that can coexist. Other sessions can reuse
-the key independently.
+Omit `key:` for independent operations. Both forms of `perform` match by
+**execution and key**. A key can be any stable `Hashable & Sendable` value.
+On one session, an async call can replace a pending callback even if their
+answer types differ. Other sessions can reuse that key independently.
+Cycle IDs and operation keys are separate.
 
-The last call registered wins. It withdraws the previous pending call with
-`.replaced` and waits for its handler and cleanup before presenting. If a third
+The last registered call wins. It cancels the previous pending operation with
+`.replaced` and waits for its work and cleanup before starting. If a third
 call arrives during dismissal, the second handler never starts. The third still
-waits for dismissal. A handler or cleanup that tries to replace itself throws
-`DependencyCycle`.
+waits for dismissal. Trying to replace an operation from inside its own handler
+or cleanup throws `DependencyCycle`.
 
 ## Answer and clean up
 
-Both forms use the same responder. Retain it in the callback. If you need to
-store one, use `PendingRequest<PresentLock>` for a registered handler or
-`RequestResponder<Void, String>` for the local sign-in example. Call `finish()` for
-a void answer or `finish(with:)` for a result, from any executor. The first call
-reserves the answer. Later calls and callbacks after withdrawal return `false`.
-An answer received during setup remains provisional until the handler returns
-successfully. A setup error or withdrawal can still end the request. Once the
-answer becomes final, cancellation during cleanup cannot change it.
+Registered handlers and callback operations both receive a `Reply<Answer>`,
+an alias for `Execution<Result<Answer, any Error>>`. Retain the reply in the SDK
+callback or store it on a delegate, for example as `var login: Reply<String>?`.
+Releasing the last unanswered reply ends the call with `RequestError.abandoned`.
 
-Register one `pending.onStop { outcome in … }` during setup. It runs on every
-outcome. Cancellation can start cleanup while the handler is still running,
-for example when dismissing a sheet lets the handler return. The caller waits
-for both, even if the handler registers cleanup as it handles cancellation.
+- Call `finish()` for a void answer or `finish(with:)` for a result from any executor.
+  The first call reserves the answer. Late or duplicate calls return `false`.
+- An answer during setup remains provisional until the handler returns successfully.
+  A setup error or withdrawal can still end the call. Once the answer becomes final,
+  cancellation during cleanup cannot change it.
+- Register one `reply.onStop { outcome in … }` during setup. It runs on every
+  outcome. Dismissal can start while the handler is still running. The caller waits
+  for both, even if cleanup was registered during cancellation.
+- Read `outcome` and `isTerminal` on the main actor. The outcome becomes available
+  when teardown begins. The reply becomes terminal after cleanup. Calling
+  `await reply.stop()` withdraws only this interaction and waits for cleanup
+  unless called from inside the interaction.
 
-`timeout:` includes time queued behind a previous execution or request. A call
-that expires or is cancelled while queued returns without starting its handler.
-Once the handler starts, cleanup can extend beyond the timeout.
-See [which cancellation reason wins](errors.md#request-cancellation).
+A reply has no children, startup steps or event handlers. A timeout includes
+time spent waiting for previous work to stop. If it expires while queued, the
+handler never starts. Once work starts, cooperative cancellation and cleanup
+can extend beyond the timeout. See [cancellation precedence](errors.md#request-cancellation).

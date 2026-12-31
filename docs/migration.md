@@ -73,14 +73,15 @@ For each `BootSignal` or `.waiting(for:)`, choose the lifetime of the answer.
 | Situation | Use |
 | --- | --- |
 | A step needs an answer from its host | Call `try await owner.request(…)`. Register [a handler](events.md#request-an-answer) on the nearest owner that can fulfill it. |
-| Only the calling feature can start the SDK | [Supply a handler at the call site](events.md#handle-an-sdk-callback-at-the-call-site) (unreleased). Capture inputs directly. Use `key:` if a new attempt should cancel the previous one on that execution. |
+| Only the calling feature can start the SDK | Use [`perform`](events.md#perform-work-locally) (unreleased) with an async closure or a callback that retains a `Reply<Answer>`. Use `key:` if a new attempt should cancel the previous one on that execution. |
 | A callback arrives as an event or several readers need the same result | Declare `Steps<Output, Event>` on an `Ephemeral`. Match callbacks in `Awaiting { … } then: { … }`. Forward events with `app.send(event)` and await `work.value`. |
 | The app might relaunch during that operation | [Restore outstanding operations](scenarios.md#link-an-account) with `spawn(operation, from: .awaiting)` before the root becomes ready. Use the same event path on every launch. |
 | A value such as a push token must survive session replacement | Keep it in an app-owned service and answer [availability requests](scenarios.md#other-integrations) from that service. |
 
-Each request accepts one answer. A split ephemeral also accepts one answer at
-its `Awaiting` boundary. For a fresh attempt, use ordinary `spawn`. Use `send` for events that can travel through the tree. It returns
-`Void` and routing may continue after the call returns.
+[Reply handlers](events.md#answer-and-clean-up) accept one answer. A split
+ephemeral accepts one matching event at its `Awaiting` boundary. Use ordinary
+`spawn` for a fresh attempt. `send` returns `Void` and routing may continue
+after the call returns.
 
 When replacing an app-side callback flag, use
 [`hasAcceptedAnswer`](scenarios.md#observe-answer-acceptance) on a split
