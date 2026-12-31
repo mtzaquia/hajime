@@ -108,6 +108,7 @@ extension Outcome {
 extension CycleNode {
     func checkWait() throws {
         if Task.isCancelled { throw CancellationReason.reader }
+        if predecessorContainsCaller { throw DependencyCycle() }
         // A stopping execution joins every descendant before publishing its value.
         if closed && containsCaller { throw DependencyCycle() }
         if let caller = ExecutionOwner.current, caller.id == id, caller.blocks {
@@ -148,7 +149,7 @@ extension Execution {
                 throw error
             }
             // A wakeup is only a hint. The child may already have been replaced.
-            try await node.waiters.wait(key, until: deadline)
+            try await node.waitForChild(key, until: deadline)
         }
     }
 }

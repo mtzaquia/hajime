@@ -40,6 +40,7 @@ Restoring again discards the old wait and starts with no accepted answer.
 then calls `func onStop(_ outcome: Outcome) async`. Cleanup is nonthrowing and
 runs once per admitted execution. Handle cleanup errors in the application.
 A stop from inside the subtree requests cancellation and returns to avoid a self-join.
+The same applies when cleanup stops a replacement waiting for that cleanup.
 A closed parent rejects new work with a terminal cancelled handle.
 
 A cancelled task can still spawn children. Call `Task.checkCancellation()` first if

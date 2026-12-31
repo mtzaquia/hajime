@@ -81,7 +81,7 @@ enum Phase {
     private var cleanup: (@Sendable (Outcome) async -> Void)?
     private(set) var phase: Phase
     private(set) var teardown: Task<Void, Never>?
-    private var predecessor: Task<Void, Never>?
+    private var predecessor: CycleNode?
     private lazy var admission = Waiters()
     private var jobs: [UUID: Task<Void, Never>] = [:]
     private var pendingRequests: [UUID: (withdraw: (any Error) -> Void, join: () async -> Void)] = [:]
@@ -130,10 +130,30 @@ enum Phase {
         return caller.belongs(to: id) || children.contains { $0.node.containsCaller }
     }
 
+    // A replacement cannot start until every earlier teardown has returned.
+    // This also covers cleanup running on a descendant of an earlier owner.
+    var predecessorContainsCaller: Bool {
+        guard predecessor != nil, ExecutionOwner.current != nil else { return false }
+        var prior = predecessor
+        while let node = prior {
+            if node.containsCaller { return true }
+            prior = node.predecessor
+        }
+        return false
+    }
+
     func active(_ type: ObjectIdentifier) -> Child? {
         _ = membership.value
         guard !closed, let child = currentChildren[type], !child.node.closed else { return nil }
         return child
+    }
+
+    func waitForChild(_ type: ObjectIdentifier, until deadline: Waiters.Deadline?) async throws {
+        // A stopping child is hidden from lookup but still joins its
+        // predecessors. Check the same dependencies as for a live child.
+        if predecessorContainsCaller { throw DependencyCycle() }
+        if let prior = currentChildren[type]?.node, prior.closed { try prior.checkWait() }
+        try await waiters.wait(type, until: deadline)
     }
 
     func install(_ child: CycleNode, handle: any Sendable) {
@@ -154,7 +174,7 @@ enum Phase {
             previous.detach(.cancelled(.replaced), pending: &pending)
         }
         // Establish the join chain before a synchronous observer can reenter.
-        child.predecessor = previous?.teardown ?? predecessor
+        child.predecessor = previous ?? predecessor
         pending.forEach { $0.notifyStop() }
         membership.publish()
     }
@@ -175,11 +195,7 @@ enum Phase {
         let id = UUID()
         let task = Task(priority: priority) {
             defer { jobs[id] = nil }
-            if let predecessor {
-                await predecessor.value
-                self.predecessor = nil
-                admission.wake()
-            }
+            await joinPredecessor()
             guard !closed, !Task.isCancelled else { return }
             await body()
         }
@@ -187,7 +203,15 @@ enum Phase {
         return task
     }
 
+    private func joinPredecessor() async {
+        guard let predecessor else { return }
+        await predecessor.teardown?.value
+        self.predecessor = nil
+        admission.wake()
+    }
+
     func waitForAdmission() async throws {
+        if predecessorContainsCaller { throw DependencyCycle() }
         if predecessor != nil { try await admission.wait() }
     }
 
@@ -251,8 +275,7 @@ enum Phase {
             defer { warning.cancel() }
             for job in jobs.values { await job.value }
             for request in pendingRequests.values { await request.join() }
-            await predecessor?.value
-            predecessor = nil
+            await joinPredecessor()
             for child in children { await child.node.teardown?.value }
             if let cleanup { await ExecutionOwner(id).run { await cleanup(outcome) } }
             cleanup = nil

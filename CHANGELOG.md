@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Cleanup that waits on its own replacement now throws `DependencyCycle`. Stopping that replacement requests cancellation without waiting on the caller.
 - A step cancelled while evaluating `.when` reports `.cancelled` even if the predicate returns `false`.
 - Each parent has one active direct child per concrete type. Spawning another replaces it. Separate roots remain independent. Use `parent[Child.self]` for lookup and `parent.ready(Session.self)` for resident readiness. This removes `Swappable`, `ByType` and ID-based lookup and waits.
 - Restoring with `from: .awaiting` starts a fresh execution and skips preparation, even when the previous child is still active. Deliver callbacks to a live operation with `send`.

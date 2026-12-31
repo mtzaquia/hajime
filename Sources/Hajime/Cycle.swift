@@ -155,14 +155,15 @@ public enum Hajime {
     /// remains `false` even though ``outcome`` is already available.
     public var isTerminal: Bool { node.observedPhase.isTerminal }
 
-    /// Cancel this subtree and wait for cleanup unless called from within it.
+    /// Cancel this subtree and wait for cleanup unless the call would join itself.
+    /// Calls from this subtree or a predecessor it must join request cancellation and return.
     ///
     /// A stop takes effect when this method runs on the main actor. Scheduling
     /// it in a new task leaves time for other code to run first.
     public func stop() async {
-        let member = node.containsCaller
+        let wouldJoinSelf = node.containsCaller || node.predecessorContainsCaller
         node.close(.cancelled(.explicit))
-        if !member { await node.teardown?.value }
+        if !wouldJoinSelf { await node.teardown?.value }
     }
 }
 

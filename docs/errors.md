@@ -13,10 +13,13 @@ A readiness `Timeout` ends that wait. A timeout on `request` cancels the pending
 and joins its cleanup. `RequestError.unhandled` means no handler was registered.
 `RequestError.abandoned` means the handler released its last unanswered reply.
 
-A direct self-wait throws `DependencyCycle`. A child cannot complete its own
-startup by asking an ancestor to wait for that same child. Hajime can detect
-direct dependencies through request handlers, but application-level cycles involving
-multiple services or queued events must be prevented by the application.
+A direct self-wait throws `DependencyCycle`. A child cannot complete startup
+by asking an ancestor to wait for that same child. A cleanup handler cannot
+await its own replacement's readiness, result or request handler either.
+The replacement needs that cleanup to finish before it can run.
+
+Keep waits between services acyclic. In particular, avoid making startup
+depend on an ordinary event held in that execution's readiness queue.
 
 ## Request cancellation
 

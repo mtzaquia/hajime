@@ -133,6 +133,80 @@ private struct Failed: Resident {
     await root.stop()
 }
 
+@Test @MainActor func cleanupCannotWaitForWorkQueuedBehindIt() async throws {
+    struct Prompt: Request {}
+    struct Service: Resident {
+        let parent: Execution<Root>
+        let log: Log
+
+        var requests: Requests {
+            .handle(Prompt.self) { _ in Issue.record("Blocked request reached its handler") }
+        }
+
+        @MainActor func onStop(_ outcome: Outcome) async {
+            guard case .cancelled(.replaced) = outcome, let next = parent[Self.self] else { return }
+            await #expect(throws: DependencyCycle.self) {
+                try await parent.ready(Self.self, timeout: .milliseconds(250))
+            }
+            await #expect(throws: DependencyCycle.self) {
+                try await next.request(Prompt(), timeout: .milliseconds(250))
+            }
+            log.entries.append(1)
+        }
+    }
+
+    let app = Hajime.start(Root())
+    let log = Log()
+    let original = app.spawn(Service(parent: app, log: log))
+    try await original.ready()
+    let replacement = app.spawn(original.definition)
+    try await replacement.ready(timeout: .seconds(2))
+    #expect(log.entries == [1])
+    await app.stop()
+}
+
+@Test @MainActor func cleanupCannotWaitForItsOwnTypeBeforeReplacement() async throws {
+    struct Service: Resident {
+        let parent: Execution<Root>
+        func onStop(_ outcome: Outcome) async {
+            await #expect(throws: DependencyCycle.self) {
+                try await parent.ready(Self.self, timeout: .milliseconds(250))
+            }
+        }
+    }
+    let app = Hajime.start(Root())
+    let service = app.spawn(Service(parent: app))
+    try await service.ready()
+    await service.stop()
+    await app.stop()
+}
+
+@Test @MainActor func descendantCleanupCanStopALaterReplacementWithoutJoiningItself() async throws {
+    struct Child: Resident {
+        let root: Execution<Root>
+        @MainActor func onStop(_ outcome: Outcome) async {
+            guard let next = root[Session.self] else {
+                Issue.record("Missing replacement")
+                return
+            }
+            await next.stop()
+            // The stopped replacement is hidden but still waiting for this cleanup.
+            await #expect(throws: DependencyCycle.self) {
+                try await root.ready(Session.self, timeout: .milliseconds(250))
+            }
+        }
+    }
+    let app = Hajime.start(Root())
+    let first = app.spawn(Session())
+    try await first.spawn(Child(root: app)).ready()
+    let middle = app.spawn(Session())
+    let last = app.spawn(Session())
+    try await until { last.isTerminal }
+    #expect(first.isTerminal && middle.isTerminal)
+    await #expect(throws: CancellationReason.explicit) { try await last.ready() }
+    await app.stop()
+}
+
 @Test @MainActor func cancelledReaderWinsOverConcurrentChildStop() async throws {
     let app = Hajime.start(Root())
     let child = app.spawn(Locked(gate: Gate()))
