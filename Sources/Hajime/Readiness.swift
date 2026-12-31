@@ -108,7 +108,7 @@ extension CycleNode {
     }
 }
 
-extension Execution where Definition: Cycle {
+extension Execution {
     /// Wait for this exact resident. Replacement ends this wait.
     public func ready(timeout: Duration? = nil) async throws where Definition: Resident {
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }

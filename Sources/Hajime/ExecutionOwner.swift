@@ -46,27 +46,17 @@ struct ExecutionOwner: Sendable {
         $scope.withValue(nil, operation: body)
     }
 
-    // Interactions belong to their receivers as well as the originating
+    // Request jobs belong to their receivers as well as the originating
     // operation. Both must avoid joining themselves during a nested stop.
-    private var receivers: Set<UUID> = []
+    private var requesters: Set<UUID> = []
 
-    private var interactionSlots: Set<UUID> = []
-
-    static func interaction(on id: UUID, slot: UUID) throws -> Self {
-        var owner = current ?? Self(id)
-        // A handler or its cleanup cannot wait behind its own replacement.
-        if !owner.interactionSlots.insert(slot).inserted { throw DependencyCycle() }
-        if owner.id != id { owner.receivers.insert(id) }
+    static func request(on id: UUID) -> Self {
+        guard var owner = current else { return Self(id) }
+        if owner.id != id { owner.requesters.insert(id) }
         return owner
     }
 
-    // A reply may be stopped from its own handler or cleanup, including a nested call.
-    var containsCaller: Bool {
-        guard let caller = Self.current else { return false }
-        return interactionSlots.isSubset(of: caller.interactionSlots)
-    }
-
-    func belongs(to id: UUID) -> Bool { self.id == id || receivers.contains(id) }
+    func belongs(to id: UUID) -> Bool { self.id == id || requesters.contains(id) }
 
     let id: UUID
     private let required: Bool

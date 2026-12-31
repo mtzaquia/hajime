@@ -7,7 +7,7 @@ private struct Missing: Request {}
 private struct Prompt: Request {}
 
 @MainActor private final class UI {
-    var pending: Reply<Void>?
+    var pending: PendingRequest<Prompt>?
     var stopped: Outcome?
 }
 
@@ -79,7 +79,7 @@ private struct Host: Resident {
             Step("request") { app in try await app.request(Prompt(), timeout: .seconds(1)) }
         }
         var requests: Requests {
-            .handle(Prompt.self) { app, _, pending in
+            .handle(Prompt.self) { app, pending in
                 try await app.ready()
                 pending.finish()
             }
@@ -232,7 +232,7 @@ private struct Listener: Resident, Swappable {
         let ui: UI
         let gate: Gate
         var requests: Requests {
-            .handle(Prompt.self) { @MainActor owner, _, pending in
+            .handle(Prompt.self) { @MainActor owner, pending in
                 ui.pending = pending
                 do { try await Task.sleep(for: .seconds(20)) } catch {
                     pending.onStop { @MainActor outcome in
@@ -306,6 +306,10 @@ private struct Listener: Resident, Swappable {
 }
 
 @Test @MainActor func queuedRequestsCanExpireOrBeCancelledBeforePreviousCleanupEnds() async throws {
+    final class Payload: Sendable {}
+    @MainActor final class Probe { weak var payload: Payload? }
+    struct Queued: Request { let payload: Payload }
+
     struct Provider: Resident, Swappable {
         let gate: Gate
         let log: Log
@@ -314,6 +318,9 @@ private struct Listener: Resident, Swappable {
             .handle(Prompt.self) { @MainActor pending in
                 log.entries.append(1)
                 pending.finish()
+            }
+            .handle(Queued.self) { _ in
+                Issue.record("A cancelled request reached its handler")
             }
         }
         func onStop(_ outcome: Outcome) async { await gate.wait() }
@@ -330,18 +337,23 @@ private struct Listener: Resident, Swappable {
         }
         log.entries.append(2)
     }
+    let probe = Probe()
     let cancelled = Task {
-        await #expect(throws: CancellationReason.reader) { try await next.request(Prompt()) }
+        let payload = Payload()
+        probe.payload = payload
+        await #expect(throws: CancellationReason.reader) {
+            try await next.request(Queued(payload: payload))
+        }
         log.entries.append(3)
     }
-    try await until { log.entries.contains(2) }
+    try await until { log.entries.contains(2) && probe.payload != nil }
     cancelled.cancel()
-    try await until { log.entries.contains(3) }
+    await cancelled.value
+    #expect(probe.payload == nil)
     #expect(!first.isTerminal)
     await gate.release()
     try await next.ready()
     await expired.value
-    await cancelled.value
     #expect(log.entries == [2, 3])
     try await next.request(Prompt())
     #expect(log.entries == [2, 3, 1])
@@ -377,7 +389,7 @@ private struct Listener: Resident, Swappable {
 @Test @MainActor func requestHandlerMayStopItsOwnExecutionFromAnotherStartup() async throws {
     struct Service: Resident {
         var requests: Requests {
-            .handle(Prompt.self) { owner, _, _ in await owner.stop() }
+            .handle(Prompt.self) { owner, _ in await owner.stop() }
         }
     }
     struct Client: Resident {
@@ -460,5 +472,90 @@ private struct Listener: Resident, Swappable {
     let app = Hajime.start(Provider())
     let answer = try await app.request(Ask(), timeout: .seconds(2))
     #expect((0..<32).contains(answer))
+    await app.stop()
+}
+
+@Test(arguments: [CancellationReason.reader, .replaced])
+@MainActor func firstRequestWithdrawalWinsDuringReplacement(_ first: CancellationReason) async throws {
+    let ui = UI()
+    let app = Hajime.start(Host(ui: ui))
+    let session = app.spawn(Session())
+    let call = Task { try await session.request(Prompt()) }
+    try await until { ui.pending != nil }
+    if first == .reader { call.cancel() }
+    app.spawn(Session())
+    call.cancel()
+    #expect(ui.pending?.finish() == false)
+    await #expect(throws: first) { try await call.value }
+    guard case .cancelled(let reason) = ui.stopped else {
+        Issue.record("Missing cancellation cleanup")
+        return
+    }
+    #expect(reason == first)
+    await app.stop()
+}
+
+@Test @MainActor func lateRequestCleanupUnblocksSetupBeforeReturning() async throws {
+    struct Provider: Resident {
+        let ui: UI
+        let unblock, dismiss: Gate
+        var requests: Requests {
+            .handle(Prompt.self) { @MainActor pending in
+                ui.pending = pending
+                do { try await Task.sleep(for: .seconds(30)) } catch {
+                    pending.onStop { @MainActor outcome in
+                        #expect(!Task.isCancelled)
+                        await unblock.release()
+                        await dismiss.wait()
+                        ui.stopped = outcome
+                    }
+                    await unblock.wait()
+                }
+            }
+        }
+    }
+    let ui = UI()
+    let app = Hajime.start(Provider(ui: ui, unblock: Gate(), dismiss: Gate()))
+    let call = Task {
+        defer { #expect(ui.stopped != nil) }
+        try await app.request(Prompt())
+    }
+    try await until { ui.pending != nil }
+    call.cancel()
+    await app.definition.unblock.wait()
+    #expect(ui.stopped == nil)
+    await app.definition.dismiss.release()
+    await #expect(throws: CancellationReason.reader) { try await call.value }
+    await app.stop()
+}
+
+@Test @MainActor func concurrentRequestsToTheSameProviderHaveIndependentLifetimes() async throws {
+    struct Quote: Request {
+        typealias Answer = Int
+        let id: Int
+    }
+    @MainActor final class Quotes {
+        var pending: [Int: PendingRequest<Quote>] = [:]
+    }
+    struct Provider: Resident {
+        let quotes: Quotes
+        var requests: Requests {
+            .handle(Quote.self) { @MainActor pending in
+                quotes.pending[pending.input.id] = pending
+            }
+        }
+    }
+
+    let quotes = Quotes()
+    let app = Hajime.start(Provider(quotes: quotes))
+    let session = app.spawn(Session())
+    let first = Task { try await session.request(Quote(id: 1)) }
+    let second = Task { try await session.request(Quote(id: 2)) }
+    try await until { quotes.pending.count == 2 }
+    first.cancel()
+    await #expect(throws: CancellationReason.reader) { try await first.value }
+    #expect(quotes.pending[1]?.finish(with: .success(100)) == false)
+    #expect(quotes.pending[2]?.finish(with: .success(200)) == true)
+    #expect(try await second.value == 200)
     await app.stop()
 }

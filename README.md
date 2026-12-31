@@ -28,9 +28,13 @@ in your Swift package dependencies.
 Add `.product(name: "Hajime", package: "hajime")` to your target. Upgrading
 from 1.1.0? Start with the [migration guide](docs/migration.md).
 
+This guide describes the checkout, including unreleased changes.
+For the pinned version, use the [beta.12 guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.12/README.md).
+
 ## Five-minute start
 
-The app owns a session. Once the session is ready, it starts a child that returns a greeting.
+The app starts a session, then waits for a bank to confirm a transfer. The app
+forwards every return event to the root. Only the matching transfer accepts it.
 
 ```swift
 import Hajime
@@ -46,11 +50,20 @@ struct Session: Resident, Swappable {
     }
 }
 
-struct Greeting: Ephemeral {
-    let user: String
+struct BankReturn: Sendable {
+    let transferID: Int
+    let receipt: String
+}
 
-    var steps: Steps<String> {
-        Step("greet") { "Hello, " + user }
+struct Transfer: Ephemeral {
+    let id: Int
+
+    var steps: Steps<String, BankReturn> {
+        Awaiting { event in
+            event.transferID == id ? .handled(event.receipt) : .pass
+        } then: { receipt in
+            Step("receipt") { receipt }
+        }
     }
 }
 
@@ -59,8 +72,11 @@ func demo() async throws {
     let app: Execution<Application> = Hajime.start(Application())
     let session = app.spawn(Session(user: "Ada"))
     try await session.ready()
-    let greeting = session.spawn(Greeting(user: session.definition.user))
-    print(try await greeting.value)
+    let transfer = session.spawn(Transfer(id: 42))
+    // Simulate two verified callbacks arriving through the app delegate.
+    app.send(BankReturn(transferID: 7, receipt: "unrelated"))
+    app.send(BankReturn(transferID: 42, receipt: "accepted"))
+    print(try await transfer.value)  // accepted
     await app.stop()
 }
 ```
@@ -81,19 +97,19 @@ the current execution immediately. `try await app.ready(Session.self)` follows r
 
 ### Choose how to run an interaction
 
-Start with who owns the work. If the calling task alone owns it, use an ordinary
-Swift call. When a cycle needs to participate, choose by lifetime.
+**Start with plain Swift.** A step already belongs to its cycle. Call the
+service directly. An SDK callback can stay a callback when the feature owns
+the result and cleanup.
 
-| Need | Use | If the caller cancels |
-| --- | --- | --- |
-| A child that intercepts events, survives its caller or serves multiple readers | [`session.spawn(...)`](docs/ownership.md) | The child continues |
-| One answer from a capability supplied by a host | [`session.request(input)`](docs/events.md#request-an-answer) | Withdraw the pending request |
-| One local operation tied to the session | [`session.perform { … }`](docs/events.md#perform-work-locally) | Cancel the pending operation |
+| In a bank transfer | Use |
+| --- | --- |
+| The feature loads a quote or receives an SDK completion directly | An ordinary Swift call or callback |
+| The feature needs the host to unlock the app and waits for one answer | [`try await session.request(PresentLock())`](docs/events.md#request-an-answer). The nearest registered handler answers. |
+| The transfer must keep listening after the screen closes | [`session.spawn(Transfer(id: 42))`](docs/ownership.md). Cancelling a reader leaves the child running. |
+| A return arrives at the app delegate and the app needs to find its recipient | [`app.send(event)`](docs/events.md#send-an-event). The transfer can intercept it. |
 
-For example, spawn a payment that receives a return URL, request access from the
-host before capture, and perform a refresh that should end on sign-out.
-Both `request` and `perform` join cleanup before returning. The checkout adds
-`perform` and [`Reply<Answer>`](docs/events.md#answer-and-clean-up) (unreleased).
+**Cancelling the caller withdraws a pending request. Cancelling a reader of
+a child's `value` leaves the child alive.** A session ending stops both.
 
 ## Handle a return URL
 

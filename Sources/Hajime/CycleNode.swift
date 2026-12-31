@@ -68,18 +68,6 @@ enum Phase {
         let handle: any Sendable
     }
 
-    @MainActor private enum Owned {
-        case cycle(Child)
-        case interaction(WorkLifetime, slot: UUID, withdraw: @Sendable (any Error) -> Void)
-
-        var work: WorkLifetime {
-            switch self {
-            case .cycle(let child): child.node.work
-            case .interaction(let work, _, _): work
-            }
-        }
-    }
-
     var requests: [ObjectIdentifier: Handler] = [:]
     var events: [ObjectIdentifier: EventHandler] = [:]
     var incoming: [any Sendable] = []
@@ -98,16 +86,18 @@ enum Phase {
     let resident: Bool
     weak var parent: CycleNode?
 
-    // Each entry joins its predecessors. Only cycles need registration order
-    // for event delivery and ancestry checks, including during teardown.
-    private var owned: [WorkLifetime.Identity: Owned] = [:]
+    // Keep ordered delivery separate from lookup by business identity.
+    private var currentChildren: [Key: Child] = [:]
     private(set) var children: [Child] = []
     private let membership = Revision()
     private let status = Revision()
-    private var cleanup: WorkLifetime.Cleanup?
+    private var cleanup: (@Sendable (Outcome) async -> Void)?
     private(set) var phase: Phase
-    let work: WorkLifetime
-    var teardown: Task<Void, Never>? { work.completion }
+    private(set) var teardown: Task<Void, Never>?
+    private var predecessor: Task<Void, Never>?
+    private lazy var admission = Waiters()
+    private var jobs: [UUID: Task<Void, Never>] = [:]
+    private var pendingRequests: [UUID: (withdraw: (any Error) -> Void, join: () async -> Void)] = [:]
     var suspension: Suspension?
     private lazy var acceptance = Revision()
     private var accepted = false
@@ -123,7 +113,6 @@ enum Phase {
         self.parent = parent
         self.resident = resident
         key = (definition as? any Swappable)?.key
-        work = WorkLifetime(key.map(WorkLifetime.Identity.cycle))
         phase = resident ? .initializing : .running
         cleanup = { await definition.onStop($0) }
     }
@@ -155,10 +144,7 @@ enum Phase {
         return caller.belongs(to: id) || children.contains { $0.node.containsCaller }
     }
 
-    func current(_ key: Key) -> Child? {
-        guard case .cycle(let child) = owned[.cycle(key)] else { return nil }
-        return child
-    }
+    func current(_ key: Key) -> Child? { currentChildren[key] }
 
     func active(_ key: Key) -> Child? {
         _ = membership.value
@@ -173,48 +159,69 @@ enum Phase {
             child.finishStreams()
             return
         }
-        if let key = child.key { failures[key] = nil }
         let entry = Child(node: child, handle: handle)
         children.append(entry)
-        install(.cycle(entry))
+        var pending: [CycleNode] = []
+        var previous: CycleNode?
+        if let key = child.key {
+            failures[key] = nil
+            previous = currentChildren.updateValue(entry, forKey: key)?.node
+            if let previous {
+                child.timing.info.log(.replacing(previous.id))
+                previous.detach(.cancelled(.replaced), pending: &pending)
+            }
+        }
+        // Establish the join chain before a synchronous observer can reenter.
+        child.predecessor = previous?.teardown ?? predecessor
+        pending.forEach { $0.notifyStop() }
         membership.publish()
     }
 
-    private func install(_ next: Owned) {
-        let previous = owned.updateValue(next, forKey: next.work.identity)
-        var pending: [CycleNode] = []
-        if case .cycle(let old) = previous, case .cycle(let child) = next {
-            child.node.timing.info.log(.replacing(old.node.id))
-            old.node.detach(.cancelled(.replaced), pending: &pending)
-        }
-        // Establish the join chain before withdrawal or observation can reenter.
-        next.work.follow(previous?.work, under: work)
-        if case .interaction(_, _, let withdraw) = previous { withdraw(CancellationReason.replaced) }
-        pending.forEach { $0.notifyStop() }
+    private func remove(_ child: CycleNode) {
+        children.removeAll { $0.node === child }
+        if let key = child.key, currentChildren[key]?.node === child { currentChildren[key] = nil }
     }
 
-    private func remove(_ work: WorkLifetime) {
-        // A predecessor may finish after the next registration took its place.
-        if owned[work.identity]?.work === work { owned[work.identity] = nil }
+    /// All cycle work waits behind the same replacement. Requests can leave
+    /// that queue on cancellation without waiting for the old cycle to stop.
+    @discardableResult
+    func launch(
+        priority: TaskPriority? = nil,
+        _ body: @escaping @MainActor @Sendable () async -> Void
+    ) -> Task<Void, Never>? {
+        guard !closed else { return nil }
+        let id = UUID()
+        let task = Task(priority: priority) {
+            defer { jobs[id] = nil }
+            if let predecessor {
+                await predecessor.value
+                self.predecessor = nil
+                admission.wake()
+            }
+            guard !closed, !Task.isCancelled else { return }
+            await body()
+        }
+        jobs[id] = task
+        return task
     }
 
-    func launchInteraction(
-        key: AnyHashable?, withdraw: @escaping @Sendable (any Error) -> Void,
-        run: @escaping @MainActor (ExecutionOwner, WorkLifetime) async -> Void
-    ) throws {
-        guard !closed else { throw phase.outcome?.error ?? CancellationReason.parentStopped }
-        if Task.isCancelled { throw CancellationReason.reader }
-        let work = WorkLifetime(key.map(WorkLifetime.Identity.interaction))
-        // Check for a recursive call before displacing a live operation.
-        let slot: UUID
-        if case .interaction(_, let previous, _) = owned[work.identity] { slot = previous }
-        else { slot = UUID() }
-        let owner = try ExecutionOwner.interaction(on: id, slot: slot)
-        work.complete {
-            await run(owner, work)
-            self.remove(work)
+    func waitForAdmission() async throws {
+        if predecessor != nil { try await admission.wait() }
+    }
+
+    /// Withdraw synchronously on stop, but keep the job that joins cleanup
+    /// uncancelled so its caller receives the first accepted result.
+    func launchRequest<T: Sendable>(
+        withdraw: @escaping (any Error) -> Void,
+        run: @escaping @MainActor () async -> T
+    ) -> Task<T, Never> {
+        let id = UUID()
+        let task = Task {
+            defer { pendingRequests[id] = nil }
+            return await run()
         }
-        install(.interaction(work, slot: slot, withdraw: withdraw))
+        pendingRequests[id] = (withdraw, { _ = await task.value })
+        return task
     }
 
     func transition(_ next: Phase) {
@@ -252,8 +259,7 @@ enum Phase {
         // Descendant subscriptions created by a parent observer will replay
         // this phase. Publish to existing streams before notifying observers.
         publishState?(phase)
-        let descendants = owned.values.map(\.work)
-        work.complete { [self] in
+        teardown = Task {
             if resident { endExecution(outcome.error) }
             let span = timing.begin(.teardown)
             let warning = Task.detached(priority: .utility) {
@@ -261,22 +267,25 @@ enum Phase {
                 logger.warning("Teardown still waiting after 5s")
             }
             defer { warning.cancel() }
-            await work.join()
-            for child in descendants { await child.completion?.value }
+            for job in jobs.values { await job.value }
+            for request in pendingRequests.values { await request.join() }
+            await predecessor?.value
+            predecessor = nil
+            for child in children { await child.node.teardown?.value }
             if let cleanup { await ExecutionOwner(id).run { await cleanup(outcome) } }
             cleanup = nil
             span?.finish(.succeeded)
             if !resident { endExecution(outcome.error) }
             phase = .ended(outcome)
-            parent?.children.removeAll { $0.node === self }
-            parent?.remove(work)
+            parent?.remove(self)
             waiters.wake()
             finishStreams()
+            teardown = nil
             status.publish()
         }
         pending.append(self)
-        for case .interaction(_, _, let withdraw) in owned.values {
-            withdraw(outcome.error ?? CancellationReason.parentStopped)
+        for request in pendingRequests.values {
+            request.withdraw(outcome.error ?? CancellationReason.parentStopped)
         }
         for child in children {
             child.node.detach(.cancelled(.parentStopped), pending: &pending)
@@ -306,7 +315,7 @@ enum Phase {
         events.removeAll()
         requests.removeAll()
         drainInbox()
-        work.cancel()
+        for job in jobs.values { job.cancel() }
         status.publish()
         parent?.membership.publish()
     }

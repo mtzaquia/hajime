@@ -2,9 +2,7 @@
 
 ## Unreleased
 
-- Use `perform` for async work or an SDK callback owned by one caller and its cycle. Both forms share replacement keys and join the previous operation's cleanup.
-- Delegate capabilities with `request(input)`. Handlers receive the reply alone, the input and reply, or the provider, input and reply. Store callback executions as `Reply<Answer>`.
-- Caller cancellation now reports `.reader` to both interaction cleanup and the caller. A later owner stop or replacement preserves the first accepted withdrawal.
+- Cancelling a pending request reports `.reader` to the caller and the registered handler's cleanup. The first accepted withdrawal wins if cancellation races session replacement.
 - Observe `execution.hasAcceptedAnswer` on split ephemerals. The first accepted answer sets it immediately, even during preparation. It survives failure, cancellation and cleanup.
 
 ## 2.0.0-beta.12

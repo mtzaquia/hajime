@@ -10,7 +10,7 @@ private struct SceneChange {}
 private enum LinkFailure: Error { case stale }
 
 @MainActor private final class Host {
-    var pending: Reply<Void>?
+    var pending: PendingRequest<Unlock>?
     var opened: [URL] = []
     var linked: [Int] = []
     var navigation: [URL] = []
@@ -28,17 +28,17 @@ private struct App: Resident {
         }
     }
     var requests: Requests {
-        .handle(Unlock.self) { @MainActor reply in
-            host.pending = reply
-            reply.onStop { @MainActor _ in host.pending = nil }
+        .handle(Unlock.self) { @MainActor request in
+            host.pending = request
+            request.onStop { @MainActor _ in host.pending = nil }
         }
-        .handle(RequireAccess.self) { app, _, reply in
+        .handle(RequireAccess.self) { app, request in
             try await app.ready(Access.self)
-            reply.finish()
+            request.finish()
         }
-        .handle(OpenURL.self) { @MainActor request, reply in
-            host.opened.append(request.url)
-            reply.finish()
+        .handle(OpenURL.self) { @MainActor request in
+            host.opened.append(request.input.url)
+            request.finish()
         }
     }
     var events: Events {
@@ -166,7 +166,7 @@ private struct Link: Ephemeral, Swappable {
     struct Token: Request { typealias Answer = Int }
     @MainActor final class PushService {
         var token: Int?
-        var pending: Reply<Int>?
+        var pending: PendingRequest<Token>?
         func callback(_ result: Result<Int, Problem>) {
             guard case .success(let token) = result else { return }
             self.token = token

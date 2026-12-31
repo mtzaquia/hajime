@@ -48,7 +48,7 @@ extension CycleNode {
     func start(_ instructions: [Instruction], owner: any Sendable, from position: StartPosition? = nil) {
         executionSpan = timing.begin(resident ? .startup : .execution)
         progress.discover(instructions)
-        work.launch {
+        launch {
             do {
                 let work: [Instruction]
                 if case .awaiting = position {
@@ -187,7 +187,7 @@ extension CycleNode {
         let channel = duration > .zero ? AsyncStream<Result<Void, any Error>>.makeStream() : nil
         let span = channel == nil ? nil : timing.begin(.readinessBudget)
         let budget = Budget(duration)
-        let driver = work.launch(priority: nodes.minimumPriority) {
+        let driver = launch(priority: nodes.minimumPriority) {
             let result: Result<Void, any Error>
             do {
                 _ = try await self.execute(nodes, owner: owner, budget: budget)

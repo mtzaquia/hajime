@@ -109,7 +109,7 @@ or user identifiers. Failures report only the concrete error type.
 | startup | Resident registration through readiness or an early stop |
 | execution | Ephemeral lifetime including cleanup |
 | step | Operation after conditions pass |
-| request | Interaction through cleanup. Registered handlers use the request type name. `perform` uses `Callback` for SDK callbacks and `Operation` for async closures. Keys are omitted. |
+| request | Interaction through cleanup |
 | awaiting | Actual wait for an external answer |
 | readinessBudget | Delay imposed by a positive background budget |
 | teardown | Join and cleanup |

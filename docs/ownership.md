@@ -34,11 +34,10 @@ stale work must be suppressed. Cancelling a task reading `value` or `ready()` on
 cancels that wait. Use `stop()` to interrupt the owner. Keep operations cooperative.
 A step that ignores cancellation holds up teardown and replacements.
 
-Both [requests](events.md#request-an-answer) and [operations](events.md#perform-work-locally)
-belong to one caller and its execution. An already cancelled caller cannot start
-either. Cancelling a pending call withdraws that call and joins its cleanup.
-A [reply’s cleanup](events.md#answer-and-clean-up) can interrupt setup. The
-cycle’s own cleanup waits for all of its work to return.
+A [request](events.md#request-an-answer) belongs to its caller and the requesting
+execution. Cancelling either withdraws that pending request. Request cleanup can
+interrupt the handler during setup. The cycle's own cleanup waits for all its work
+to return.
 
 Keep the external root handle out of long-lived closures owned by the tree.
 Use the supplied execution parameter or a weak capture. Public registration, lookup,
