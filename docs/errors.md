@@ -24,7 +24,7 @@ depend on an ordinary event held in that execution's readiness queue.
 ## Request cancellation
 
 For a pending request, **the first withdrawal Hajime accepts wins**. The caller
-receives the same cancellation reason as the registered handler’s `pending.onStop` hook (unreleased).
+receives the same cancellation reason as the registered handler’s `pending.onStop` hook.
 
 | What ends the pending interaction | Reason |
 | --- | --- |

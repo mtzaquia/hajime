@@ -1,7 +1,7 @@
 # Hajime
 
 > Swift lifecycle orchestration for iOS 17+ and macOS 14+. Swift 6.3+, no package dependencies. Use plain import Hajime.
-> These instructions describe the checkout. See the [2.0.0-beta.12 guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.12/llms.txt) for the published API. For a 1.1.0 checkout, use the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
+> Use the [2.0.0-beta.13 package pin](README.md#install). For 1.1.0, see the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
 
 ## Choose the smallest tool
 
@@ -13,9 +13,9 @@
 
 ## Own the lifetime
 
-- [Registration](docs/ownership.md). Retain the root Execution from Hajime.start. Roots are independent. Every spawn, including restoration, replaces the active direct child of that concrete type (unreleased). Lookup switches immediately. New work waits for predecessor cleanup.
+- [Registration](docs/ownership.md). Retain the root Execution from Hajime.start. Roots are independent. Every spawn, including restoration, replaces the active direct child of that concrete type. Lookup switches immediately. New work waits for predecessor cleanup.
 - [Readiness](docs/bootstrap.md#choose-the-right-wait). app[Session.self] reads the active child. session.ready() waits for one attempt. app.ready(Session.self) waits for creation and follows replacements. Failed startup is replayed until replacement. Explicitly await required children.
-- [Cancellation](docs/errors.md). Await stop() outside the subtree to join it. Catch domain errors directly. CancellationReason.isCancellation(error) covers Swift and Hajime cancellation. For requests the first accepted withdrawal wins (unreleased).
+- [Cancellation](docs/errors.md). Await stop() outside the subtree to join it. Catch domain errors directly. CancellationReason.isCancellation(error) covers Swift and Hajime cancellation. For requests the first accepted withdrawal wins.
 
 ## Declare work
 
@@ -29,7 +29,7 @@
 - [Requests](docs/events.md#answer-and-clean-up). Call try await owner.request(input). The nearest registration on the requester or an ancestor wins. Retain PendingRequest<Input> for callbacks. Read pending.input, register pending.onStop during setup and answer with pending.finish(with: result) or pending.finish() for Void.
 - [Native integration](docs/scenarios.md#inject-native-handlers). Pass BankingApp.Requests to the shared root initializer. Extend it with platform.handle(...) in var requests. Keep shared-only requests private. Duplicate registration on one owner fails a precondition. A missing handler throws RequestError.unhandled.
 - [External operations](docs/scenarios.md#link-an-account). End Steps<Output, Event> with Awaiting { event in … } then: { answer in … }. Return .pass or .handled(answer) synchronously. An early answer is buffered. Matching duplicates are consumed while active.
-- [Answer acceptance](docs/scenarios.md#observe-answer-acceptance) (unreleased). Only split executions expose hasAcceptedAnswer. It stays true after acceptance even on failure or cancellation. A queued send may match later. Await value for completion.
+- [Answer acceptance](docs/scenarios.md#observe-answer-acceptance). Only split executions expose hasAcceptedAnswer. It stays true after acceptance even on failure or cancellation. A queued send may match later. Await value for completion.
 - [Cold recovery](docs/events.md#handle-a-cold-return). Restore once with session.spawn(link, from: .awaiting) before root readiness. Root startup should wait for session restoration. Waiting for the link result can deadlock. Use app.send(url) on cold and warm starts to preserve callback order. The app owns persistence, correlation, validation, atomic claims, access and navigation.
 - [SDK cancellation](docs/ownership.md#prevent-a-late-sdk-start). When starting an SDK separately, check acceptance and outcome. Record cancellation synchronously if stop is scheduled in a Task.
 

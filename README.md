@@ -39,19 +39,15 @@ withdraws the pending interaction. Cancelling a task awaiting a child's
 
 Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
-Pin [Hajime 2.0.0-beta.12](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.12)
+Pin [Hajime 2.0.0-beta.13](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.13)
 in your Swift package dependencies.
 
 ```swift
-.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.12")
+.package(url: "https://github.com/mtzaquia/hajime.git", exact: "2.0.0-beta.13")
 ```
 
 Add `.product(name: "Hajime", package: "hajime")` to your target. Upgrading
 from 1.1.0? Start with the [migration guide](docs/migration.md).
-
-These guides describe the checkout. Replacement by type, request cancellation
-changes and `hasAcceptedAnswer` are [unreleased](CHANGELOG.md#unreleased).
-For the pinned version, use the [beta.12 guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.12/README.md).
 
 ## Five-minute start
 

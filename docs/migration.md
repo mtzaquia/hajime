@@ -89,7 +89,7 @@ after the call returns.
 
 When replacing an app-side callback flag, use
 [`hasAcceptedAnswer`](scenarios.md#observe-answer-acceptance) on a split
-ephemeral (unreleased). It records acceptance even if preparation later fails.
+ephemeral. It records acceptance even if preparation later fails.
 Keep using `value` for the final result.
 
 ## Reconnect observers and timing

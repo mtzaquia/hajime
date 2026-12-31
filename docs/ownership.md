@@ -77,7 +77,7 @@ these signals can the session use?
 
 | Question | What to check |
 | --- | --- |
-| Has this split execution taken an answer? | [`execution.hasAcceptedAnswer`](scenarios.md#observe-answer-acceptance) (unreleased). |
+| Has this split execution taken an answer? | [`execution.hasAcceptedAnswer`](scenarios.md#observe-answer-acceptance). |
 | Did the operation succeed? | Await `execution.value` for the final result. |
 | Has teardown begun? | `execution.outcome != nil`, including during `.stopping`. |
 | Has cleanup finished? | `execution.isTerminal`. |

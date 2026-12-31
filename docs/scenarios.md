@@ -187,7 +187,7 @@ Wait for the session's readiness during root startup. Waiting for the link's
 ## Observe answer acceptance
 
 An execution with `Steps<Output, Event>` exposes the observable
-`hasAcceptedAnswer` property (unreleased). The window can stop showing
+`hasAcceptedAnswer` property. The window can stop showing
 “Waiting for bank” as soon as the callback matches, even if the user
 still needs to unlock before linking completes. Expose that decision from
 the shared module so the window can call `isWaitingForBank(in: app)` without

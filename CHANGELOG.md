@@ -1,41 +1,34 @@
 # Changelog
 
-## Unreleased
+## 2.0.0-beta.13
 
-- Cleanup that waits on its own replacement now throws `DependencyCycle`. Stopping that replacement requests cancellation without waiting on the caller.
-- A step cancelled while evaluating `.when` reports `.cancelled` even if the predicate returns `false`.
-- Each parent has one active direct child per concrete type. Spawning another replaces it. Separate roots remain independent. Use `parent[Child.self]` for lookup and `parent.ready(Session.self)` for resident readiness. This removes `Swappable`, `ByType` and ID-based lookup and waits.
-- Restoring with `from: .awaiting` starts a fresh execution and skips preparation, even when the previous child is still active. Deliver callbacks to a live operation with `send`.
-- Cancelling a pending request reports `.reader` to the caller and the registered handler's cleanup. The first accepted withdrawal wins if cancellation races session replacement.
-- Observe `execution.hasAcceptedAnswer` on split ephemerals. The first accepted answer sets it immediately, even during preparation. It survives failure, cancellation and cleanup.
-
-## 2.0.0-beta.12
-
-Hajime 2 lets the app own a tree of services and short-lived operations, from session startup to a payment that resumes after relaunch.
+Hajime 2 coordinates app startup, signed-in sessions and temporary operations that intercept app events.
 
 ### Added
 
-- Start a resident with `Hajime.start`. Spawn children for features or sessions. A `Swappable` child replaces the matching execution under its parent. Use `ready()` for one execution or `ready(Session.self)` to follow replacements.
-- Return a typed value from an ephemeral. Match a callback in `Awaiting { … } then: { … }`. Restore pending operations with `spawn(operation, from: .awaiting)` before root readiness. Use the same `app.send(url)` on cold and warm launches.
-- Send typed events through the tree. A new matcher sees older queued events of its type before later events sent through the same root. Use a request when work needs a reply from a host or SDK.
-- Extract reusable steps with `@StepBuilder`. Check conditions at execution time with `.when`, observe skipped steps and identify nonfatal failures in progress.
-- Label executions with `Cycle.name` and trace live intervals or completed measurements. Filter by definition type with `measurement.execution.is(Session.self)` or by execution ID for one lifetime.
+- Start a `Resident` with `Hajime.start`. Spawn a child resident for a service that stays ready or an `Ephemeral` for work that finishes with a value.
+- Forward app events with `send`. A temporary operation can intercept a matching callback in `Awaiting` before ordinary handlers run. Observe `hasAcceptedAnswer` for receipt and await `value` for completion.
+- Restore a saved operation with `spawn(operation, from: .awaiting)` before root readiness. Use the same event path for cold and warm returns. The app supplies persistence and callback validation.
+- Delegate an interaction with `request`. The nearest registered handler answers. A native app can [supply handlers to shared orchestration](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/scenarios.md#inject-native-handlers).
+- Reuse steps with `@StepBuilder`, check conditions at execution time with `.when` and distinguish skipped steps and nonfatal failures in progress.
+- Follow state and progress per execution. Trace live intervals or completed measurements by definition type, execution ID or parent ID.
 
 ### Changed
 
-- Each execution starts once. Registration and observation use the main actor. Step operations keep their own isolation.
-- `Background(waitingUpTo:)` gives a sequence one readiness budget. Expiry lets work continue. Directly nested `Parallel` groups share cancellation.
-- State and progress streams belong to one execution and end after teardown. A replacement gets fresh execution and step IDs.
+- Each execution starts once. A parent owns one active child per concrete type. Spawning that type again replaces the child and waits for its subtree to finish cleanup before starting new work.
+- Use `session.ready()` for a specific attempt or `app.ready(Session.self)` to follow replacements. Cancelling a reader leaves the execution alive. Cancelling a pending request withdraws it and waits for cleanup.
+- Group independent work with `Parallel`. In resident startup, `Background(waitingUpTo:)` lets a sequence continue running after its readiness budget expires.
 
 ### Fixed
 
-- Stopping a ready resident revokes readiness. Replacement waits for previous background work and child cleanup to return, preventing overlap with the next startup.
-- Progress reports cancellation when the operation returns. Failure before a readiness deadline remains fatal even if reporting it takes longer than the budget.
+- Stopping a ready resident revokes readiness and joins background work. Cleanup that would wait on its own replacement detects the dependency cycle.
+- A step cancelled while its condition is suspended reports cancellation even when the condition returns false.
+- A failure before a readiness deadline remains fatal even when reporting or sibling cleanup crosses the deadline.
 
 ### Migration notes
 
-- Pin `2.0.0-beta.12`. Swift 6.3, iOS 17 and macOS 14 remain the minimum versions.
-- Review existing `name: String` properties on cycle definitions. Logs, signposts and measurements use this public label. Keep private data out of names.
-- Follow the [migration guide from 1.1.0](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.12/docs/migration.md) to move `Bootstrap` and `BootPlan` into a resident, replace `BootSignal` waits and update cancellation handling.
+- Pin `2.0.0-beta.13`. The minimum versions remain Swift 6.3, iOS 17 and macOS 14.
+- Move `Bootstrap` and `BootPlan` into a resident’s `Startup`. Replace `BootSignal` according to who supplies the answer. See the [migration guide from 1.1.0](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/migration.md).
+- Replace `bootstrap.cancel()` with `await execution.stop()` to join teardown. Use `CancellationReason.isCancellation(error)` to recognize both Swift and Hajime cancellation.
 
-[Full changelog](https://github.com/mtzaquia/hajime/compare/v1.1.0...v2.0.0-beta.12)
+[Full changelog](https://github.com/mtzaquia/hajime/compare/v1.1.0...v2.0.0-beta.13)
