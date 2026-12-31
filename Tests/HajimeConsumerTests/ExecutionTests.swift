@@ -85,6 +85,30 @@ private struct Work: Resident {
     try await until { owner.isTerminal }
 }
 
+@Test @MainActor func cancellationDuringAConditionIsNotASkip() async throws {
+    struct Conditional: Resident {
+        let started: Gate
+        var steps: Startup {
+            Step("conditional") { _ = Issue.record("Cancelled step ran") }
+                .when {
+                    await started.release()
+                    try? await Task.sleep(for: .seconds(30))
+                    return false
+                }
+        }
+    }
+    let app = Hajime.start(Conditional(started: Gate()))
+    await app.definition.started.wait()
+    await app.stop()
+    var steps = [StepProgress]()
+    for await step in app.progress { steps.append(step) }
+    let phase = try #require(steps.first).phase
+    guard case .cancelled = phase else {
+        Issue.record("Expected cancellation, got \(phase)")
+        return
+    }
+}
+
 @Test @MainActor func failedParallelBranchInterruptsBudget() async throws {
     struct Boot: Resident {
         let started, interrupted: Gate

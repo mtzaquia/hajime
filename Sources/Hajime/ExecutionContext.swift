@@ -143,7 +143,9 @@ extension CycleNode {
             return try await execution.run(priority: op.priority) {
                 for condition in op.conditions {
                     try Task.checkCancellation()
-                    guard await condition() else {
+                    let shouldRun = await condition()
+                    try Task.checkCancellation()
+                    guard shouldRun else {
                         timing.info.log(.skipped(op.name))
                         await progress.report(occurrence, op.name, .skipped)
                         return () as any Sendable

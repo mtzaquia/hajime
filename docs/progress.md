@@ -24,7 +24,9 @@ failure need never emit a phase.
 A running step stays active as `.continuing` once its group releases readiness.
 Skips, success, failure and cancellation are terminal phases. A failed step carries
 the original error in `failure.error`. Check `step.isNonFatalFailure` even on replay.
-Cancellation is reported when the work returns.
+Cancellation is reported when the work returns. If cancellation arrives while
+an asynchronous `.when` predicate is running, its step reports `.cancelled`
+even when the predicate returns `false`.
 
 ## Weight a progress bar
 
