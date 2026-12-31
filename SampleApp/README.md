@@ -4,7 +4,7 @@ Open [SampleApp.xcworkspace](SampleApp.xcworkspace) and run **SampleApp** on an
 iOS 17+ simulator. The [lab](SampleAppPackage/Sources/SampleAppFeature/ContentView.swift)
 uses the parent checkout of Hajime and simulated services.
 
-The root owns a services resident and at most one active unlock prompt.
+The root owns `Services`, `Access` and at most one active unlock prompt.
 The services resident extracts session restoration and feature flags into
 `@StepBuilder var launchInputs`. The enclosing `Parallel` runs both steps
 concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
@@ -30,11 +30,22 @@ so a late measurement from a previous boot stays out of the new timeline.
 
 ## Route an account link
 
-The lab models a lock that can exist before any navigation starts. Each
-navigation waits on the same ephemeral. Cancelling one navigation leaves
-the lock in place. In the [banking guide](../docs/scenarios.md#inject-native-handlers),
-the access resident asks the window to present a lock for one pending
-request. Cancelling the requester withdraws that prompt.
+The root handles `OpenAccount` and starts a navigation operation under
+the services attempt that received the link. Inside its step, navigation
+waits for two residents together.
+
+```swift
+let (services, _) = try await Hajime.ready(
+    app[ready: Services.self],
+    app[ready: Access.self]
+)
+```
+
+`Services` prepares routing. `Access` starts unlocked. Each lock replaces
+`Access` with a resident whose startup waits for a fresh `Unlock` ephemeral.
+A relock during boot keeps the same navigation waiting for the new access
+attempt. See [grouped readiness](../docs/bootstrap.md#wait-for-two-residents)
+for an example across two roots.
 
 Run once to install the app. Quit it, then run this with one simulator booted.
 
@@ -42,13 +53,12 @@ Run once to install the app. Quit it, then run this with one simulator booted.
 xcrun simctl openurl booted 'hajime-sample://account'
 ```
 
-On cold launch the first link starts services. The resident queues delivery
-until navigation is ready. Go back and open the same URL again for a warm link.
-**Open account** uses the same entry point. Services handle `OpenAccount`.
+On cold launch the first link starts services. Go back and open the same URL
+again for a warm link. **Open account** uses the same entry point.
 Unlocking sends `Unlocked()` to the root. The current lock intercepts it in
 `Awaiting` even while services are starting. The lock switch reads
 `hasAcceptedAnswer` on the prompt, so it updates as soon as the answer matches.
-Navigation already waiting on that prompt still awaits its `value`.
+`Access` waits for the prompt’s `value` before navigation can open the account.
 
 Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
 ephemeral per lock. The lab observes the active prompt with `application[current: Unlock.self]`.

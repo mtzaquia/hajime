@@ -37,7 +37,8 @@ struct BootLabTests {
         await wait { lab.events.contains { $0.message == "Waiting for unlock" } }
         lab.access.setLocked(false)
         lab.access.setLocked(true)
-        await wait { lab.events.filter { $0.message == "Waiting for unlock" }.count == 2 }
+        await wait { !lab.isRunning }
+        #expect(lab.events.filter { $0.message == "Waiting for unlock" }.count == 1)
         #expect(lab.access.isLocked && !lab.showAccount)
         lab.access.setLocked(false)
         await wait { lab.showAccount }

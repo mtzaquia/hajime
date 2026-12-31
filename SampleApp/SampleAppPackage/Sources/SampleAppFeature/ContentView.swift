@@ -23,7 +23,7 @@ public struct ContentView: View {
             .navigationDestination(isPresented: $lab.showAccount) {
                 ContentUnavailableView(
                     "Account", systemImage: "person.crop.circle",
-                    description: Text("Routing was ready when the link opened.")
+                    description: Text("Services and account access were both ready when the link opened.")
                 )
                 .navigationTitle("Account")
             }
@@ -210,7 +210,9 @@ public struct ContentView: View {
     }
 }
 
-struct Application: Resident {}
+struct Application: Resident {
+    let events: Events
+}
 
 private struct Unlocked: Sendable {}
 
@@ -220,28 +222,40 @@ private struct Unlock: Ephemeral {
     }
 }
 
-private struct OpenAccount: Sendable {}
+private struct OpenAccount: Sendable {
+    let servicesID: UUID
+}
+
+private struct Access: Resident {
+    let prompt: Execution<Unlock>?
+
+    var steps: Startup {
+        if let prompt {
+            Step("unlock") { try await prompt.value }
+        }
+    }
+}
 
 @Observable
 @MainActor
 final class AccountAccess {
     let application: Execution<Application>
 
-    fileprivate var gate: Execution<Unlock>? {
-        guard let prompt = application[current: Unlock.self], !prompt.hasAcceptedAnswer else { return nil }
-        return prompt
+    var isLocked: Bool {
+        guard let prompt = application[current: Unlock.self] else { return false }
+        return !prompt.hasAcceptedAnswer
     }
 
-    var isLocked: Bool { gate != nil }
-
-    init(instrumentation: Instrumentation) {
-        application = Hajime.start(Application(), instrumentation: instrumentation)
+    init(events: Application.Events, instrumentation: Instrumentation) {
+        application = Hajime.start(Application(events: events), instrumentation: instrumentation)
+        application.spawn(Access(prompt: nil))
     }
 
     func setLocked(_ locked: Bool) {
         guard locked != isLocked else { return }
         if locked {
-            application.spawn(Unlock())
+            let prompt = application.spawn(Unlock())
+            application.spawn(Access(prompt: prompt))
         } else {
             application.send(Unlocked())
         }
@@ -330,32 +344,24 @@ final class BootLab {
             append("Account unavailable", kind: .failure)
             return
         }
-        access.application.send(OpenAccount())
+        guard let services else { return }
+        access.application.send(OpenAccount(servicesID: services.info.id))
     }
 
     private struct Navigate: Ephemeral {
         weak var lab: BootLab?
-
-        let servicesID: UUID
+        let app: Execution<Application>
 
         var steps: Steps<Void> {
-            Step("unlock") { @MainActor in
-                // Retain only the current gate while suspended, never its root.
-                while lab?.services?.info.id == servicesID, let gate = lab?.access.gate {
-                    lab?.append("Waiting for unlock", kind: .plan)
-                    do {
-                        try await gate.value
-                    } catch CancellationReason.replaced {
-                        // A relock can replace the prompt before dismissal finishes.
-                        continue
-                    }
-                }
-            }
             Step("open-account") { @MainActor in
-                try Task.checkCancellation()
-                guard let lab, lab.services?.info.id == servicesID, !lab.access.isLocked else {
-                    throw CancellationError()
+                if lab?.access.isLocked == true {
+                    lab?.append("Waiting for unlock", kind: .plan)
                 }
+                let (services, _) = try await Hajime.ready(
+                    app[ready: Services.self],
+                    app[ready: Access.self]
+                )
+                guard let lab, services === lab.services else { return }
                 lab.showAccount = true
                 lab.append("Account opened", kind: .completed)
             }
@@ -421,7 +427,14 @@ final class BootLab {
     }
 
     private func makeAccess() -> AccountAccess {
-        AccountAccess(instrumentation: .measurements { [weak self] measurement in
+        let events: Application.Events = .on(OpenAccount.self) { [weak self] link in
+            .handled { @MainActor [weak self] app in
+                guard let services = app[current: Services.self], services.info.id == link.servicesID else { return }
+                // The handler supplies a non-owning root handle. A restart stops navigation.
+                services.spawn(Navigate(lab: self, app: app))
+            }
+        }
+        return AccountAccess(events: events, instrumentation: .measurements { [weak self] measurement in
             guard measurement.execution.is(Services.self) else { return }
             Task { @MainActor [weak self] in
                 guard let self, services?.info.id == measurement.execution.id else { return }
@@ -462,14 +475,6 @@ final class BootLab {
             Step("load-feature-flags") { @MainActor in
                 try await Task.sleep(for: .milliseconds(800))
                 if lab?.failFlags == true { throw DemoError.flagsUnavailable }
-            }
-        }
-
-        var events: Events {
-            .on(OpenAccount.self) { _ in
-                .handled { @MainActor services in
-                    services.spawn(Navigate(lab: lab, servicesID: services.info.id))
-                }
             }
         }
     }
