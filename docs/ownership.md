@@ -1,25 +1,38 @@
 # Own and replace executions
 
-Each `spawn` returns an `Execution<Definition>`. Definitions can be values or classes.
-Two ordinary `spawn` calls start two executions even with the same definition instance.
+Each `Hajime.start` creates an independent tree. Retain its root handle for
+as long as that tree should live. To restart the whole tree in order, await
+`app.stop()` before starting the next root.
 
-## Choose an identity
+## Replace a child
 
-| Definition | What a second spawn does | Lookup |
-| --- | --- | --- |
-| Ordinary resident or ephemeral | Starts independently | Keep its handle |
-| `Swappable` | Replaces the previous child of that type | `app[Session.self]` |
-| `Swappable` with an explicit ID | Replaces only a matching ID | `app[Workspace.self, id: workspaceID]` |
+Each parent has at most one active direct child of each concrete type.
+Spawning the same type again replaces the previous execution. This applies to
+residents and ephemerals, including repeated use of the same class instance.
 
-Matching is local to one parent. Use an immutable business ID. Mutating an ID
-during execution is unsupported. A lookup sees the replacement immediately,
-while its work waits for predecessor cleanup. Rapid replacements preserve that chain.
-The [display name](diagnostics.md#name-an-execution) never participates in matching.
+| Call | Effect |
+| --- | --- |
+| `app.spawn(Session(user: "Ada"))` | Start a new session and stop the previous session with its descendants. |
+| `app[Session.self]` | Read the active session immediately, or `nil` if absent or stopping. |
+| `try await app.ready(Session.self)` | Wait for a ready session, following replacements. |
+| `session.spawn(Transfer(id: 42))` | Start a transfer, replacing any previous transfer under this session. |
+| `session.spawn(Transfer(id: 42), from: .awaiting)` | Start a new transfer at its callback boundary, replacing any previous transfer. |
 
-The table describes ordinary `spawn`. [Restoration](scenarios.md#link-an-account)
-with `from: .awaiting` reuses a matching swappable child until it leaves the tree.
-The original definition and instrumentation stay in effect. Use plain `spawn`
-to start a new attempt.
+The examples use the [quick start's definitions](../README.md#five-minute-start).
+The definition's properties, display name and any `Identifiable.id` have no
+effect on replacement. Each execution gets its own `info.id` for diagnostics.
+Two parents can each run a `Transfer`. Under one parent, model concurrent
+transactions in a service or give separate features distinct cycle types.
+
+Lookup switches to the replacement immediately. Its matcher can accept an
+early callback, but its steps wait for the predecessor's work and cleanup.
+Rapid replacements preserve that order. A previous handle keeps its own
+outcome. An active execution ends with `.replaced`, while an execution
+already stopping keeps the outcome it has committed.
+
+[Restore](scenarios.md#link-an-account) only a saved operation that needs a
+new execution. To reach a live operation, send the event through the root.
+Restoring again discards the old wait and starts with no accepted answer.
 
 ## Stop and clean up
 

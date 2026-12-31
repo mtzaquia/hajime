@@ -4,7 +4,7 @@ Open [SampleApp.xcworkspace](SampleApp.xcworkspace) and run **SampleApp** on an
 iOS 17+ simulator. The [lab](SampleAppPackage/Sources/SampleAppFeature/ContentView.swift)
 uses the parent checkout of Hajime and simulated services.
 
-The root owns a swappable services resident and independent unlock prompts.
+The root owns a services resident and at most one active unlock prompt.
 The services resident extracts session restoration and feature flags into
 `@StepBuilder var launchInputs`. The enclosing `Parallel` runs both steps
 concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
@@ -17,8 +17,8 @@ concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
 2. Disable **Restore session**, enable **Simulate a flag load failure** and tap
    **Restart boot**. Restoration is skipped. Startup fails with the domain
    error and the trace shows **Feature flags unavailable**.
-3. Disable the failure and restart. The child conforms to `Swappable` so old work
-   finishes cleanup before the next startup. Each lifetime has its own
+3. Disable the failure and restart. Spawning `Services` again replaces the previous
+   child and waits for cleanup before the next startup. Each lifetime has its own
    timeline and progress IDs. The lab counts launches for display.
 4. **Reset** stops the whole tree, clears the trace and starts with a fresh owner.
 
@@ -47,7 +47,10 @@ also restores an outstanding operation before readiness and sends the same URL
 through the root on cold and warm starts.
 
 Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
-ephemeral per lock. Services spawn a swappable navigation ephemeral that reads the current lock.
+ephemeral per lock. The lab finds the active prompt with `application[Unlock.self]`.
+An immediate relock replaces the old prompt and navigation waits for the new
+one. A second link under the same services execution replaces the previous
+navigation operation.
 Restarting cancels navigation waiting under the previous services execution.
 Unlocking by itself must leave the account closed. Open a new link to continue.
 Reset clears the whole tree and the lock.

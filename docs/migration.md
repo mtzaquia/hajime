@@ -29,9 +29,9 @@ Steps in one background group share a budget and a failure ends that group.
 
 ## Replace a run and choose what to await
 
-Using the [quick start's definitions](../README.md#five-minute-start), make
-`Session` conform to `Swappable`. Each spawn under the same parent replaces
-the previous session. Without `Swappable`, both sessions run independently.
+Using the [quick start's definitions](../README.md#five-minute-start), start
+a new `Session` for every sign-in. Each parent owns one active child per
+concrete type. Spawning the next session replaces the previous one.
 
 ```swift
 @MainActor
@@ -45,8 +45,8 @@ func switchUser(_ user: String, in app: Execution<Application>) async throws {
   `app.ready(Session.self)`. It can wait before creation and follows replacements.
 - To wait for one attempt, keep the handle from `spawn` and call `session.ready()`.
   Replacement ends that wait with `CancellationReason.replaced`.
-- If several sessions can coexist, give each a stable `id` and pass it to
-  [lookup and readiness](bootstrap.md#choose-the-right-wait).
+- For independent sessions, such as separate windows, give each its own
+  [parent or root](ownership.md#replace-a-child).
 
 `start` and `spawn` return after registration. A parent waits for a child's
 readiness only when its startup explicitly awaits it.

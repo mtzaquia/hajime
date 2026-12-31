@@ -31,7 +31,7 @@ public struct ExecutionInfo: Sendable, Equatable, Identifiable {
     public let parentID: UUID?
     /// The definition's ``Cycle/name`` at registration. Distinct executions can share a name.
     public let name: String
-    private let definitionType: ObjectIdentifier
+    let definitionType: ObjectIdentifier
 
     init<C: Cycle>(_ definition: C, parentID: UUID?, id: UUID = UUID()) {
         self.id = id

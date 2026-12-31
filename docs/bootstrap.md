@@ -6,8 +6,8 @@ join, call `await app.stop()` outside the tree.
 
 ## Choose a readiness boundary
 
-`spawn` registers children synchronously on the main actor. Their initialization can
-overlap. A resident becomes ready once its required declarations complete. An empty
+`spawn` registers children synchronously on the main actor. Different child types can
+initialize concurrently. A resident becomes ready once its required declarations complete. An empty
 resident has no work to await. To make a child mandatory, explicitly await its readiness.
 
 ```swift
@@ -33,9 +33,9 @@ an appropriately isolated operation. Step bodies and cleanup retain their isolat
   startup is replayed until the next registration. Stopping a child ends current waits.
   Later waits can observe the next child.
 - `app[Session.self]` reads immediately, even during initialization. An absent or
-  stopping child yields nil. Keyed children require `id:` for both forms of lookup.
+  stopping child yields `nil`.
 
-Use a separate swappable access resident to relock. Replace it when access expires.
+Use a separate access resident to relock. Call `app.spawn(Access())` when access expires.
 Observe the current handle's readiness to hide protected content. A previous successful
 wait cannot revoke work already in progress. Put operations that must stop on relock
 under the access resident, or revalidate access before sensitive actions.

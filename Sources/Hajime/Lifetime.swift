@@ -81,7 +81,11 @@ public enum EphemeralState: Sendable {
     case cancelled(CancellationReason)
 }
 
-/// A sendable definition. Each execution owns its own state.
+/// A lifecycle definition. Each execution owns its own state.
+///
+/// Each parent has at most one active direct child of each concrete definition
+/// type. Spawning that type again replaces the previous execution, even when
+/// the definition has different properties or conforms to `Identifiable`.
 public protocol Cycle: Sendable {
     /// The display name for logs, signposts and instrumentation. Defaults to the type name.
     ///
@@ -133,17 +137,3 @@ extension Resident {
 
 /// Finite work ending in the result of its last step.
 public protocol Ephemeral: Cycle where State == EphemeralState, Body: StepList {}
-
-/// A single implicit identity per definition type and direct parent.
-public struct ByType: Hashable, Sendable {
-    init() {}
-}
-
-/// Opt into replacement. If supplied, `id` must stay stable for the entire
-/// execution, including cleanup. This applies to reference types too.
-public protocol Swappable: Cycle, Identifiable where ID: Sendable {}
-
-extension Swappable {
-    /// All definitions of this type share a single identity under each parent.
-    public var id: ByType { ByType() }
-}

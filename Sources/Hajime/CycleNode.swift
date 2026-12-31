@@ -24,20 +24,6 @@ import Foundation
 import Observation
 import os
 
-/// A key is always local to the immediate parent. Capture it once during registration.
-struct Key: Hashable {
-    let type: ObjectIdentifier
-    let id: AnyHashable
-    init<C: Swappable>(_ type: C.Type, _ id: C.ID) {
-        self.type = ObjectIdentifier(type)
-        self.id = AnyHashable(id)
-    }
-}
-
-extension Swappable {
-    var key: Key { Key(Self.self, id) }
-}
-
 enum Phase {
     case initializing, running, awaiting, ready
     case stopping(Outcome)
@@ -77,17 +63,18 @@ enum Phase {
     var draining = false
     let waiters = Waiters()
     let progress = ProgressFeed()
-    var failures: [Key: any Error] = [:]
+    var failures: [ObjectIdentifier: any Error] = [:]
     var publishState: ((Phase) -> Void)?
     nonisolated let timing: Timing
     nonisolated var id: UUID { timing.info.id }
     var executionSpan: Span?
-    let key: Key?
+    var definitionType: ObjectIdentifier { timing.info.definitionType }
     let resident: Bool
     weak var parent: CycleNode?
 
-    // Keep ordered delivery separate from lookup by business identity.
-    private var currentChildren: [Key: Child] = [:]
+    // Retain stopping children for teardown. Only the newest registration
+    // of each type participates in lookup.
+    private var currentChildren: [ObjectIdentifier: Child] = [:]
     private(set) var children: [Child] = []
     private let membership = Revision()
     private let status = Revision()
@@ -112,7 +99,6 @@ enum Phase {
         )
         self.parent = parent
         self.resident = resident
-        key = (definition as? any Swappable)?.key
         phase = resident ? .initializing : .running
         cleanup = { await definition.onStop($0) }
     }
@@ -144,11 +130,9 @@ enum Phase {
         return caller.belongs(to: id) || children.contains { $0.node.containsCaller }
     }
 
-    func current(_ key: Key) -> Child? { currentChildren[key] }
-
-    func active(_ key: Key) -> Child? {
+    func active(_ type: ObjectIdentifier) -> Child? {
         _ = membership.value
-        guard !closed, let child = current(key), !child.node.closed else { return nil }
+        guard !closed, let child = currentChildren[type], !child.node.closed else { return nil }
         return child
     }
 
@@ -162,14 +146,12 @@ enum Phase {
         let entry = Child(node: child, handle: handle)
         children.append(entry)
         var pending: [CycleNode] = []
-        var previous: CycleNode?
-        if let key = child.key {
-            failures[key] = nil
-            previous = currentChildren.updateValue(entry, forKey: key)?.node
-            if let previous {
-                child.timing.info.log(.replacing(previous.id))
-                previous.detach(.cancelled(.replaced), pending: &pending)
-            }
+        let type = child.definitionType
+        failures[type] = nil
+        let previous = currentChildren.updateValue(entry, forKey: type)?.node
+        if let previous {
+            child.timing.info.log(.replacing(previous.id))
+            previous.detach(.cancelled(.replaced), pending: &pending)
         }
         // Establish the join chain before a synchronous observer can reenter.
         child.predecessor = previous?.teardown ?? predecessor
@@ -179,7 +161,7 @@ enum Phase {
 
     private func remove(_ child: CycleNode) {
         children.removeAll { $0.node === child }
-        if let key = child.key, currentChildren[key]?.node === child { currentChildren[key] = nil }
+        if currentChildren[child.definitionType]?.node === child { currentChildren[child.definitionType] = nil }
     }
 
     /// All cycle work waits behind the same replacement. Requests can leave
@@ -232,7 +214,7 @@ enum Phase {
         publishState?(next)
         if case .ready = next {
             waiters.wake()
-            if let key { parent?.waiters.wake(key) }
+            parent?.waiters.wake(definitionType)
             endExecution(nil)
             guard !closed else { return }
         }
@@ -299,16 +281,15 @@ enum Phase {
     }
 
     private func notifyStop() {
-        waiters.wakeChildren()
-        if case .stopping(let outcome) = phase, let key, let parent,
-            !parent.closed, parent.active(key) == nil
+        waiters.wakeOnStop(resident: resident)
+        if resident, case .stopping(let outcome) = phase, let parent,
+            !parent.closed, parent.currentChildren[definitionType]?.node === self
         {
-            if case .failed(let failure) = outcome, resident {
-                parent.failures[key] = failure.error
+            if case .failed(let failure) = outcome {
+                parent.failures[definitionType] = failure.error
             }
-            parent.waiters.wake(key, error: outcome.error)
+            parent.waiters.wake(definitionType, error: outcome.error)
         }
-        if resident { waiters.wake(all: true) }
 
         suspension?.answers.withdraw()
         suspension = nil

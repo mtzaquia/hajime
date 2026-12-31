@@ -28,7 +28,7 @@ in your Swift package dependencies.
 Add `.product(name: "Hajime", package: "hajime")` to your target. Upgrading
 from 1.1.0? Start with the [migration guide](docs/migration.md).
 
-This guide describes the checkout, including unreleased changes.
+This guide describes the checkout, including unreleased replacement rules.
 For the pinned version, use the [beta.12 guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.12/README.md).
 
 ## Five-minute start
@@ -41,7 +41,7 @@ import Hajime
 
 struct Application: Resident {}
 
-struct Session: Resident, Swappable {
+struct Session: Resident {
     let user: String
 
     var steps: Startup {
@@ -90,10 +90,14 @@ Extract [reusable steps](docs/plans.md#reuse-steps) with `@StepBuilder`.
 Use [`.when`](docs/plans.md#choose-when-to-evaluate-a-condition) for conditions
 that depend on earlier steps, such as whether session restoration succeeded.
 
-New children are independent by default. A `Swappable` child replaces the previous execution
-of its type under the same parent. Supply a stable `id` when multiple identities can coexist.
-Keep that ID immutable even for class definitions. Lookup with `app[Session.self]` returns
-the current execution immediately. `try await app.ready(Session.self)` follows replacements.
+**Each parent has at most one active child of each concrete type.** Spawning
+another `Session` replaces the current session and stops its subtree. Spawning
+another `Transfer` under that session replaces the transfer, even with a
+different transaction ID. Use the ID to match callbacks. Separate roots and
+different parents [own their children independently](docs/ownership.md).
+
+Read `app[Session.self]` for the current handle or `try await app.ready(Session.self)`
+to follow replacements until ready.
 
 ### Choose how to run an interaction
 
@@ -115,9 +119,10 @@ a child's `value` leaves the child alive.** A session ending stops both.
 
 Call `app.send(url)` on both cold and warm launches. Use `Steps<Output, URL>`
 and a final `Awaiting { … } then: { … }` to match a return and continue once.
-For a saved operation, `session.spawn(operation, from: .awaiting)` skips preparation.
-Restore outstanding operations before root readiness. The same matcher handles
-URLs that arrived before or after registration, in send order through that root.
+For a saved operation, `session.spawn(operation, from: .awaiting)` starts a fresh
+execution that skips preparation. Restore once before root readiness. Spawning
+again replaces the wait. The same matcher handles URLs that arrived before
+or after registration, in send order through that root.
 See the [banking example](docs/scenarios.md#link-an-account).
 
 On `main`, [observe `hasAcceptedAnswer`](docs/scenarios.md#observe-answer-acceptance)

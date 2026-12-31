@@ -25,7 +25,8 @@ import Observation
 
 /// Starts resident lifecycles and configures process-wide diagnostics.
 public enum Hajime {
-    /// Register a root and begin startup on the main actor.
+    /// Register an independent root and begin startup on the main actor.
+    /// Starting another root of the same type leaves this tree running.
     ///
     /// Keep the returned execution alive. Registration returns before startup
     /// completes. Call `ready()` to wait for required work.
@@ -47,7 +48,7 @@ public enum Hajime {
 
 /// One execution of a definition. Keep the root alive until shutdown.
 @MainActor public final class Execution<Definition: Cycle>: Observable {
-    /// The definition installed at registration. Its business identity must stay stable.
+    /// The definition supplied when this execution was registered.
     public nonisolated let definition: Definition
     let node: CycleNode
     /// Timing identity shared with this execution's measurements.
@@ -82,8 +83,10 @@ public enum Hajime {
         if root { node.close(.cancelled(.explicit)) }
     }
 
-    /// Register a new child. A matching swappable predecessor is stopped and joined
-    /// before the new work begins. Registration does not wait for readiness.
+    /// Register a resident, replacing any direct child of the same type.
+    ///
+    /// Lookup returns the new execution immediately. Its startup waits for
+    /// predecessor cleanup. Call `ready()` on the handle to wait for startup.
     @discardableResult
     public func spawn<C: Resident>(_ definition: C, instrumentation: Instrumentation? = nil) -> Execution<C> {
         let child = register(definition, resident: true, map: Execution<C>.mapState, instrumentation: instrumentation)
@@ -91,7 +94,9 @@ public enum Hajime {
         return child
     }
 
-    /// Start a child that can receive events and outlive an individual reader.
+    /// Register an ephemeral, replacing any direct child of the same type.
+    ///
+    /// The new matcher can receive events immediately. Work waits for predecessor cleanup.
     /// Await `value` for completion. Cancelling that wait leaves the child running.
     @discardableResult
     public func spawn<C: Ephemeral, T, each A>(
@@ -101,18 +106,15 @@ public enum Hajime {
         spawnEphemeral(definition, instrumentation: instrumentation)
     }
 
-    /// Restore a split ephemeral without running its preparation or supplying an answer.
-    /// A matching swappable execution is reused, including during teardown. Once removed,
-    /// restoring again creates a fresh execution. Restore only outstanding operations.
+    /// Register a fresh split ephemeral at its suspension point, skipping preparation.
+    ///
+    /// This replaces any direct child of the same type and starts without an
+    /// answer. Use the subscript to find a live child and `send` to deliver a callback.
     @discardableResult
     public func spawn<C: Ephemeral, T, E>(
         _ definition: C, from position: StartPosition, instrumentation: Instrumentation? = nil
     ) -> Execution<C> where C.Body == StepsBody<C, T, E> {
-        if !node.closed, let key = (definition as? any Swappable)?.key,
-            let match = node.current(key)?.handle as? Execution<C> {
-            return match
-        }
-        return spawnEphemeral(definition, from: position, instrumentation: instrumentation)
+        spawnEphemeral(definition, from: position, instrumentation: instrumentation)
     }
 
     private func spawnEphemeral<C: Ephemeral, T, each E>(
@@ -139,14 +141,10 @@ public enum Hajime {
         return handle
     }
 
-    /// The active direct child with this definition type, including initialization.
-    public subscript<C: Swappable>(_ type: C.Type) -> Execution<C>? where C.ID == ByType {
-        self[type, id: ByType()]
-    }
-
-    /// The active direct child matching this business identity.
-    public subscript<C: Swappable>(_ type: C.Type, id id: C.ID) -> Execution<C>? {
-        node.active(Key(type, id))?.handle as? Execution<C>
+    /// The active direct child of this type, including during initialization.
+    /// Returns `nil` when the child is absent or has begun stopping.
+    public subscript<C: Cycle>(_ type: C.Type) -> Execution<C>? {
+        node.active(ObjectIdentifier(type))?.handle as? Execution<C>
     }
 
     /// The final outcome, fixed when teardown begins and available through cleanup.

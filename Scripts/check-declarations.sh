@@ -53,6 +53,12 @@ check 'Startup' 'Parallel(cache)' "$startup" Resident || { cat "$dir/log"; exit 
 reject 'Startup' 'Background { Parallel(cache) }' "$startup" Resident
 reject 'Startup' 'helper' "$startup @StepBuilder var helper: Steps<Void> { Parallel(cache) };" Resident
 
+# Child lookup uses the definition type alone. Only residents have readiness.
+child='struct Child: Resident, Identifiable { let id: Int };'
+reject 'Startup' 'Step("bad") { app in _ = await app[Child.self, id: 1] }' "$child" Resident
+reject 'Startup' 'Step("bad") { app in try await app.ready(Child.self, id: 1) }' "$child" Resident
+reject 'Steps<Void>' 'Step("bad") { work in try await work.ready(Self.self) }'
+
 # A split is the only legal restoration boundary. Matching is synchronous.
 check 'Steps<Int, String>' 'Awaiting { event -> EventMatch<Int> in guard let n = Int(event) else { return .pass }; return .handled(n) } then: { n in Step("end") { n } }' || { cat "$dir/log"; exit 1; }
 reject 'Steps<Void, Int>' 'Awaiting { value in await Task.yield(); return .handled(value) } then: { _ in Step("bad") {} }'

@@ -2,12 +2,12 @@ import Hajime
 import Observation
 import Testing
 
-private struct Locked: Resident, Swappable {
+private struct Locked: Resident {
     let gate: Gate
     var steps: Startup { Step("lock") { await gate.wait() } }
 }
 
-private struct Failed: Resident, Swappable {
+private struct Failed: Resident {
     var steps: Startup { Step("fail") { throw Problem.offline } }
 }
 
@@ -158,7 +158,7 @@ private struct Failed: Resident, Swappable {
     }
     let app = Hajime.start(Root())
     let session = app.spawn(Session())
-    let child = session.spawn(Independent())
+    let child = session.spawn(Workspace(id: 1))
     let snapshot = Snapshot()
     withObservationTracking {
         _ = session.state
@@ -200,5 +200,44 @@ private struct Failed: Resident, Swappable {
     let work = app.spawn(Parent())
     try await until { work.isTerminal }
     #expect(try await work.value == 7)
+    await app.stop()
+}
+
+@Test @MainActor func closingAnEphemeralReleasesChildLookupsBeforeValueReaders() async throws {
+    struct Transfer: Ephemeral {
+        let complete, cleanup: Gate
+        var steps: Steps<Int> {
+            Step("complete") {
+                await complete.wait()
+                return 42
+            }
+        }
+        func onStop(_ outcome: Outcome) async { await cleanup.wait() }
+    }
+
+    let app = Hajime.start(Root())
+    let transfer = app.spawn(Transfer(complete: Gate(), cleanup: Gate()))
+    let log = Log()
+    func lookup<C: Resident>(_ type: C.Type) -> Task<Void, any Error> {
+        Task { @MainActor in
+            log.entries.append(1)
+            try await transfer.ready(type, timeout: .seconds(2))
+        }
+    }
+    let lookups = [lookup(Workspace.self), lookup(Session.self), lookup(Root.self)]
+    let reader = Task {
+        log.entries.append(0)
+        let result = try await transfer.value
+        #expect(transfer.isTerminal)
+        return result
+    }
+    try await until { log.entries.count == 4 }
+    await transfer.definition.complete.release()
+    for lookup in lookups {
+        await #expect(throws: CancellationReason.parentStopped) { try await lookup.value }
+    }
+    #expect(!transfer.isTerminal)
+    await transfer.definition.cleanup.release()
+    #expect(try await reader.value == 42)
     await app.stop()
 }

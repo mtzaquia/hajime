@@ -225,11 +225,10 @@ private struct OpenAccount: Sendable {}
 @Observable
 @MainActor
 final class AccountAccess {
-    private var prompt: Execution<Unlock>?
     let application: Execution<Application>
 
     fileprivate var gate: Execution<Unlock>? {
-        guard let prompt, !prompt.hasAcceptedAnswer else { return nil }
+        guard let prompt = application[Unlock.self], !prompt.hasAcceptedAnswer else { return nil }
         return prompt
     }
 
@@ -242,7 +241,7 @@ final class AccountAccess {
     func setLocked(_ locked: Bool) {
         guard locked != isLocked else { return }
         if locked {
-            prompt = application.spawn(Unlock())
+            application.spawn(Unlock())
         } else {
             application.send(Unlocked())
         }
@@ -334,7 +333,7 @@ final class BootLab {
         access.application.send(OpenAccount())
     }
 
-    private struct Navigate: Ephemeral, Swappable {
+    private struct Navigate: Ephemeral {
         weak var lab: BootLab?
 
         let servicesID: UUID
@@ -344,7 +343,12 @@ final class BootLab {
                 // Retain only the current gate while suspended, never its root.
                 while lab?.services?.info.id == servicesID, let gate = lab?.access.gate {
                     lab?.append("Waiting for unlock", kind: .plan)
-                    try await gate.value
+                    do {
+                        try await gate.value
+                    } catch CancellationReason.replaced {
+                        // A relock can replace the prompt before dismissal finishes.
+                        continue
+                    }
                 }
             }
             Step("open-account") { @MainActor in
@@ -426,7 +430,7 @@ final class BootLab {
         })
     }
 
-    private struct Services: Resident, Swappable {
+    private struct Services: Resident {
         weak var lab: BootLab?
         let isRestart: Bool
         var name: String { isRestart ? "Services.Restart" : "Services.Start" }

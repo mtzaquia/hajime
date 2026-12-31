@@ -129,7 +129,7 @@ enum PaymentReturn: Sendable {
     case captured(receiptID: String)
 }
 
-struct Checkout: Ephemeral, Swappable {
+struct Checkout: Ephemeral {
     let id: String
     let fetchReceipt: @Sendable (String) async throws -> Receipt
     let capture: @Sendable (String) async throws -> Receipt

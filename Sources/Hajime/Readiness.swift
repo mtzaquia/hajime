@@ -27,13 +27,20 @@ import os
 @MainActor final class Waiters {
     typealias Deadline = ContinuousClock.Instant
     private struct Waiter {
-        let key: Key?
         let deadline: Deadline?
         let continuation: CheckedContinuation<Void, any Error>
     }
-    private var waiting: [UUID: Waiter] = [:]
+    // A nil key identifies readers of this execution. Child types have
+    // independent buckets so a transition only visits the affected readers.
+    private var waiting: [ObjectIdentifier?: [UUID: Waiter]] = [:]
 
-    func wait(_ key: Key? = nil, until deadline: Deadline? = nil) async throws {
+    private func take(_ id: UUID, for key: ObjectIdentifier?) -> Waiter? {
+        let waiter = waiting[key]?.removeValue(forKey: id)
+        if waiting[key]?.isEmpty == true { waiting[key] = nil }
+        return waiter
+    }
+
+    func wait(_ key: ObjectIdentifier? = nil, until deadline: Deadline? = nil) async throws {
         if let deadline, deadline <= .now { throw Timeout() }
         let id = UUID()
         let alarm = Task {
@@ -42,23 +49,23 @@ import os
                 try await Task.sleep(until: deadline, clock: .continuous)
             } else {
                 try await Task.sleep(until: warning, clock: .continuous)
-                guard waiting[id] != nil else { return }
+                guard waiting[key]?[id] != nil else { return }
                 Logger(subsystem: "eu.lelfe.hajime", category: "wait").warning(
                     "Still waiting for execution after 5s")
                 guard let deadline else { return }
                 try await Task.sleep(until: deadline, clock: .continuous)
             }
-            waiting.removeValue(forKey: id)?.continuation.resume(throwing: Timeout())
+            take(id, for: key)?.continuation.resume(throwing: Timeout())
         }
         defer { alarm.cancel() }
         do {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    waiting[id] = Waiter(key: key, deadline: deadline, continuation: continuation)
+                    waiting[key, default: [:]][id] = Waiter(deadline: deadline, continuation: continuation)
                 }
             } onCancel: {
                 Task { @MainActor in
-                    self.waiting.removeValue(forKey: id)?.continuation.resume(throwing: CancellationReason.reader)
+                    self.take(id, for: key)?.continuation.resume(throwing: CancellationReason.reader)
                 }
             }
         } catch {
@@ -69,13 +76,14 @@ import os
         }
     }
 
-    func wakeChildren() {
-        for key in Set(waiting.values.compactMap(\.key)) { wake(key) }
+    func wakeOnStop(resident: Bool) {
+        // Child lookups and readiness end now. Value readers wait for teardown.
+        for key in waiting.keys where resident || key != nil { wake(key) }
     }
 
-    func wake(_ key: Key? = nil, error: (any Error)? = nil, all: Bool = false) {
-        for (id, waiter) in waiting where all || waiter.key == key {
-            waiting[id] = nil
+    func wake(_ key: ObjectIdentifier? = nil, error: (any Error)? = nil) {
+        guard let readers = waiting.removeValue(forKey: key) else { return }
+        for waiter in readers.values {
             if let deadline = waiter.deadline, deadline <= .now {
                 waiter.continuation.resume(throwing: Timeout())
             } else if let error {
@@ -121,25 +129,19 @@ extension Execution {
         }
     }
 
-    /// Wait for a direct child, following replacements within a single deadline.
-    @discardableResult
-    public func ready<C: Resident & Swappable>(
-        _ type: C.Type, timeout: Duration? = nil
-    ) async throws -> Execution<C> where C.ID == ByType {
-        try await ready(type, id: ByType(), timeout: timeout)
-    }
-
+    /// Wait for a direct resident child, following replacements within one deadline.
+    ///
     /// A missing child can be created later. A failed startup is replayed until replacement.
     @discardableResult
-    public func ready<C: Resident & Swappable>(
-        _ type: C.Type, id: C.ID, timeout: Duration? = nil
+    public func ready<C: Resident>(
+        _ type: C.Type, timeout: Duration? = nil
     ) async throws -> Execution<C> {
-        let key = Key(type, id)
+        let key = ObjectIdentifier(type)
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
         while true {
             if Task.isCancelled { throw CancellationReason.reader }
             if node.closed { throw CancellationReason.parentStopped }
-            if let child = self[type, id: id] {
+            if let child = self[type] {
                 if child.isReady { return child }
                 try child.node.checkWait()
             } else if let error = node.failures[key] {

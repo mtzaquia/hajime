@@ -14,7 +14,7 @@ depend on access readiness.
 ## Link an account
 
 Forward every incoming URL once with `app.send(url)`, including the launch URL.
-The app restores outstanding links before root readiness. Each link has one
+The app restores its outstanding link before root readiness. The link has one
 matcher for both cold and warm returns.
 
 ```swift
@@ -28,7 +28,7 @@ struct Authorization: Sendable {
     let code: String
 }
 
-struct LinkAccount: Ephemeral, Swappable {
+struct LinkAccount: Ephemeral {
     let id: Int
     let parse: @Sendable (URL, Int) -> Authorization?
     let claimAndComplete: @Sendable (Int, Authorization) async throws -> String
@@ -50,11 +50,11 @@ struct LinkAccount: Ephemeral, Swappable {
 }
 
 struct BankingSession: Resident {
-    let pendingLinks: @Sendable () async throws -> [LinkAccount]
+    let pendingLink: @Sendable () async throws -> LinkAccount?
 
     var steps: Startup {
-        Step("restore-links") { session in
-            for link in try await pendingLinks() {
+        Step("restore-link") { session in
+            if let link = try await pendingLink() {
                 await session.spawn(link, from: .awaiting)
             }
         }
@@ -82,10 +82,15 @@ For a new link, persist the pending transaction and call `banking.spawn(link)`.
 Register a [request handler](events.md#request-an-answer) for `OpenBank` on
 the session or root. Finish that request when the provider opens.
 
-On relaunch, load only outstanding transactions for the authenticated user.
+On relaunch, load the outstanding transaction for the authenticated user.
 `spawn(link, from: .awaiting)` skips opening the provider and registers the
-matcher even if no URL has arrived. A matching `Swappable` execution is reused
-through teardown. After removal the same call creates a fresh execution.
+matcher even if no URL has arrived. It always starts a fresh execution.
+Restore once during startup. When a URL arrives, call `app.send(url)` directly.
+Restoring on every callback would replace a live link and discard its answer.
+
+A session can own one active `LinkAccount`. If storage holds multiple records,
+the application must decide which transaction to restore. Looping over them
+under the same parent would repeatedly replace the link.
 
 **Wait for the session's readiness during root startup.** Registration of a
 child alone does not delay its parent. Waiting for the link's `value` here
@@ -130,8 +135,8 @@ func shouldShowPrompt(_ gate: Execution<UnlockPrompt>) -> Bool {
 The property starts false on a fresh or restored execution. It changes once,
 when the matcher accepts an answer. A pass or an unanswered stop leaves it
 false. Acceptance survives preparation failure, replacement and teardown.
-An ordinary replacement starts fresh. Restoring a matching live execution
-preserves its answer.
+Every replacement starts with `hasAcceptedAnswer == false`, including a
+restoration. An earlier handle retains its own history.
 
 Read this as the history of the execution. A queued event can match later,
 and an earlier event can win while a later `send` is being routed. To tell
@@ -144,7 +149,7 @@ finish, await `work.value`.
 - **SSO during startup.** Register a login ephemeral before opening the provider.
   Send the URL to the root. The login matcher can intercept during startup. This lets
   it finish even when ordinary app delivery is waiting for initialization.
-- **Payments.** Use the transaction ID for independent concurrent payments.
+- **Payments.** Match the transaction ID to reject late callbacks from a replaced payment.
   [Choose a final step](plans.md#choose-a-final-step-from-a-callback) from the verified payment status.
   See [duplicate, early and cold returns](../Tests/HajimeConsumerTests/RestorationTests.swift).
 - **Push registration.** Keep token availability in a long-lived provider. A transient

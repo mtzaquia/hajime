@@ -2,7 +2,7 @@ import Hajime
 import Testing
 
 private let shared = Step("shared") {}
-private struct Boot: Resident, Swappable {
+private struct Boot: Resident {
     var steps: Startup {
         shared
         Parallel {
@@ -24,7 +24,7 @@ private protocol ReplyFlow: Ephemeral where Body == Steps<Value, Reply> {
     associatedtype Value: Sendable = Body.Output
 }
 
-private struct Link: ReplyFlow, Swappable {
+private struct Link: ReplyFlow {
     let id: Int
     var steps: Steps<Int, Reply> {
         shared
@@ -86,8 +86,6 @@ private struct CodeWait: OutsideWait {
 }
 
 @Test @MainActor func declarationsInferAnswerAndOwner() {
-    let _: ByType = Boot().id
-    let _: Int = Link(id: 1).id
     _ = Boot().steps
     _ = Link(id: 2).steps
 }
@@ -128,7 +126,7 @@ private struct Restore: Resident {
     #expect(skipped == ["guest"])
 }
 
-private struct Confirm: Ephemeral, Swappable {
+private struct Confirm: Ephemeral {
     let account: Account
 
     var steps: Steps<Int, Int> {
@@ -170,7 +168,10 @@ private struct Confirm: Ephemeral, Swappable {
     let pending: Execution<Link> = session.spawn(Link(id: 1))
     let resumed: Execution<Link> = session.spawn(Link(id: 1), from: .awaiting)
     session.send(Reply(code: 7))
-    #expect(resumed === pending)
-    #expect(try await pending.value == 7)
+    #expect(resumed !== pending)
+    #expect(session[Link.self] === resumed)
+    await #expect(throws: CancellationReason.replaced) { try await pending.value }
+    #expect(try await resumed.value == 7)
+    #expect(session[Link.self] == nil)
     await app.stop()
 }

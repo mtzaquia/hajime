@@ -8,7 +8,7 @@ private enum PaymentReturn: Sendable {
     case captured(receiptID: String)
 }
 
-private struct Checkout: Ephemeral, Swappable {
+private struct Checkout: Ephemeral {
     let id: String
     let fetchReceipt: @Sendable (String) async throws -> Receipt
     let capture: @Sendable (String) async throws -> Receipt
@@ -52,7 +52,7 @@ private struct Checkout: Ephemeral, Swappable {
 }
 
 private struct Answer: Sendable { let code: Int }
-private struct Payment: Ephemeral, Swappable {
+private struct Payment: Ephemeral {
     let id: Int
     let log: Log
     var steps: Steps<Int, Answer> {
@@ -74,10 +74,8 @@ private struct Payment: Ephemeral, Swappable {
     let live = app.spawn(payment)
     #expect(!live.hasAcceptedAnswer)
     #expect(live.stepCount == 1)
-    let match = app.spawn(payment, from: .awaiting)
     app.send(Answer(code: 6))
-    #expect(match === live)
-    #expect(match.hasAcceptedAnswer)
+    #expect(live.hasAcceptedAnswer)
     #expect(live.outcome == nil)
     app.send(Answer(code: 7))
     live.send(Answer(code: 8))
@@ -132,14 +130,22 @@ private struct Payment: Ephemeral, Swappable {
     await app.stop()
 }
 
-@Test @MainActor func duplicateWhileStoppingCannotResurrect() async throws {
-    struct Consent: Ephemeral, Swappable {
+@Test @MainActor func restoringDuringTeardownRegistersImmediatelyAndJoinsThePreviousCleanup() async throws {
+    struct Consent: Ephemeral {
         let gate: Gate
-        var steps: Steps<Void, Void> { Awaiting { .handled($0) } then: { _ in Step("ack") {} } }
-        func onStop(_ outcome: Outcome) async { await gate.wait() }
+        let log: Log
+        var steps: Steps<Void, Void> {
+            Awaiting { .handled($0) } then: { _ in
+                Step("ack") { @MainActor in log.entries.append(1) }
+            }
+        }
+        @MainActor func onStop(_ outcome: Outcome) async {
+            await gate.wait()
+            log.entries.append(2)
+        }
     }
     let app = Hajime.start(Root())
-    let work = app.spawn(Consent(gate: Gate()))
+    let work = app.spawn(Consent(gate: Gate(), log: Log()))
     try await until { if case .awaiting = work.state { true } else { false } }
     #expect(!work.hasAcceptedAnswer)
     work.send(())
@@ -148,14 +154,23 @@ private struct Payment: Ephemeral, Swappable {
     #expect(!work.isTerminal)
     #expect(work.hasAcceptedAnswer)
     app.send(())
-    #expect(app.spawn(work.definition, from: .awaiting) === work)
+    #expect(app[Consent.self] == nil)
+    let restored = app.spawn(work.definition, from: .awaiting)
+    #expect(restored !== work)
+    #expect(app[Consent.self] === restored)
+    #expect(!restored.hasAcceptedAnswer)
+    app.send(())
+    #expect(restored.hasAcceptedAnswer)
+    #expect(restored.outcome == nil)
     await work.definition.gate.release()
     try await work.value
+    try await restored.value
+    #expect(work.definition.log.entries == [1, 2, 1, 2])
     await app.stop()
 }
 
 @Test @MainActor func optionalAnswerAndOptionalOutput() async throws {
-    struct OptionalResult: Ephemeral, Swappable {
+    struct OptionalResult: Ephemeral {
         var steps: Steps<Int?, Int?> { Awaiting { .handled($0) } then: { answer in Step("end") { answer } } }
     }
     let app = Hajime.start(Root())
@@ -171,7 +186,7 @@ private struct Return: Sendable {
     let code: String
 }
 
-private struct Transfer: Ephemeral, Swappable {
+private struct Transfer: Ephemeral {
     let id: Int
     let log: Log
     var steps: Steps<String, Return> {
@@ -206,7 +221,7 @@ private struct Fallback: Resident {
     let app = Hajime.start(Fallback(log: log))
     try await app.ready()
     let older = app.spawn(Transfer(id: 1, log: log), from: .awaiting)
-    let newer = app.spawn(Transfer(id: 2, log: log), from: .awaiting)
+    let newer = app.spawn(Session()).spawn(Transfer(id: 2, log: log), from: .awaiting)
     try await until { if case .awaiting = older.state { true } else { false } }
     // A newer ordinary handler would hide both operations if matching had no priority.
     try await app.spawn(Fallback(log: log)).ready()
@@ -320,7 +335,7 @@ private struct Fallback: Resident {
 }
 
 @Test @MainActor func onlyNewMatchersSeeEarlierPassesAndOnlyForTheirOwnEventType() async throws {
-    struct Filter: Ephemeral, Swappable {
+    struct Filter: Ephemeral {
         let id: Int
         let log: Log
         var steps: Steps<Int, Int> {
@@ -337,7 +352,7 @@ private struct Fallback: Resident {
     app.send(1)
     let first = app.spawn(Filter(id: 2, log: a), from: .awaiting)
     app.send(2)
-    let second = app.spawn(Filter(id: 1, log: b), from: .awaiting)
+    let second = app.spawn(Session()).spawn(Filter(id: 1, log: b), from: .awaiting)
     app.send(3)
     #expect(a.entries == [1, 2, 3])
     #expect(b.entries == [1, 3])
@@ -350,7 +365,7 @@ private struct Fallback: Resident {
 }
 
 @Test @MainActor func replacementDuringResumeDoesNotBuildAnObsoleteContinuation() async throws {
-    struct Wait: Ephemeral, Swappable {
+    struct Wait: Ephemeral {
         let log: Log
         @MainActor func recordBuild() -> Step<Void, Void> {
             log.entries.append(1)
@@ -407,16 +422,39 @@ private struct Fallback: Resident {
     await app.stop()
 }
 
-@Test @MainActor func replacingAnAnsweredExecutionStartsWithAFreshWait() async throws {
+@Test(arguments: [false, true])
+@MainActor func replacingAnAnsweredExecutionStartsWithAFreshWait(restoring: Bool) async throws {
     let app = Hajime.start(Root())
     let initial = app.spawn(Transfer(id: 1, log: Log()))
     initial.send(Return(id: 1, code: "first"))
-    let replacement = app.spawn(initial.definition)
-    await #expect(throws: CancellationReason.replaced) { try await initial.value }
+    let replacement = restoring
+        ? app.spawn(initial.definition, from: .awaiting)
+        : app.spawn(initial.definition)
+    #expect(initial.info.id != replacement.info.id)
     #expect(initial.hasAcceptedAnswer)
     #expect(!replacement.hasAcceptedAnswer)
     app.send(Return(id: 1, code: "second"))
     #expect(replacement.hasAcceptedAnswer)
+    await #expect(throws: CancellationReason.replaced) { try await initial.value }
     #expect(try await replacement.value == "second")
+    #expect(initial.definition.log.entries == (restoring ? [1, 1, 200] : [1, 1, 100, 200]))
+    await app.stop()
+}
+
+@Test @MainActor func restoringAnotherTransactionReplacesItsMatcherAndPassesStaleCallbacks() async throws {
+    let log = Log()
+    let app = Hajime.start(Fallback(log: log))
+    try await app.ready()
+    let original = app.spawn(Transfer(id: 1, log: log), from: .awaiting)
+    let current = app.spawn(Transfer(id: 2, log: log), from: .awaiting)
+    #expect(app[Transfer.self] === current)
+    app.send(Return(id: 1, code: "stale"))
+    #expect(!original.hasAcceptedAnswer)
+    #expect(!current.hasAcceptedAnswer)
+    #expect(log.entries == [-1])
+    app.send(Return(id: 2, code: "valid"))
+    await #expect(throws: CancellationReason.replaced) { try await original.value }
+    #expect(try await current.value == "valid")
+    #expect(log.entries == [-1, 2, 200])
     await app.stop()
 }

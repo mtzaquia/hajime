@@ -48,8 +48,11 @@ the event before ordinary handlers run. Reentrant sends join the entry point's q
 
 An initializing entry point holds unclaimed events for ordinary delivery.
 Register [restored children](scenarios.md#link-an-account) before that entry
-point becomes ready. A new matcher sees the older queued events of its type
-when the next event of that type arrives or when the entry point becomes ready,
+point becomes ready. Restore each child once. For a live child, send the event
+directly through the root. Another spawn would replace the child.
+
+A new matcher sees the older queued events of its type when the next event
+of that type arrives or when the entry point becomes ready,
 whichever comes first. Each matcher sees an event at most once.
 
 For example, the root receives a payment confirmation, the session restores

@@ -29,7 +29,7 @@ import os
 }
 
 @Test @MainActor func diagnosticNamesAreCapturedOnceAndDoNotControlReplacement() async throws {
-    struct Provider: Resident, Swappable {
+    struct Provider: Resident {
         let id: Int
         let label: OSAllocatedUnfairLock<String>
         var name: String { label.withLock { $0 } }
@@ -44,7 +44,7 @@ import os
     let first = app.spawn(Provider(id: 1, label: label))
     label.withLock { $0 = "Bank.Reconnect" }
     try await first.ready()
-    let sibling = app.spawn(Provider(id: 2, label: .init(initialState: "Bank.Connect")))
+    let sibling = app.spawn(Session()).spawn(Provider(id: 2, label: .init(initialState: "Bank.Connect")))
     try await sibling.ready()
     let replacement = app.spawn(Provider(id: 1, label: label))
     try await replacement.ready()
@@ -52,8 +52,8 @@ import os
     #expect(first.info.name == "Bank.Connect")
     #expect(sibling.info.name == first.info.name)
     #expect(replacement.info.name == "Bank.Reconnect")
-    #expect(app[Provider.self, id: 1] === replacement)
-    #expect(app[Provider.self, id: 2] === sibling)
+    #expect(app[Provider.self] === replacement)
+    #expect(app[Session.self]?[Provider.self] === sibling)
     #expect(first.isTerminal)
     #expect(starts.withLock { $0 } == [first.info, sibling.info, replacement.info])
     await app.stop()
@@ -121,7 +121,7 @@ private struct Pipeline: Resident {
 }
 
 @Test @MainActor func restoredStepDoesNotGenerateIntervals() async throws {
-    struct Pending: Ephemeral, Swappable {
+    struct Pending: Ephemeral {
         var steps: Steps<Int, Int> {
             Step("prepare") {}
             Awaiting { .handled($0) } then: { answer in Step("answer") { answer } }

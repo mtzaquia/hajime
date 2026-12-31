@@ -90,7 +90,7 @@ private struct Host: Resident {
     await app.stop()
 }
 
-private struct Listener: Resident, Swappable {
+private struct Listener: Resident {
     let log: Log
     let gate: Gate
     var steps: Startup { Step("hold") { await gate.wait() } }
@@ -310,7 +310,7 @@ private struct Listener: Resident, Swappable {
     @MainActor final class Probe { weak var payload: Payload? }
     struct Queued: Request { let payload: Payload }
 
-    struct Provider: Resident, Swappable {
+    struct Provider: Resident {
         let gate: Gate
         let log: Log
 

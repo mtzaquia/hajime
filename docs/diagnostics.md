@@ -45,7 +45,7 @@ By default the display name is the definition's type name. Implement
 `Cycle.name` to distinguish operations that use the same definition.
 
 ```swift
-struct BankConnection: Resident, Swappable {
+struct BankConnection: Resident {
     let reconnect: Bool
 
     var name: String { reconnect ? "Bank.Reconnect" : "Bank.Connect" }
@@ -56,10 +56,9 @@ Hajime reads `name` once at registration. Logs, signposts, interval hooks and
 measurements use that same `execution.info.name`. Choose from a small set of
 public labels. Check existing `name: String` properties for sensitive values.
 
-Both operations above occupy the same slot under one parent. Changing the
-label leaves `app[BankConnection.self]` and `app.ready(BankConnection.self)`
-unchanged. Use a [stable ID](ownership.md#choose-an-identity) for independent
-connections that can each be replaced.
+Spawning a second `BankConnection` under the same parent [replaces the first](ownership.md#replace-a-child)
+even when the label changes. Both `app[BankConnection.self]` and
+`app.ready(BankConnection.self)` select the child by type.
 
 ## Measure intervals
 

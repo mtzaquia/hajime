@@ -15,7 +15,7 @@ private enum LinkFailure: Error { case stale }
     var linked: [Int] = []
     var navigation: [URL] = []
     var scenes: [String] = []
-    var saved: Set<Int> = []
+    var saved: Int?
 }
 
 private struct App: Resident {
@@ -56,28 +56,28 @@ private struct App: Resident {
     }
 }
 
-private struct Access: Resident, Swappable {
+private struct Access: Resident {
     var steps: Startup {
         Step("unlock") { access in try await access.request(Unlock()) }
     }
 }
 
-private struct Banking: Resident, Swappable {
+private struct Banking: Resident {
     let host: Host
     var steps: Startup {
-        Step("restore-links") { @MainActor session in
-            for id in host.saved {
+        Step("restore-link") { @MainActor session in
+            if let id = host.saved {
                 session.spawn(Link(id: id, host: host), from: .awaiting)
             }
         }
     }
 }
 
-private struct Link: Ephemeral, Swappable {
+private struct Link: Ephemeral {
     let id: Int
     let host: Host
     var steps: Steps<Int, URL> {
-        Step("save") { @MainActor in _ = host.saved.insert(id) }
+        Step("save") { @MainActor in host.saved = id }
         Step("open") { link in
             try await link.request(OpenURL(url: URL(string: "https://bank.example/link/\(id)")!))
         }
@@ -88,7 +88,8 @@ private struct Link: Ephemeral, Swappable {
             return .pass
         } then: { transaction in
             Step("claim") { @MainActor in
-                guard host.saved.remove(transaction) != nil else { throw LinkFailure.stale }
+                guard host.saved == transaction else { throw LinkFailure.stale }
+                host.saved = nil
             }
             Step("access") { link in try await link.request(RequireAccess()) }
             Step("complete") { @MainActor in
@@ -103,19 +104,21 @@ private struct Link: Ephemeral, Swappable {
             return .pass
         }
     }
-    @MainActor func onStop(_ outcome: Outcome) async { host.saved.remove(id) }
+    @MainActor func onStop(_ outcome: Outcome) async {
+        if host.saved == id { host.saved = nil }
+    }
 }
 
 @Test @MainActor func bankReturnsAndOrdinaryLinksWaitForAccess() async throws {
     let host = Host()
-    host.saved.insert(1)
+    host.saved = 1
     let app = Hajime.start(App(host: host))
     let account = URL(string: "demo://account")!
     let callback = URL(string: "demo://bank/1")!
     app.send(callback)
     app.send(account)
     let session = try await app.ready(Banking.self, timeout: .seconds(2))
-    try await until { host.pending != nil && host.saved.isEmpty }
+    try await until { host.pending != nil && host.saved == nil }
     #expect(host.opened.isEmpty && host.navigation.isEmpty && host.linked.isEmpty)
     host.pending?.finish()
     try await until { host.linked == [1] && host.navigation == [account] }
@@ -126,7 +129,7 @@ private struct Link: Ephemeral, Swappable {
     #expect(host.scenes == ["provider", "analytics"])
     app.spawn(Access())
     app.send(URL(string: "demo://bank/2")!)
-    try await until { host.pending != nil && host.saved.isEmpty }
+    try await until { host.pending != nil && host.saved == nil }
     #expect(host.linked == [1])
     host.pending?.finish()
     #expect(try await link.value == 2)
@@ -186,7 +189,7 @@ private struct Link: Ephemeral, Swappable {
             }
         }
     }
-    struct Profile: Resident, Swappable {
+    struct Profile: Resident {
         let log: Log
         var steps: Startup {
             Step("load-profile") { @MainActor in log.entries.append(0) }

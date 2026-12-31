@@ -55,7 +55,7 @@ private extension Cycle {
 }
 
 @Test @MainActor func typedHelperRunsAfterLiveAndRestoredAnswers() async throws {
-    struct Link: Ephemeral, Swappable {
+    struct Link: Ephemeral {
         let log: Log
         @StepBuilder func confirm(_ answer: Int) -> Steps<Int> {
             record(answer, in: log)

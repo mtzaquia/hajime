@@ -29,6 +29,22 @@ struct BootLabTests {
         #expect(!lab.hasRun && !lab.access.isLocked && !lab.showAccount && lab.events.isEmpty)
     }
 
+    @Test("Immediate relock keeps navigation waiting for the new prompt")
+    func relockDuringDismissal() async {
+        let lab = BootLab()
+        lab.access.setLocked(true)
+        lab.openAccount()
+        await wait { lab.events.contains { $0.message == "Waiting for unlock" } }
+        lab.access.setLocked(false)
+        lab.access.setLocked(true)
+        await wait { lab.events.filter { $0.message == "Waiting for unlock" }.count == 2 }
+        #expect(lab.access.isLocked && !lab.showAccount)
+        lab.access.setLocked(false)
+        await wait { lab.showAccount }
+        lab.reset()
+        await wait { !lab.isRunning }
+    }
+
     @Test("An explicit restart drops a locked link and reset clears the lock")
     func restart() async {
         let lab = BootLab()

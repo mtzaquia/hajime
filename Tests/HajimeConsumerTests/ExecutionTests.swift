@@ -11,7 +11,7 @@ enum Problem: Error { case offline }
     }
 }
 
-private struct Work: Resident, Swappable {
+private struct Work: Resident {
     let log: Log
     let gate: Gate
     let budget: Duration

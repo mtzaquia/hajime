@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Each parent has one active direct child per concrete type. Spawning another replaces it. Separate roots remain independent. Use `parent[Child.self]` for lookup and `parent.ready(Session.self)` for resident readiness. This removes `Swappable`, `ByType` and ID-based lookup and waits.
+- Restoring with `from: .awaiting` starts a fresh execution and skips preparation, even when the previous child is still active. Deliver callbacks to a live operation with `send`.
 - Cancelling a pending request reports `.reader` to the caller and the registered handler's cleanup. The first accepted withdrawal wins if cancellation races session replacement.
 - Observe `execution.hasAcceptedAnswer` on split ephemerals. The first accepted answer sets it immediately, even during preparation. It survives failure, cancellation and cleanup.
 

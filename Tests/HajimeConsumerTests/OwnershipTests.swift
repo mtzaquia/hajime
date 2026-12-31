@@ -3,15 +3,14 @@ import Observation
 import Testing
 
 struct Root: Resident {}
-struct Session: Resident, Swappable {}
-struct Workspace: Resident, Swappable { let id: Int }
-struct Independent: Resident { let id = 42 }
+struct Session: Resident {}
+struct Workspace: Resident, Identifiable { let id: Int }
 
 @MainActor final class Log {
     var entries: [Int] = []
 }
 
-private struct Cleanup: Resident, Swappable {
+private struct Cleanup: Resident {
     let id: Int
     let log: Log
     @MainActor func onStop(_ outcome: Outcome) async {
@@ -36,23 +35,63 @@ private struct Cleanup: Resident, Swappable {
     #expect(root[Session.self] == nil)
 }
 
-@Test @MainActor func identityIsLocal() async {
+@Test @MainActor func replacementIsLocalToTheDirectParentAndIgnoresBusinessIDs() async throws {
     let root = Hajime.start(Root())
-    let first = root.spawn(Independent())
-    let second = root.spawn(Independent())
-    let a = first.spawn(Workspace(id: 1))
-    let b = first.spawn(Workspace(id: 2))
-    let c = second.spawn(Workspace(id: 1))
-    let next = first.spawn(Workspace(id: 1))
-    #expect(first[Workspace.self, id: 1] === next)
-    #expect(first[Workspace.self, id: 2] === b)
-    #expect(second[Workspace.self, id: 1] === c)
-    await a.stop()
-    guard case .cancelled(.replaced) = a.state else {
-        Issue.record("lost replacement")
-        return
-    }
+    let session = root.spawn(Session())
+    let first = root.spawn(Workspace(id: 1))
+    let nested = session.spawn(Workspace(id: 1))
+    let next = root.spawn(Workspace(id: 2))
+
+    #expect(root[Workspace.self] === next)
+    #expect(root[Session.self] === session)
+    #expect(session[Workspace.self] === nested)
+    await #expect(throws: CancellationReason.replaced) { try await first.ready() }
+    #expect(try await root.ready(Workspace.self) === next)
+    #expect(try await session.ready(Workspace.self) === nested)
+    #expect(first.isTerminal)
+    #expect(root[Workspace.self] === next)
     await root.stop()
+}
+
+@Test @MainActor func startingTheSameRootTwiceCreatesIndependentTrees() async throws {
+    let first = Hajime.start(Root())
+    let second = Hajime.start(Root())
+    let a = first.spawn(Session())
+    let b = second.spawn(Session())
+    try await a.ready()
+    try await b.ready()
+    #expect(first[Session.self] === a)
+    #expect(second[Session.self] === b)
+    await first.stop()
+    #expect(a.isTerminal)
+    #expect(b.isReady)
+    #expect(second[Session.self] === b)
+    await second.stop()
+}
+
+@Test @MainActor func finiteChildReplacesItsPredecessorBeforeRunningAnySteps() async throws {
+    struct Refresh: Ephemeral {
+        let attempt: Int
+        let log: Log
+        var steps: Steps<Int> {
+            Step("refresh") { @MainActor in
+                log.entries.append(attempt)
+                return attempt
+            }
+        }
+        @MainActor func onStop(_ outcome: Outcome) async { log.entries.append(-attempt) }
+    }
+
+    let app = Hajime.start(Root())
+    let log = Log()
+    let first = app.spawn(Refresh(attempt: 1, log: log))
+    let next = app.spawn(Refresh(attempt: 2, log: log))
+    #expect(app[Refresh.self] === next)
+    await #expect(throws: CancellationReason.replaced) { try await first.value }
+    #expect(try await next.value == 2)
+    #expect(log.entries == [-1, 2, -2])
+    #expect(app[Refresh.self] == nil)
+    await app.stop()
 }
 
 @Test @MainActor func observerSeesReplacementAndCanReplaceAgain() async {
@@ -89,7 +128,7 @@ actor Gate {
 }
 
 @Test @MainActor func rapidReplacementJoinsPriorCleanup() async {
-    struct Item: Resident, Swappable {
+    struct Item: Resident {
         let index: Int
         let gate: Gate
         let log: Log
@@ -111,7 +150,7 @@ actor Gate {
 }
 
 @Test @MainActor func spawningTheSameClassDefinitionStillReplacesByType() async throws {
-    final class Service: Resident, Swappable {}
+    final class Service: Resident {}
     let app = Hajime.start(Root())
     let instance = Service()
     let first = app.spawn(instance)
