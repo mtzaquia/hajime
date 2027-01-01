@@ -44,7 +44,7 @@ private struct Fallback: Resident {
     try await entry.ready()
     let first = entry.spawn(Receiver(parent: parent, log: log))
     try await first.ready()
-    entry.send(1, policy: .supersede)
+    entry.send(1, unclaimed: .bufferLatest)
     #expect(log.entries == [-1])
 
     // Both replacements are synchronous, before the waiter can resume.
@@ -84,7 +84,7 @@ private struct Fallback: Resident {
     context.session = first.spawn(Session())
     try await entry.ready()
     try await first.ready()
-    entry.send(1, policy: .supersede)
+    entry.send(1, unclaimed: .bufferLatest)
     #expect(log.entries == [-1])
     try await entry.spawn(Receiver(context: Context(), log: log)).ready()
     #expect(log.entries == [-1, 1])
@@ -115,7 +115,7 @@ private struct Fallback: Resident {
     await entry.stop()
 }
 
-@Test @MainActor func supersedingWhileJoiningAPredecessorReleasesTheOldHandler() async throws {
+@Test @MainActor func replacingABufferedEventWhileJoiningAPredecessorReleasesTheOldHandler() async throws {
     final class Payload: Sendable {}
     struct Receiver: Ephemeral {
         let app: Execution<Root>
@@ -146,10 +146,10 @@ private struct Fallback: Resident {
     do {
         let payload = Payload()
         old = payload
-        entry.send(payload, policy: .supersede)
+        entry.send(payload, unclaimed: .bufferLatest)
     }
     #expect(old != nil)
-    entry.send(Payload(), policy: .supersede)
+    entry.send(Payload(), unclaimed: .bufferLatest)
     try await until("obsolete handler release") { old == nil }
     #expect(!first.isTerminal)
     await gate.release()

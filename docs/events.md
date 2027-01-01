@@ -58,7 +58,7 @@ The transfer's `Awaiting` matcher still accepts only `BankReturn`.
 
 Each definition can register at most one `.on` per exact runtime type.
 The handler decides synchronously on the main actor. **A claim ends routing.**
-Once claimed, the event cannot be superseded or replayed, even if its work
+Once claimed, the event cannot be replaced or replayed, even if its work
 has yet to start.
 
 | Response | When does it claim the event? | What happens next? |
@@ -76,8 +76,8 @@ it can start in the same turn as the readiness check.
 
 The receiving execution owns the work. Hajime logs errors by type.
 If a pass throws, routing continues if its owner survives and the event is
-still pending. With ordinary sends, stopping the owner during a pass ends the route.
-Superseding an event during `.pass { … }` ends further delivery and lets
+still pending. With `.discard`, stopping the owner during a pass ends the route.
+Replacing a buffered event during `.pass { … }` ends further delivery and lets
 the work already in progress finish.
 
 `send` returns `Void`. Delivery can continue after it returns, so put
@@ -97,20 +97,33 @@ operation has accepted an answer, [observe that execution](scenarios.md#observe-
 Within each group, Hajime visits newer sibling subtrees first and descendants
 before their parents. An initializing resident holds delivery until ready.
 
-Plain `send(event)` uses `.automatic`. Ordinary handlers follow a snapshot
-of the route. If a child stops while the event is queued, routing continues
-along the original snapshot. A replacement joins future routes. If nobody
-claims the event, Hajime discards it.
-
 Reentrant sends through the same entry point join its queue in order. Separate
 events can finish their asynchronous work in a different order.
 
+### Choose what happens to unclaimed events
+
+`send(event)` is shorthand for `send(event, unclaimed: .discard)`. Both
+policies can wait for startup. The difference is whether the sender keeps
+an unclaimed event for a future receiver.
+
+Suppose the entry is ready and only its window handles links.
+
+| When the entry receives a link | `.discard` (default) | `.bufferLatest` |
+| --- | --- | --- |
+| No window exists | Drop the link. | Keep it for the next window. |
+| The window is starting | Wait for that window. | Wait for that window. |
+| Two links arrive while startup waits for unlock | Deliver both in order when it unlocks. | Deliver only the newer link. |
+| The window fails or is replaced before claiming the link | Drop the link. | Offer it to the next window. |
+
+With `.discard`, ordinary handlers follow a snapshot of the route. If a child
+stops while the event is queued, the remaining handlers on that route can
+still claim it. A replacement joins future routes.
+
 ## Keep the latest link
 
-Use `.supersede` to **keep a link even before the first window exists**.
-Send it through the execution that survives a lock. The sender keeps one
-unclaimed event per exact runtime type across startup, failure and receiver
-replacement. Stopping the sender clears its pending events.
+Send the link through the execution that survives a lock. With `.bufferLatest`,
+the sender keeps **one unclaimed event per exact runtime type**. Stopping
+the sender clears its pending events.
 
 ```swift
 enum Link: Sendable { case account, settings }
@@ -130,7 +143,7 @@ struct Window: Resident {
 
 @MainActor
 func receive(_ link: Link, entry: Execution<Entry>) {
-    entry.send(link, policy: .supersede)
+    entry.send(link, unclaimed: .bufferLatest)
 }
 ```
 
@@ -139,7 +152,7 @@ and a separate [application root](../README.md#five-minute-start) owns the sessi
 The entry needs no handler.
 
 Suppose `entry` receives `.account` followed by `.settings`, both sent with
-`.supersede`. The two cases share the same event type, `Link`.
+`.bufferLatest`. The two cases share the same event type, `Link`.
 
 - If both arrive while the app is locked, only `.settings` opens when the
   window and session are ready.
@@ -148,9 +161,10 @@ Suppose `entry` receives `.account` followed by `.settings`, both sent with
 
 ### What happens while a link is pending
 
-- **Replacement happens before routing the new event.** Even if an `Awaiting`
-  matcher consumes the new link, the older pending link is gone. Plain sends,
-  other event types and sends through other executions are independent.
+- **A new `.bufferLatest` send replaces the pending link before routing.**
+  Even if an `Awaiting` matcher consumes the new link, the older link is gone.
+  Sends with `.discard`, other event types and sends through other executions
+  leave the buffered link alone.
 - **Normal routing still applies.** A root fallback that returns `.handled`
   claims the link even when no window exists. Return `.passed` to leave it
   pending. A handler that passed sees that event only once.

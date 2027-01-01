@@ -357,7 +357,7 @@ final class BootLab {
         }
         guard let services else { return }
         if access.isLocked { append("Waiting for unlock", kind: .plan) }
-        access.application.send(OpenAccount(servicesID: services.info.id), policy: .supersede)
+        access.application.send(OpenAccount(servicesID: services.info.id), unclaimed: .bufferLatest)
     }
 
     func run() {

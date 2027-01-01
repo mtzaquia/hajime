@@ -38,7 +38,7 @@ so a late measurement from a previous boot stays out of the new timeline.
 
 ## Route an account link
 
-The root sends `OpenAccount` with [`policy: .supersede`](../docs/events.md#keep-the-latest-link).
+The root sends `OpenAccount` with [`unclaimed: .bufferLatest`](../docs/events.md#keep-the-latest-link).
 The handler on `Services` runs after startup. It checks the link's services
 ID and returns a conditional response so the account opens only when that
 attempt and the current access resident are ready together.

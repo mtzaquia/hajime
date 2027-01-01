@@ -27,10 +27,29 @@ private struct Run: Resident {
     }
 }
 
+@Test @MainActor func discardUsesOnlyTheOriginalRouteAndLeavesBufferedLinksAlone() async throws {
+    let entry = Hajime.start(Root())
+    try await entry.ready()
+    let log = Log()
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
+    entry.send(Link(id: 2), unclaimed: .discard)
+    entry.send(Link(id: 3))
+
+    let gate = Gate()
+    let run = entry.spawn(Run(log: log, gate: gate))
+    entry.send(Link(id: 4), unclaimed: .discard)
+    entry.send(Link(id: 5))
+    #expect(log.entries.isEmpty)
+    await gate.release()
+    try await run.ready()
+    #expect(log.entries == [1, 4, 5])
+    await entry.stop()
+}
+
 @Test @MainActor func coldLinksSurviveMissingFailedAndReplacedReceivers() async throws {
     let entry = Hajime.start(Root())
-    entry.send(Link(id: 1), policy: .supersede)
-    entry.send(Link(id: 2), policy: .supersede)
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
+    entry.send(Link(id: 2), unclaimed: .bufferLatest)
     try await entry.ready()
     let log = Log()
     let failed = entry.spawn(Run(log: log, fails: true))
@@ -48,18 +67,18 @@ private struct Run: Resident {
     await entry.stop()
 }
 
-@Test @MainActor func supersedingOnlyReplacesTheSameTypeFromTheSameSender() async throws {
+@Test @MainActor func bufferLatestOnlyReplacesTheSameTypeFromTheSameSender() async throws {
     let root = Hajime.start(Root())
     let entry = root.spawn(Session())
     try await root.ready()
     try await entry.ready()
     let log = Log()
     let run = entry.spawn(Run(log: log))
-    root.send(Link(id: 1), policy: .supersede)
-    entry.send(Link(id: 2), policy: .supersede)
-    entry.send(3, policy: .supersede)
+    root.send(Link(id: 1), unclaimed: .bufferLatest)
+    entry.send(Link(id: 2), unclaimed: .bufferLatest)
+    entry.send(3, unclaimed: .bufferLatest)
     entry.send(Link(id: 4))
-    entry.send(Link(id: 5), policy: .supersede)
+    entry.send(Link(id: 5), unclaimed: .bufferLatest)
     try await run.ready()
     #expect(log.entries == [1, -3, 4, 5])
     await root.stop()
@@ -72,8 +91,9 @@ private struct Run: Resident {
     let gate = Gate()
     let run = entry.spawn(Run(log: log, gate: gate))
     try await until { !run.startupProgress.isEmpty }
-    entry.send(Link(id: 1), policy: .supersede)
-    entry.send(Link(id: 2), policy: .supersede)
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
+    entry.send(Link(id: 2), unclaimed: .bufferLatest)
+    entry.send(Link(id: 3), unclaimed: .discard)
     let replacement = entry.spawn(Run(log: log))
     await gate.release()
     try await replacement.ready()
@@ -113,16 +133,16 @@ private struct Window: Resident {
     }
 }
 
-@Test @MainActor func supersedingChoosesNewConditionsAndDoesNotBlockOtherEvents() async throws {
+@Test @MainActor func replacingABufferedLinkRechecksConditionsWithoutBlockingOtherEvents() async throws {
     let entry = Hajime.start(Root())
     let app = Hajime.start(Root())
     try await entry.ready()
     let log = Log()
     let run = entry.spawn(Window(app: app, log: log))
     try await run.ready()
-    entry.send(Link(id: 1), policy: .supersede)
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
     entry.send(10)
-    entry.send(Link(id: 2), policy: .supersede)
+    entry.send(Link(id: 2), unclaimed: .bufferLatest)
     #expect(log.entries == [-1, 10, -2])
     try await app.spawn(Workspace(id: 20)).ready()
     try await until { log.entries.contains(20) }
@@ -139,7 +159,7 @@ private struct Window: Resident {
     let first = Log()
     let second = Log()
     try await entry.spawn(Window(app: app, log: first)).ready()
-    entry.send(Link(id: 1), policy: .supersede)
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
     #expect(first.entries == [-1])
     let gate = Gate()
     let replacement = entry.spawn(Window(app: app, log: second, gate: gate))
@@ -156,7 +176,7 @@ private struct Window: Resident {
     await app.stop()
 }
 
-@Test @MainActor func claimedWorkIsNeverReplayedOrSuperseded() async throws {
+@Test @MainActor func claimedWorkIsNeverReplayedOrReplaced() async throws {
     let entry = Hajime.start(Root())
     let app = Hajime.start(Root())
     try await entry.ready()
@@ -164,9 +184,9 @@ private struct Window: Resident {
     let log = Log()
     let gate = Gate()
     try await entry.spawn(Window(app: app, log: log, work: gate)).ready()
-    entry.send(Link(id: 1), policy: .supersede)
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
     try await until { log.entries == [-1, 1] }
-    entry.send(Link(id: 3), policy: .supersede)
+    entry.send(Link(id: 3), unclaimed: .bufferLatest)
     try await until { log.entries == [-1, 1, -3, 3] }
     let next = entry.spawn(Window(app: app, log: log))
     await gate.release()
@@ -210,7 +230,7 @@ private struct Window: Resident {
     await second.stop()
 }
 
-@Test @MainActor func earlyAnswersClaimSupersedingEventsAndPassesAreNotRepeated() async throws {
+@Test @MainActor func earlyAnswersClaimBufferedEventsAndPassesAreNotRepeated() async throws {
     struct Prompt: Ephemeral {
         let log: Log
         var steps: Steps<Int, Link> {
@@ -232,9 +252,9 @@ private struct Window: Resident {
     let log = Log()
     let entry = Hajime.start(Observer(log: log))
     let prompt = entry.spawn(Prompt(log: log))
-    entry.send(Link(id: 1), policy: .supersede)
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
     #expect(prompt.hasAcceptedAnswer)
-    entry.send(Link(id: 2), policy: .supersede)
+    entry.send(Link(id: 2), unclaimed: .bufferLatest)
     #expect(try await prompt.value == 1)
     try await entry.ready()
     try await entry.spawn(Run(log: log)).ready()
@@ -242,7 +262,7 @@ private struct Window: Resident {
     await entry.stop()
 }
 
-@Test @MainActor func supersedingReleasesQueuedPayloadsAndShutdownClearsTheRest() async throws {
+@Test @MainActor func replacingABufferedEventReleasesItsPayloadAndShutdownClearsTheRest() async throws {
     final class Payload: Sendable {}
     struct Receiver: Resident {
         var events: Events { .on(Payload.self) { _ in .handled } }
@@ -255,13 +275,13 @@ private struct Window: Resident {
     do {
         let payload = Payload()
         first = payload
-        entry.send(payload, policy: .supersede)
+        entry.send(payload, unclaimed: .bufferLatest)
     }
     #expect(first != nil)
     do {
         let payload = Payload()
         second = payload
-        entry.send(payload, policy: .supersede)
+        entry.send(payload, unclaimed: .bufferLatest)
     }
     #expect(first == nil && second != nil)
     await run.stop()
@@ -303,7 +323,7 @@ private struct Window: Resident {
     do {
         let payload = Payload()
         pending = payload
-        entry.send(payload, policy: .supersede)
+        entry.send(payload, unclaimed: .bufferLatest)
     }
     #expect(pending != nil)
     app = nil
@@ -326,8 +346,8 @@ private struct Window: Resident {
     try await entry.ready()
     let log = Log()
     try await entry.spawn(Receiver(log: log)).ready()
-    entry.send(1, policy: .supersede)
-    entry.send(2, policy: .supersede)
+    entry.send(1, unclaimed: .bufferLatest)
+    entry.send(2, unclaimed: .bufferLatest)
     try await until { log.entries.count == 2 }
     #expect(log.entries.sorted() == [1, 2])
     await entry.stop()
@@ -350,7 +370,7 @@ private struct Window: Resident {
     let gate = Gate()
     let entry = Hajime.start(Parent(gate: gate, log: log))
     try await entry.ready()
-    entry.send(Link(id: 1), policy: .supersede)
+    entry.send(Link(id: 1), unclaimed: .bufferLatest)
     try await until { log.entries == [-1] }
     try await entry.spawn(Run(log: log)).ready()
     #expect(log.entries == [-1])
@@ -416,7 +436,7 @@ private struct Window: Resident {
     let app = Hajime.start(Root())
     let entry = Hajime.start(Root())
     let account = Account()
-    entry.send(NavigationRequest.route(account), policy: .supersede)
+    entry.send(NavigationRequest.route(account), unclaimed: .bufferLatest)
     try await entry.spawn(Receiver(app: app)).ready()
     #expect(!account.opened)
     try await app.spawn(Session()).ready()

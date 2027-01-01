@@ -84,7 +84,7 @@ and whether the work must survive cancellation of the caller.
 | The feature owns the SDK and its completion | Keep a plain Swift callback or async adapter in the feature. If the host owns presentation, [register a handler](events.md#request-an-answer) there and dismiss in `pending.onStop`. |
 | Several readers need the same result even if one reader cancels | Spawn one ephemeral and share its handle. An ordinary `Steps<Output>` body can return the result directly. |
 | The app receives a return event and must find the matching operation | Declare `Steps<Output, Event>` on an ephemeral. Match in `Awaiting { … } then: { … }`. Forward events with `app.send(event)` and await `work.value`. |
-| Only the latest navigation link should wait through replacement | [Send with `policy: .supersede`](events.md#keep-the-latest-link) through the surviving owner. Return `.handle(when:)` on the receiver for additional readiness requirements. |
+| Only the latest navigation link should wait through replacement | [Send with `unclaimed: .bufferLatest`](events.md#keep-the-latest-link) through the surviving owner. Return `.handle(when:)` on the receiver for additional readiness requirements. |
 | The app might relaunch during that operation | [Restore outstanding operations](scenarios.md#link-an-account) with `spawn(operation, from: .awaiting)` before the root becomes ready. Use the same event path on every launch. |
 | A value such as a push token must survive session replacement | Keep it in an app-owned service and answer [availability requests](scenarios.md#other-integrations) from that service. |
 
@@ -92,7 +92,8 @@ and whether the work must survive cancellation of the caller.
 ephemeral accepts one matching event at its `Awaiting` boundary. Every spawn
 creates a fresh attempt. Passing `from: .awaiting` skips preparation. Deliver
 callbacks with `send` alone. It returns `Void` and routing may continue
-after the call returns.
+after the call returns. Plain `send(event)` uses `unclaimed: .discard`.
+It can wait for startup, then drops the event if nobody on the route claims it.
 
 In an event handler, return `.handled` or `.passed` for an immediate decision.
 Use `.handle { … }` or `.pass { … }` to run work. Inline bodies inherit the

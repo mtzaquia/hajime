@@ -23,21 +23,24 @@
 import Foundation
 import os
 
-/// How long the sending execution keeps an unclaimed event.
-public enum EventPolicy: Sendable {
-    /// Follow the original route once, then discard the event if nobody claims it.
-    case automatic
-
-    /// Keep the latest unclaimed event even when no receiver exists yet.
+/// What the sender does with an event that no receiver has claimed.
+public enum UnclaimedEventPolicy: Sendable {
+    /// Discard the event if nobody claims it on its original route.
     ///
-    /// A new `.supersede` send replaces the pending event of the same exact
-    /// runtime type on this execution before routing the new event. Ordinary
-    /// sends and sends through other executions are independent.
+    /// This is the default. Delivery can still wait for a receiver on that
+    /// route to finish starting. A replacement does not inherit the event.
+    case discard
+
+    /// Keep one unclaimed event per sender and exact runtime type, even
+    /// when no receiver exists yet.
+    ///
+    /// Each `.bufferLatest` send replaces the previous buffered event of
+    /// that type before routing the new one. Sends with ``discard`` are independent.
     ///
     /// The event stays pending through receiver startup, failure, replacement
     /// and a `.handle(when:)` wait. Stopping the sender discards it. Once a
     /// receiver claims the event, later sends leave its work alone.
-    case supersede
+    case bufferLatest
 }
 
 /// Decide synchronously. Optional work belongs to the handler's execution.
@@ -55,7 +58,7 @@ public struct EventResponse<C: Cycle>: Sendable {
     /// An inline body inherits the main actor inside `.on`. You can also
     /// supply a body isolated to another actor.
     ///
-    /// Even two consecutive `.supersede` sends can each start work if the
+    /// Even two consecutive `.bufferLatest` sends can each start work if the
     /// handler claims both events synchronously.
     public static func handle(
         @_inheritActorContext _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
@@ -66,7 +69,7 @@ public struct EventResponse<C: Cycle>: Sendable {
     /// Pause this event until the receiver and a selected resident are ready together.
     ///
     /// Pass the parent's `[ready:]` lookup directly. The event stays unclaimed
-    /// while waiting, so a newer event can replace it under ``EventPolicy/supersede``.
+    /// while waiting, so a newer event can replace it under ``UnclaimedEventPolicy/bufferLatest``.
     /// Hajime checks readiness, claims the event and enters the body in one
     /// main-actor turn. Recheck readiness after suspending.
     ///
@@ -119,7 +122,7 @@ public struct EventResponse<C: Cycle>: Sendable {
     /// An inline body inherits the main actor inside `.on`. You can also
     /// supply a body isolated to another actor.
     ///
-    /// Superseding the event ends further delivery. Work already running continues.
+    /// Replacing a buffered event ends further delivery. Work already running continues.
     public static func pass(
         @_inheritActorContext _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
     ) -> Self {
@@ -153,21 +156,21 @@ extension Execution {
     /// A match reserves the answer synchronously. An initializing entry point holds
     /// unclaimed events for ordinary handlers until ready. A new matcher sees
     /// older queued events of its type before a later send through this entry point.
-    /// Reentrant sends join the FIFO queue.
+    /// Reentrant sends join the FIFO queue. This uses ``UnclaimedEventPolicy/discard``.
     public func send<E: Sendable>(_ event: E) {
-        send(event, policy: .automatic)
+        send(event, unclaimed: .discard)
     }
 
-    /// Send an event through this subtree using the selected delivery policy.
+    /// Send an event through this subtree and choose what happens if it goes unclaimed.
     ///
-    /// Use ``EventPolicy/supersede`` on the execution that survives receiver
-    /// replacement. For example, `entry.send(link, policy: .supersede)` keeps
+    /// Use ``UnclaimedEventPolicy/bufferLatest`` on the execution that survives receiver
+    /// replacement. For example, `entry.send(link, unclaimed: .bufferLatest)` keeps
     /// the latest pending link even before the first window starts. A new
     /// window can claim it if the previous window stops before delivery.
     ///
-    /// ``EventPolicy/automatic`` behaves like ``send(_:)``.
-    public func send<E: Sendable>(_ event: E, policy: EventPolicy) {
-        node.admit(event, policy: policy)
+    /// ``UnclaimedEventPolicy/discard`` behaves like ``send(_:)``.
+    public func send<E: Sendable>(_ event: E, unclaimed: UnclaimedEventPolicy) {
+        node.admit(event, unclaimed: unclaimed)
     }
 
     func configure() {
@@ -190,7 +193,7 @@ extension Execution {
             event.finish()
             info.log(.routed(passes: false))
         case .wait:
-            // A reentrant send can supersede this event inside the decision.
+            // A reentrant send can replace this event inside the decision.
             guard event.value != nil else { return false }
             info.log(.queued)
         case .pass:
@@ -226,7 +229,7 @@ extension Execution {
 private let eventLog = Logger(subsystem: "eu.lelfe.hajime", category: "events")
 
 // Queues and suspended routes refer to the same event. Only the sending
-// execution retains an unclaimed superseding event after the route runs out.
+// execution retains a buffered event after the route runs out.
 @MainActor final class RoutedEvent {
     let type: ObjectIdentifier
     private(set) var value: (any Sendable)?
@@ -386,10 +389,10 @@ extension CycleNode {
         return (interceptors, ephemerals + residents)
     }
 
-    func admit(_ value: any Sendable, policy: EventPolicy) {
+    func admit(_ value: any Sendable, unclaimed: UnclaimedEventPolicy) {
         guard !closed else { return }
         let event = RoutedEvent(value)
-        if policy == .supersede {
+        if unclaimed == .bufferLatest {
             event.sender = self
             pendingEvents.updateValue(event, forKey: event.type)?.discard()
         }

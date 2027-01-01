@@ -29,7 +29,7 @@ inside a step already runs as part of that step.
 | Run a finite operation with its own lifetime | [`spawn` an `Ephemeral`](docs/ownership.md) | Keep a transfer alive after its screen closes. Await its `value` from another screen. |
 | Ask a registered provider for one answer | [`request`](docs/events.md#request-an-answer) | Ask the native app to present an unlock screen. |
 | Deliver something that happened | [`send` and `.on`](docs/events.md#send-an-event) | Let a temporary SDK session see a foreground event and pass it on. |
-| Keep the newest pending link | [`send(link, policy: .supersede)` and `.handle(when:)`](docs/events.md#keep-the-latest-link) | Open the account when the window and session are ready together. |
+| Keep the newest pending link | [`send(link, unclaimed: .bufferLatest)` and `.handle(when:)`](docs/events.md#keep-the-latest-link) | Open the account when the window and session are ready together. |
 | Continue a specific operation when an event matches | [`Awaiting` inside an ephemeral](docs/scenarios.md#link-an-account) | Accept the return URL for this transfer and finish it once. |
 
 **What if the caller goes away?** Cancelling a task awaiting a request
@@ -42,7 +42,7 @@ Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
 Pin [Hajime 2.0.0-beta.13](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.13)
 in your Swift package dependencies. This branch includes unreleased labelled subscripts,
-`Hajime.ready`, `startupProgress`, the `.waiting` step phase, event policies and
+`Hajime.ready`, `startupProgress`, the `.waiting` step phase, `send(_:unclaimed:)` and
 response names. For the pinned package, use the
 [beta.13 examples](https://github.com/mtzaquia/hajime/tree/v2.0.0-beta.13#five-minute-start)
 and [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md).
