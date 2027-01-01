@@ -318,7 +318,7 @@ private struct Window: Resident {
         let log: Log
         var events: Events {
             .on(Int.self) { value in
-                .handle { @MainActor _ in log.entries.append(value) }
+                .handle { _ in log.entries.append(value) }
             }
         }
     }
@@ -339,7 +339,7 @@ private struct Window: Resident {
         let log: Log
         var events: Events {
             .on(Link.self) { link in
-                .pass { @MainActor _ in
+                .pass { _ in
                     log.entries.append(-link.id)
                     await gate.wait()
                 }
@@ -357,6 +357,39 @@ private struct Window: Resident {
     await gate.release()
     try await until { log.entries == [-1, 1] }
     await entry.stop()
+}
+
+@globalActor private actor EventWorker {
+    static let shared = EventWorker()
+}
+
+@Test @MainActor func eventWorkCanStillChooseAnExplicitActor() async throws {
+    struct Receiver: Resident {
+        let log: Log
+        var events: Events {
+            .on(Int.self) { value in
+                .handle { @EventWorker _ in
+                    let actor = #isolation
+                    #expect(actor === EventWorker.shared)
+                    await MainActor.run { log.entries.append(value) }
+                }
+            }
+            .on(Link.self) { link in
+                .pass { @EventWorker _ in
+                    let actor = #isolation
+                    #expect(actor === EventWorker.shared)
+                    await MainActor.run { log.entries.append(link.id) }
+                }
+            }
+        }
+    }
+    let log = Log()
+    let receiver = Hajime.start(Receiver(log: log))
+    try await receiver.ready()
+    receiver.send(1)
+    receiver.send(Link(id: 2))
+    try await until { log.entries.sorted() == [1, 2] }
+    await receiver.stop()
 }
 
 @Test @MainActor func mainActorNavigationRetainsTheOriginalRouteAcrossStartup() async throws {

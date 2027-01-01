@@ -52,10 +52,13 @@ public struct EventResponse<C: Cycle>: Sendable {
 
     /// Claim the event immediately, before the scheduled work begins.
     ///
+    /// An inline body inherits the main actor inside `.on`. You can also
+    /// supply a body isolated to another actor.
+    ///
     /// Even two consecutive `.supersede` sends can each start work if the
     /// handler claims both events synchronously.
     public static func handle(
-        _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
+        @_inheritActorContext _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
     ) -> Self {
         Self(decision: .handle) { owner, _ in try await body(owner) }
     }
@@ -113,8 +116,13 @@ public struct EventResponse<C: Cycle>: Sendable {
 
     /// Run owned work without claiming the event, then continue if the owner survives.
     ///
+    /// An inline body inherits the main actor inside `.on`. You can also
+    /// supply a body isolated to another actor.
+    ///
     /// Superseding the event ends further delivery. Work already running continues.
-    public static func pass(_ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void) -> Self {
+    public static func pass(
+        @_inheritActorContext _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
+    ) -> Self {
         Self(decision: .pass) { owner, _ in try await body(owner) }
     }
 }

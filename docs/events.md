@@ -69,6 +69,11 @@ has yet to start.
 | `.passed` | Never | The next recipient can try immediately. |
 | `.pass { owner in … }` | Never | Routing waits for the work to finish. |
 
+Inside `.on`, inline `.handle { … }` and `.pass { … }` bodies inherit the main
+actor. You can update UI state directly or supply a closure isolated to
+another actor. A `.handle(when:)` body always runs on the main actor so
+it can start in the same turn as the readiness check.
+
 The receiving execution owns the work. Hajime logs errors by type.
 If a pass throws, routing continues if its owner survives and the event is
 still pending. With ordinary sends, stopping the owner during a pass ends the route.

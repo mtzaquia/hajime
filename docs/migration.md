@@ -95,8 +95,10 @@ callbacks with `send` alone. It returns `Void` and routing may continue
 after the call returns.
 
 In an event handler, return `.handled` or `.passed` for an immediate decision.
-Use `.handle { … }` or `.pass { … }` to run work. An `Awaiting` matcher
-returns `.handled(answer)` or `.passed` synchronously.
+Use `.handle { … }` or `.pass { … }` to run work. Inline bodies inherit the
+main actor inside `.on`. Move CPU-intensive work to a worker actor or an
+explicitly concurrent function. An `Awaiting` matcher returns `.handled(answer)`
+or `.passed` synchronously.
 
 When replacing an app-side callback flag, use
 [`hasAcceptedAnswer`](scenarios.md#observe-answer-acceptance) on a split

@@ -50,6 +50,9 @@ return .handle(when: app[ready: Access.self]) { services, _ in
 }
 ```
 
+The conditional handler can update `lab.showAccount` directly on the main
+actor. A plain `.handle { … }` written inside `.on` also inherits the main actor.
+
 `Services` prepares routing. `Access` starts unlocked. Each lock replaces
 `Access` with a resident whose startup waits for a fresh `Unlock` ephemeral.
 A relock during boot keeps the same navigation waiting for the new access

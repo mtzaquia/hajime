@@ -52,7 +52,7 @@ private struct App: Resident {
         }
         .on(URL.self) { url in
             guard url.host == "account" else { return .handled }
-            return .handle { @MainActor app in
+            return .handle { app in
                 try await app.request(RequireAccess())
                 host.navigation.append(url)
             }

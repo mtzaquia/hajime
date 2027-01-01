@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Inline `.handle { … }` and `.pass { … }` bodies now inherit the main actor inside `.on`. Explicit actor isolation still works. Conditional `.handle(when:)` bodies remain main-actor isolated.
 - Add the nonterminal `.waiting` phase for steps awaiting a request answer after setup. **Breaking change** for exhaustive switches over `StepProgress.Phase`. After a background budget expires, `.continuing` takes precedence.
 - Send with `policy: .supersede` to keep the latest unclaimed event of each type through startup, failure and replacement. Plain `send` keeps its existing routing behavior.
 - Return `.handle(when: app[ready: Session.self]) { owner, session in … }` to claim a pending event when the receiver and its dependencies are ready together.
