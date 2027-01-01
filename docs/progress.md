@@ -11,8 +11,15 @@ can be failed or cancelled. Ephemerals can also finish successfully.
 
 ## Track work
 
-Each access to `execution.progress` replays the latest reached phase of each
-step in first-publication order, then emits live changes including background work.
+Read a resident's `startupProgress` on the main actor to show progress in SwiftUI.
+The observable array starts empty and holds the latest phase of each step in
+the order it first reported. Parallel steps can be active together. Background
+steps can still update after readiness. To follow replacements, read
+`app[current: Session.self]?.startupProgress` in the view.
+
+To receive each subsequent transition, subscribe to `execution.progress` on a resident
+or ephemeral. Each subscription replays the latest phases in first-report
+order, then emits live changes including background work.
 Subscriptions are independent and nonthrowing. The stream ends after teardown.
 A replacement gets its own stream and IDs. Use the step ID to disambiguate repeated names.
 
@@ -35,20 +42,18 @@ counts a skipped milestone as complete and ignores unweighted background work.
 
 ```swift
 @MainActor
-func track(_ session: Execution<Session>, display: (Double) -> Void) async {
+func percentComplete(_ session: Execution<Session>) -> Int {
     let weights = ["restore": 75, "routing": 25]
-    var done: Set<String> = []
-    for await step in session.progress {
+    let done = session.startupProgress.compactMap { step -> String? in
         switch step.phase {
-        case .succeeded, .skipped:
-            done.insert(step.name)
-            display(Double(done.compactMap { weights[$0] }.reduce(0, +)) / 100)
-        default:
-            break
+        case .succeeded, .skipped: step.name
+        default: nil
         }
     }
+    return Set(done).compactMap { weights[$0] }.reduce(0, +)
 }
 ```
 
-This uses the [quick start's Session](../README.md#five-minute-start). Reset the view for each
-new execution. Drive navigation from readiness. A percentage is only an estimate.
+This uses the [quick start's Session](../README.md#five-minute-start).
+Each replacement starts with its own progress. Drive navigation from readiness.
+A percentage is only an estimate.

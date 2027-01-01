@@ -102,6 +102,8 @@ Keep using `value` for the final result.
 
 - Read `state` and `isReady` on the main actor. A resident starts in
   `.initializing`. Handle `.stopping(outcome)` before the terminal state.
+- Read a resident's observable [`startupProgress`](progress.md#track-work) in
+  SwiftUI for the latest phase of each step, including ongoing background work.
 - Subscribe to `stateUpdates` and `progress` on each new execution. Their
   streams end at teardown. Replace `BootProgress.attempt` with `execution.info.id`
   for correlation. Track [`StepProgress.id`](progress.md) within that lifetime.

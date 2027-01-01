@@ -39,9 +39,16 @@ private struct Work: Resident {
     try await until { root.isReady && log.entries.count == 3 }
     #expect(log.entries.last == 2)
     #expect(!log.entries.contains(-1))
+    let snapshot = root.startupProgress
     await gate.release()
+    let cache = try #require(snapshot.first { $0.name == "cache" })
+    try await until { root.startupProgress.contains { $0.id == cache.id && $0.isNonFatalFailure } }
     await root.stop()
     #expect(root.isTerminal)
+    guard case .continuing = cache.phase else {
+        Issue.record("Expected background work to continue after readiness")
+        return
+    }
 }
 
 @Test @MainActor func earlyFailureIsFatal() async throws {
@@ -66,13 +73,18 @@ private struct Work: Resident {
     let gate = Gate()
     let first = app.spawn(Work(log: log, gate: gate, budget: .zero))
     try await until { first.isReady && log.entries.contains(0) }
+    let ids = first.startupProgress.map(\.id)
     let second = app.spawn(first.definition)
+    #expect(second.startupProgress.isEmpty)
     #expect(!first.isReady)
     #expect(!first.isTerminal)
     #expect(!second.isReady)
     await gate.release()
     try await until { second.isReady }
     #expect(first.isTerminal)
+    #expect(first.startupProgress.map(\.id) == ids)
+    #expect(first.startupProgress.allSatisfy { $0.phase.isTerminal })
+    #expect(Set(ids).isDisjoint(with: second.startupProgress.map(\.id)))
     #expect(log.entries.contains(3))
     await app.stop()
 }

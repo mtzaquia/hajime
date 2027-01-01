@@ -265,7 +265,7 @@ final class AccountAccess {
 @Observable
 @MainActor
 final class BootLab {
-    enum StepID: String, CaseIterable, Sendable {
+    enum StepID: String, Sendable {
         case foundation = "configure-foundation"
         case session = "restore-session"
         case flags = "load-feature-flags"
@@ -273,7 +273,7 @@ final class BootLab {
         case routing = "prepare-routing"
     }
 
-    private(set) var steps: [StepID: LabStep] = [
+    private let steps: [StepID: LabStep] = [
         .foundation: LabStep(
             id: .foundation,
             title: "Configure foundation",
@@ -327,7 +327,19 @@ final class BootLab {
     }
 
     func step(_ id: StepID) -> LabStep {
-        steps[id]!
+        var step = steps[id]!
+        guard let progress = services?.startupProgress.first(where: { $0.name == id.rawValue }) else {
+            return step
+        }
+        step.state = switch progress.phase {
+        case .skipped: .skipped
+        case .running: .running
+        case .continuing: .continuing
+        case .succeeded: .completed
+        case .failed: .failed
+        case .cancelled: .cancelled
+        }
+        return step
     }
 
     func openAccount() {
@@ -420,10 +432,6 @@ final class BootLab {
         events = []
         measurements = []
         startedAt = nil
-
-        for id in StepID.allCases {
-            steps[id]?.state = .pending
-        }
     }
 
     private func makeAccess() -> AccountAccess {
@@ -480,42 +488,32 @@ final class BootLab {
     }
 
     private func record(_ progress: StepProgress) {
-        guard hasRun,
-              let id = StepID(rawValue: progress.name)
-        else { return }
+        guard hasRun, let id = StepID(rawValue: progress.name), let title = steps[id]?.title else { return }
 
-        let state: LabStep.State
         let message: String
         let kind: LabEvent.Kind
         switch progress.phase {
         case .skipped:
-            state = .skipped
-            message = "\(step(id).title) skipped"
+            message = "\(title) skipped"
             kind = .plan
         case .running:
-            state = .running
-            message = "\(step(id).title) started"
+            message = "\(title) started"
             kind = .started
         case .continuing:
-            state = .continuing
-            message = "\(step(id).title) released readiness"
+            message = "\(title) released readiness"
             kind = .plan
         case .succeeded:
-            state = .completed
-            message = "\(step(id).title) completed"
+            message = "\(title) completed"
             kind = .completed
         case .failed(let failure):
-            state = .failed
             let outcome = progress.isNonFatalFailure ? "failed (non-fatal)" : "failed"
-            message = "\(step(id).title) \(outcome) — \(failure.errorType)"
+            message = "\(title) \(outcome) — \(failure.errorType)"
             kind = .failure
         case .cancelled:
-            state = .cancelled
-            message = "\(step(id).title) cancelled"
+            message = "\(title) cancelled"
             kind = .plan
         }
 
-        steps[id]?.state = state
         append(message, kind: kind)
     }
 

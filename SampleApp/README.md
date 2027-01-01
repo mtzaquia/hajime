@@ -9,6 +9,10 @@ The services resident extracts session restoration and feature flags into
 `@StepBuilder var launchInputs`. The enclosing `Parallel` runs both steps
 concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
 
+The plan rows read the resident's observable [`startupProgress`](../docs/progress.md#track-work).
+The trace subscribes to `progress` to record each transition. The lab gives
+each step a unique name so it can match the step to its row.
+
 ## Compare lifetimes
 
 1. Tap **Start boot**. The root owns a resident services child. Session restoration

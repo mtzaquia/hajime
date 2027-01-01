@@ -1,7 +1,7 @@
 # Hajime
 
 > Swift lifecycle orchestration for iOS 17+ and macOS 14+. Swift 6.3+, no package dependencies. Use plain import Hajime.
-> Labelled subscripts and Hajime.ready are unreleased. For [2.0.0-beta.13](README.md#install), use its [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md). For 1.1.0, see the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
+> Labelled subscripts, Hajime.ready and startupProgress are unreleased. For [2.0.0-beta.13](README.md#install), use its [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md). For 1.1.0, see the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
 
 ## Choose the smallest tool
 
@@ -36,6 +36,6 @@
 
 ## Observe and verify
 
-- [Progress](docs/progress.md). Subscribe per execution. progress replays latest phases then streams changes. Key by step ID. stepCount grows as work is discovered. Check isNonFatalFailure and phase.isTerminal. The outcome is fixed before cleanup finishes.
+- [Progress](docs/progress.md). Read a resident's observable startupProgress on the main actor for the latest phases in first-report order. On any execution, progress replays latest phases then streams changes. Key by step ID. stepCount grows as work is discovered. Check isNonFatalFailure and phase.isTerminal. The outcome is fixed before cleanup finishes.
 - [Diagnostics](docs/diagnostics.md). Set Hajime.debug to .normal or .trace for debug logs. Timing hooks are synchronous and can overlap. Use measurement.execution.is(Session.self) for the exact type, id for one execution and parentID for direct children. Cycle.name is a public label. Keep sensitive data out of names.
 - [Executable examples](Tests/HajimeConsumerTests/AppScenarios.swift) and [Boot Lab](SampleApp/README.md) cover platform integration. See [contributor checks](AGENTS.md) for verification.

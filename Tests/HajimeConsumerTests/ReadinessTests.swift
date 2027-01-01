@@ -239,6 +239,45 @@ private struct Locked: Resident {
     await app.stop()
 }
 
+@Test @MainActor func startupProgressObservesStepEntryAndCompletion() async throws {
+    let app = Hajime.start(Locked(gate: Gate()))
+    let changes = Log()
+    func observeNextChange() {
+        withObservationTracking {
+            _ = app.startupProgress
+        } onChange: {
+            MainActor.assumeIsolated {
+                let active = app.startupProgress.filter { !$0.phase.isTerminal }
+                changes.entries.append(active.count)
+            }
+        }
+    }
+
+    #expect(app.startupProgress.isEmpty)
+    withObservationTracking {
+        _ = app.stepCount
+    } onChange: {
+        Issue.record("Step phases should not invalidate the declaration count")
+    }
+    observeNextChange()
+    try await until { !app.startupProgress.isEmpty }
+    let running = try #require(app.startupProgress.first)
+    #expect(running.name == "lock")
+    #expect(changes.entries == [1])
+    #expect(!app.isReady)
+
+    observeNextChange()
+    await app.definition.gate.release()
+    try await app.ready()
+    #expect(changes.entries == [1, 0])
+    #expect(app.startupProgress.map(\.id) == [running.id])
+    guard case .running = running.phase, case .succeeded = app.startupProgress.first?.phase else {
+        Issue.record("Expected independent running and completed snapshots")
+        return
+    }
+    await app.stop()
+}
+
 @Test @MainActor func progressReplayAndStateStream() async throws {
     struct Trace: Resident {
         var steps: Startup {
@@ -259,6 +298,14 @@ private struct Locked: Resident {
     #expect(Set(terminal.map(\.id)).count == 3)
     #expect(terminal.allSatisfy { $0.phase.isTerminal })
     #expect(terminal.last?.isNonFatalFailure == true)
+    let snapshot = app.startupProgress
+    #expect(snapshot.map(\.id) == terminal.map(\.id))
+    #expect(snapshot.map(\.name) == ["same", "same", "late"])
+    #expect(snapshot.last?.isNonFatalFailure == true)
+    guard case .skipped = snapshot.first?.phase else {
+        Issue.record("Missing skipped step")
+        return
+    }
     var seen: [ResidentState] = []
     for await state in states { seen.append(state) }
     #expect(seen.count == 4)

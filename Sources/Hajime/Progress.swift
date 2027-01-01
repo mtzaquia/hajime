@@ -82,21 +82,32 @@ public struct StepProgress: Identifiable, Sendable {
     private var latest: [UUID: StepProgress] = [:]
     private var active: [UUID: Budget] = [:]
     private let updates = Updates<StepProgress>()
-    private let revision = Revision()
+    private let countRevision = Revision()
+    private var snapshotRevision: Revision?
     private var count = 0
 
     var stepCount: Int {
-        _ = revision.value
+        _ = countRevision.value
         return count
     }
 
     func discover(_ instructions: [Instruction]) {
         count += instructions.operations.count
-        revision.publish()
+        countRevision.publish()
+    }
+
+    private var snapshot: [StepProgress] {
+        order.compactMap { latest[$0] }
+    }
+
+    var observedSnapshot: [StepProgress] {
+        if snapshotRevision == nil { snapshotRevision = Revision() }
+        _ = snapshotRevision?.value
+        return snapshot
     }
 
     func stream() -> AsyncStream<StepProgress> {
-        updates.stream(replaying: order.compactMap { latest[$0] })
+        updates.stream(replaying: snapshot)
     }
 
     func report(_ id: UUID, _ name: String, _ phase: StepProgress.Phase, nonFatal: Bool = false) {
@@ -104,6 +115,9 @@ public struct StepProgress: Identifiable, Sendable {
         if latest.updateValue(step, forKey: id) == nil { order.append(id) }
         if phase.isTerminal { active[id] = nil }
         updates.send(step)
+        if let snapshotRevision {
+            ExecutionOwner.observing { snapshotRevision.publish() }
+        }
     }
 
     func begin(_ id: UUID, _ name: String, _ budget: Budget?) {
@@ -141,4 +155,12 @@ extension Execution {
 
     /// Each subscriber receives latest reached phases, followed by live transitions.
     public var progress: AsyncStream<StepProgress> { node.progress.stream() }
+}
+
+extension Execution where Definition: Resident {
+    /// An observable snapshot of the latest phase of each reported startup step.
+    ///
+    /// Entries follow the same first-report order as ``progress`` replay.
+    /// Background steps can keep updating after ``isReady`` becomes true.
+    public var startupProgress: [StepProgress] { node.progress.observedSnapshot }
 }

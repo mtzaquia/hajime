@@ -40,7 +40,7 @@ withdraws the pending interaction. Cancelling a task awaiting a child's
 Swift 6.3 or later, iOS 17+ and macOS 14+. No package dependencies.
 
 Pin [Hajime 2.0.0-beta.13](https://github.com/mtzaquia/hajime/releases/tag/v2.0.0-beta.13)
-in your Swift package dependencies. The labelled subscripts and `Hajime.ready`
+in your Swift package dependencies. The labelled subscripts, `Hajime.ready` and `startupProgress`
 are unreleased. For the pinned package, use its [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md).
 
 ```swift
@@ -120,6 +120,7 @@ for the main-actor hop.
 [Choose the right wait](docs/bootstrap.md#choose-the-right-wait) for your caller.
 
 - `app[current: Session.self]` reads the active child immediately, even during startup.
+- `session.startupProgress` lets a view [observe the latest phase of each startup step](docs/progress.md#track-work).
 - `try await session.ready()` waits for that attempt and reports its failure.
 - `try await app[ready: Session.self]` waits for a ready resident across retries and replacements.
 - `try await Hajime.ready(app[ready: Session.self], entry[ready: Run.self])` waits for

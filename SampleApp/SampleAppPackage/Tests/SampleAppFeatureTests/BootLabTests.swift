@@ -9,8 +9,11 @@ struct BootLabTests {
     func navigation() async {
         let lab = BootLab()
         lab.openAccount()
+        await wait { lab.step(.foundation).state != .pending }
+        #expect(lab.step(.routing).state == .pending)
         await wait { lab.showAccount }
         #expect(lab.hasRun && !lab.isRunning)
+        #expect(lab.step(.routing).state == .completed)
         lab.showAccount = false
         lab.openAccount()
         await wait { lab.showAccount }
@@ -26,6 +29,7 @@ struct BootLabTests {
         #expect(lab.events.filter { $0.message == "Account opened" }.count == 4)
         lab.reset()
         await wait { !lab.isRunning }
+        #expect(lab.step(.foundation).state == .pending)
         #expect(!lab.hasRun && !lab.access.isLocked && !lab.showAccount && lab.events.isEmpty)
     }
 
@@ -58,7 +62,9 @@ struct BootLabTests {
         #expect(lab.measurements.first?.execution.name == "Services.Start")
         lab.failFlags = true
         lab.run()
+        #expect(lab.step(.routing).state == .pending)
         await wait { lab.hasFailed }
+        #expect(lab.step(.flags).state == .failed)
         #expect(Set(lab.measurements.map(\.execution.id)).count == 1)
         #expect(lab.measurements.first?.execution.id != firstRun)
         #expect(lab.measurements.first?.execution.name == "Services.Restart")

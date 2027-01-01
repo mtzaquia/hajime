@@ -108,9 +108,12 @@ private extension Cycle {
     try await until { log.entries.count == 2 }
     #expect(log.entries.sorted() == [1, 2])
     #expect(!app.isReady)
+    let inputs = app.startupProgress
+    #expect(inputs.map(\.name).sorted() == ["first", "second"])
     await app.definition.gate.release()
     try await app.ready()
     #expect(log.entries.last == 3)
+    #expect(app.startupProgress.dropLast().map(\.id) == inputs.map(\.id))
     await app.stop()
 }
 
