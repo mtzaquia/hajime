@@ -130,7 +130,7 @@ private struct Listener: Resident {
         var steps: Steps<Void, Int> {
             Awaiting { value in
                 log.entries.append(-value)
-                return value == 2 ? .handled(()) : .pass
+                return value == 2 ? .handled(()) : .passed
             } then: { _ in
                 Step("done") {}
             }

@@ -34,15 +34,17 @@ so a late measurement from a previous boot stays out of the new timeline.
 
 ## Route an account link
 
-The root handles `OpenAccount` and starts a navigation operation under
-the services attempt that received the link. Inside its step, navigation
-waits for two residents together.
+The root sends `OpenAccount` with [`policy: .supersede`](../docs/events.md#keep-the-latest-link).
+The handler on `Services` runs after startup. It checks the link's services
+ID and returns a conditional response so the account opens only when that
+attempt and the current access resident are ready together.
 
 ```swift
-let (services, _) = try await Hajime.ready(
-    app[ready: Services.self],
-    app[ready: Access.self]
-)
+return .handle(when: app[ready: Access.self]) { services, _ in
+    guard let lab, lab.services === services else { return }
+    lab.showAccount = true
+    lab.append("Account opened", kind: .completed)
+}
 ```
 
 `Services` prepares routing. `Access` starts unlocked. Each lock replaces
@@ -67,9 +69,9 @@ Unlocking sends `Unlocked()` to the root. The current lock intercepts it in
 Enable **Lock account**, open a link, then unlock. Repeat to verify a fresh
 ephemeral per lock. The lab observes the active prompt with `application[current: Unlock.self]`.
 An immediate relock replaces the old prompt and navigation waits for the new
-one. A second link under the same services execution replaces the previous
-navigation operation.
-Restarting cancels navigation waiting under the previous services execution.
+one. Send two links while locked and verify that unlocking opens the account once.
+Restarting keeps the pending link at the root. The next services attempt
+discards it because the lab ties each link to the original services ID.
 Unlocking by itself must leave the account closed. Open a new link to continue.
 Reset clears the whole tree and the lock.
 

@@ -36,7 +36,7 @@ extension Transfer {
     var events: Events {
         .on(AppActivity.self) { activity in
             print("Payment SDK", activity)
-            return .pass
+            return .passed
         }
     }
 }
@@ -62,12 +62,13 @@ runtime type. The decision runs synchronously on the main actor.
 | Decision | Result |
 | --- | --- |
 | `.handled` | Consume immediately |
-| `.pass` | Continue immediately |
-| `.handled { owner in … }` | Consume, then run owned work |
+| `.handle { owner in … }` | Claim immediately, then run owned work |
+| `.handle(when: app[ready: Session.self]) { owner, session in … }` | Wait to claim until the receiver and session are ready together |
+| `.passed` | Continue immediately |
 | `.pass { owner in … }` | Run owned work before continuing |
 
 A trailing closure runs as owned async work. Hajime logs errors by type.
-A failed pass continues if its owner survives. Stopping that work ends the route.
+A failed pass continues if its owner survives. With ordinary sends, stopping that work ends the route.
 
 `send` returns `Void`. Delivery can continue after it returns, so put
 fallback navigation in the root handler. To check whether a specific
@@ -91,6 +92,64 @@ along the original snapshot. Its replacement does not inherit the queue.
 
 Reentrant sends through the same entry point join its queue in order. Separate
 events can finish their asynchronous work in a different order.
+
+## Keep the latest link
+
+Send a navigation event through the execution that survives a lock. Use
+`.supersede` when a newer link should replace a pending one. Put the
+session requirement in the receiving window's handler.
+
+```swift
+enum Link: Sendable { case account }
+
+struct Window: Resident {
+    let app: Execution<Application>
+    let present: @MainActor @Sendable (Link, Execution<Session>) -> Void
+
+    var events: Events {
+        .on(Link.self) { link in
+            .handle(when: app[ready: Session.self]) { _, session in
+                present(link, session)
+            }
+        }
+    }
+}
+
+@MainActor
+func receive(_ link: Link, entry: Execution<Entry>) {
+    entry.send(link, policy: .supersede)
+}
+```
+
+Here the [entry root](bootstrap.md#wait-for-two-residents) owns the window
+and a separate [application root](../README.md#five-minute-start) owns the session.
+The entry needs no handler. Normal matching and handler order still apply.
+A root fallback that returns `.handled` claims the link, even before a window
+exists. Return `.passed` to keep it available for a future handler.
+
+- **Before a claim**, the sender keeps one pending event per exact runtime type.
+  Another `.supersede` send of that type through the same execution replaces it.
+  Ordinary sends stay independent. The new event gets a fresh decision, so
+  different links can require different residents.
+- **While starting**, a resident queues delivery. If the window is missing,
+  fails or gets replaced, the event stays with the sender. A new window gets
+  its own decision when ready. A handler that already passed gets no repeat
+  offer. Stopping the sender clears its pending events.
+- **While waiting**, only this event pauses. Other events, including unlock
+  callbacks, still follow their own routes. Pass multiple `[ready:]` lookups
+  separated by commas to receive their typed handles in argument order.
+  A missing or replaced dependency waits for the next attempt. If its parent
+  stops or Hajime detects a dependency cycle, Hajime drops the event and
+  logs it as unhandled. It does not pass to a fallback.
+- **At delivery**, Hajime checks readiness, claims the event and enters the
+  conditional body in one main-actor turn. Put presentation there. After a
+  suspension, check access again. New links leave claimed work alone.
+  Replacing the receiver cancels its work without replaying the event.
+
+Use a dedicated `Sendable` event type. A main-actor navigation enum can be
+declared `@MainActor` when its routes belong to the main actor. Keep payment
+callbacks on ordinary `send` when each answer matters. The app owns identity
+checks, authorization and persistence across launches.
 
 ## Handle a cold return
 

@@ -173,21 +173,23 @@ extension Execution {
         }
     }
 
-    /// Identify a child for a grouped `Hajime.ready` wait. The group resolves
-    /// all its children together and owns their shared timeout.
+    /// Identify a child for `Hajime.ready` or an event's `handle(when:)`.
+    /// The group resolves all its children together.
     @_disfavoredOverload
     public subscript<C: Resident>(ready type: C.Type) -> (Execution<Definition>, C.Type) {
-        get async throws { (self, type) }
+        (self, type)
     }
+}
 
+extension CycleNode {
     fileprivate func readyChild<C: Resident>(_ type: C.Type) throws -> Execution<C>? {
-        if node.closed { throw CancellationReason.parentStopped }
-        if let child = node.currentChildren[ObjectIdentifier(type)]?.handle as? Execution<C> {
+        if closed { throw CancellationReason.parentStopped }
+        if let child = currentChildren[ObjectIdentifier(type)]?.handle as? Execution<C> {
             if child.isReady { return child }
             // A stopping child can still be joining the caller's cleanup.
             try child.node.checkWait()
         }
-        if node.predecessorContainsCaller { throw DependencyCycle() }
+        if predecessorContainsCaller { throw DependencyCycle() }
         return nil
     }
 }
@@ -203,6 +205,14 @@ extension Hajime {
     /// Returned executions can be replaced during a subsequent suspension.
     @MainActor public static func ready<each Parent: Cycle, each Child: Resident>(
         _ dependencies: repeat (Execution<each Parent>, (each Child).Type),
+        timeout: Duration? = nil
+    ) async throws -> sending (repeat Execution<each Child>) {
+        try await resolve(repeat ((each dependencies).0.node, (each dependencies).1), timeout: timeout)
+    }
+
+    // A suspended event must not keep its dependency's external root token alive.
+    @MainActor static func resolve<each Child: Resident>(
+        _ dependencies: repeat (CycleNode, (each Child).Type),
         timeout: Duration? = nil
     ) async throws -> sending (repeat Execution<each Child>) {
         let deadline = timeout.map { ContinuousClock.now.advanced(by: $0) }
@@ -222,7 +232,7 @@ extension Hajime {
             // Even a ready dependency's parent may stop during the wait.
             var targets: [Waiters.Target] = []
             for (parent, type) in repeat each dependencies {
-                targets.append((parent.node.waiters, ObjectIdentifier(type)))
+                targets.append((parent.waiters, ObjectIdentifier(type)))
             }
             try await Waiters.wait(for: targets, until: deadline)
             // A wakeup is only a hint. The final check must still fit the budget.

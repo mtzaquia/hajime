@@ -87,8 +87,15 @@ reject 'Startup' 'Step("bad") { app in _ = try await app[ready: Child.self, id: 
 reject 'Startup' 'Step("bad") { app in try await app.ready(Child.self) }' "$child" Resident
 reject 'Steps<Void>' 'Step("bad") { work in _ = try await work[ready: Self.self] }'
 
+# Conditional events accept typed resident lookups, including across multiple parents.
+roots='struct Root: Resident {}; let app, entry: Execution<Root>; struct Session: Resident {};'
+check 'Startup' '' "$roots var events: Events { .on(Int.self) { _ in .handle(when: app[ready: Session.self], entry[ready: Self.self]) { owner, session, run in let _: Execution<Session> = session; let _: Execution<Self> = run; _ = owner.isReady } } };" Resident || { cat "$dir/log"; exit 1; }
+reject 'Startup' '' "$roots var events: Events { .on(Int.self) { _ in .handle(when: app[current: Session.self]) { _, _ in } } };" Resident
+reject 'Startup' '' "$roots var events: Events { .on(Int.self) { _ in .handle(when: app[ready: Session.self]) { _ in } } };" Resident
+reject 'Steps<Void>' 'Step("work") {}' "$roots var events: Events { .on(Int.self) { _ in .handle(when: app[ready: Self.self]) { _, _ in } } };"
+
 # A split is the only legal restoration boundary. Matching is synchronous.
-check 'Steps<Int, String>' 'Awaiting { event -> EventMatch<Int> in guard let n = Int(event) else { return .pass }; return .handled(n) } then: { n in Step("end") { n } }' || { cat "$dir/log"; exit 1; }
+check 'Steps<Int, String>' 'Awaiting { event -> EventMatch<Int> in guard let n = Int(event) else { return .passed }; return .handled(n) } then: { n in Step("end") { n } }' || { cat "$dir/log"; exit 1; }
 reject 'Steps<Void, Int>' 'Awaiting { value in await Task.yield(); return .handled(value) } then: { _ in Step("bad") {} }'
 reject 'Steps<Void, Int>' 'Awaiting { .handled($0) } then: { (value: String) in Step("bad") {} }'
 reject 'Steps<Int, Int>' 'Awaiting { n in Step("obsolete") { n } }'

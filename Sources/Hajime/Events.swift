@@ -23,24 +23,79 @@
 import Foundation
 import os
 
+/// How an execution routes an event that nobody has claimed.
+public enum EventPolicy: Sendable {
+    /// Follow the original route once, including any startup queues.
+    case automatic
+    /// Keep the latest unclaimed event of this exact type at the sending execution.
+    case supersede
+}
+
 /// Decide synchronously. Optional work belongs to the handler's execution.
 public struct EventResponse<C: Cycle>: Sendable {
-    let passes: Bool
-    let work: (@Sendable (Execution<C>) async throws -> Void)?
+    fileprivate enum Decision: Sendable { case handle, wait, pass }
+    fileprivate let decision: Decision
+    fileprivate var parents: [CycleNode] = []
+    fileprivate let work: (@MainActor @Sendable (Execution<C>, RoutedEvent) async throws -> Void)?
 
-    /// Continue synchronously along the current route.
-    public static var pass: Self { Self(passes: true, work: nil) }
     /// Claim the event immediately.
-    public static var handled: Self { Self(passes: false, work: nil) }
-    /// Continue after the work returns, provided the owner survives.
-    public static func pass(_ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void) -> Self {
-        Self(passes: true) { try await body($0) }
-    }
+    public static var handled: Self { Self(decision: .handle, work: nil) }
+
     /// Claim the event and schedule owned work. Later events may overlap.
-    public static func handled(
+    public static func handle(
         _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
     ) -> Self {
-        Self(passes: false) { try await body($0) }
+        Self(decision: .handle) { owner, _ in try await body(owner) }
+    }
+
+    /// Pause this event until the receiver and a selected resident are ready together.
+    ///
+    /// Pass each parent's `[ready:]` lookup directly. The main-actor body receives
+    /// the owner followed by the resolved children in argument order. Hajime claims
+    /// the event immediately before entering the body. Recheck after suspending.
+    /// A dependency parent stopping or a dependency cycle ends delivery as unhandled.
+    @MainActor public static func handle<P: Cycle, Child: Resident>(
+        when dependency: (Execution<P>, Child.Type),
+        body: @escaping @MainActor @Sendable (Execution<C>, Execution<Child>) async throws -> Void
+    ) -> Self {
+        conditional((dependency.0.node, dependency.1), body: body)
+    }
+
+    /// Wait for several residents together. The body receives the owner and
+    /// each ready child in lookup order, even across separate roots.
+    @MainActor public static func handle<P: Cycle, First: Resident, each Parent: Cycle, each Child: Resident>(
+        when first: (Execution<P>, First.Type), _ rest: repeat (Execution<each Parent>, (each Child).Type),
+        body: @escaping @MainActor @Sendable (
+            Execution<C>, Execution<First>, repeat Execution<each Child>
+        ) async throws -> Void
+    ) -> Self {
+        conditional((first.0.node, first.1), repeat ((each rest).0.node, (each rest).1), body: body)
+    }
+
+    @MainActor private static func conditional<each Child: Resident>(
+        _ dependencies: repeat (CycleNode, (each Child).Type),
+        body: @escaping @MainActor @Sendable (Execution<C>, repeat Execution<each Child>) async throws -> Void
+    ) -> Self {
+        let targets = (repeat each dependencies)
+        var parents: [CycleNode] = []
+        for (parent, _) in repeat each dependencies { parents.append(parent) }
+        return Self(decision: .wait, parents: parents) { owner, event in
+            let children = try await Hajime.resolve(repeat each targets)
+            guard !owner.node.closed, !Task.isCancelled, let value = event.value else { return }
+            // Releasing a payload can itself run main-actor code.
+            defer { withExtendedLifetime(value) {} }
+            event.finish()
+            owner.info.log(.routed(passes: false))
+            try await body(owner, repeat each children)
+        }
+    }
+
+    /// Continue synchronously along the current route.
+    public static var passed: Self { Self(decision: .pass, work: nil) }
+
+    /// Continue after the work returns, provided the owner survives.
+    public static func pass(_ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void) -> Self {
+        Self(decision: .pass) { owner, _ in try await body(owner) }
     }
 }
 
@@ -72,7 +127,14 @@ extension Execution {
     /// older queued events of its type before a later send through this entry point.
     /// Reentrant sends join the FIFO queue.
     public func send<E: Sendable>(_ event: E) {
-        node.admit(event)
+        send(event, policy: .automatic)
+    }
+
+    /// With `.supersede`, this execution holds the newest unclaimed event of
+    /// its exact type across child absence, failure and replacement. Stopping
+    /// this execution discards it. Ordinary sends are independent.
+    public func send<E: Sendable>(_ event: E, policy: EventPolicy) {
+        node.admit(event, policy: policy)
     }
 
     func configure() {
@@ -80,23 +142,113 @@ extension Execution {
             { [self] pending in try await handler(self, pending) }
         }
         node.events = definition.events.entries.mapValues { handler in
-            { [self] event, rest in
-                let response = handler(event)
-                node.timing.info.log(.routed(passes: response.passes))
-                guard let work = response.work else { return response.passes }
-                node.launch {
-                    do { try await ExecutionOwner(self.node.id).run { try await work(self) } } catch {
-                        if !CancellationReason.isCancellation(error) {
-                            Logger(subsystem: "eu.lelfe.hajime", category: "events")
-                                .error(
-                                    "Event work failed: \(String(reflecting: type(of: error)), privacy: .public)")
-                        }
-                    }
-                    if response.passes && !self.node.closed { rest() }
-                }
-                return false
+            { [self] route in
+                guard let value = route.event.value else { return false }
+                let response = handler(value)
+                return apply(response, to: route)
             }
         }
+    }
+
+    private func apply(_ response: EventResponse<Definition>, to route: Route) -> Bool {
+        let event = route.event
+        switch response.decision {
+        case .handle:
+            event.finish()
+            info.log(.routed(passes: false))
+        case .wait:
+            // A reentrant send can supersede this event inside the decision.
+            guard event.value != nil else { return false }
+            info.log(.queued)
+        case .pass:
+            info.log(.routed(passes: true))
+        }
+        guard let work = response.work else { return response.decision == .pass }
+        guard !node.closed else {
+            event.receiverStopped(node, waitingFor: response.parents)
+            return false
+        }
+        let job = node.launch(cancellableAdmission: response.decision == .wait) {
+            do {
+                try await ExecutionOwner(self.node.id).run { try await work(self, event) }
+            } catch {
+                if response.decision == .wait, event.value != nil, !self.node.closed {
+                    event.unhandled(error)
+                } else if !CancellationReason.isCancellation(error) {
+                    eventLog.error("Event work failed: \(String(reflecting: type(of: error)), privacy: .public)")
+                }
+            }
+            if response.decision == .pass && !self.node.closed {
+                event.state = .routing
+                route.deliver()
+            }
+        }
+        if event.sender != nil {
+            event.state = .waiting(node.id, response.decision == .wait ? job : nil, response.parents)
+        }
+        return false
+    }
+}
+
+private let eventLog = Logger(subsystem: "eu.lelfe.hajime", category: "events")
+
+// Queues and suspended routes refer to the same event. Only the sending
+// execution retains an unclaimed superseding event after the route runs out.
+@MainActor final class RoutedEvent {
+    let type: ObjectIdentifier
+    private(set) var value: (any Sendable)?
+    weak var sender: CycleNode?
+    enum State {
+        case admitting
+        case routing
+        case waiting(UUID, Task<Void, Never>?, [CycleNode])
+        case unclaimed
+    }
+    var state = State.admitting
+    weak var queuedAt: CycleNode?
+    var visited: Set<UUID> = []
+
+    init(_ value: any Sendable) {
+        type = ObjectIdentifier(Swift.type(of: value))
+        self.value = value
+    }
+
+    func finish() {
+        if let sender, sender.pendingEvents[type] === self { sender.pendingEvents[type] = nil }
+        sender = nil
+        state = .routing
+        value = nil
+    }
+
+    func discard() {
+        if case .waiting(_, let task, _) = state { task?.cancel() }
+        // A lock can last indefinitely. Do not accumulate obsolete routes.
+        if let queuedAt, !queuedAt.draining {
+            queuedAt.inbox.removeAll { $0.event === self }
+        }
+        finish()
+    }
+
+    func unhandled(_ error: any Error) {
+        finish()
+        let cause = error is DependencyCycle ? "DependencyCycle" : "parentStopped"
+        eventLog.error("Unhandled event: \(cause, privacy: .public)")
+    }
+
+    func receiverStopped(_ receiver: CycleNode, waitingFor parents: [CycleNode]) {
+        // A parent may have stopped before the waiter could resume. A receiver's
+        // own teardown notifies it before its descendants, so that case retries.
+        if parents.contains(where: { $0 !== receiver && $0.hasNotifiedStop }) {
+            unhandled(CancellationReason.parentStopped)
+        } else {
+            retry()
+        }
+    }
+
+    func retry() {
+        guard let sender, !sender.closed else { return }
+        state = .routing
+        sender.enqueue(self)
     }
 }
 
@@ -105,17 +257,27 @@ extension Execution {
 }
 
 enum QueuedEvent {
-    case admission(any Sendable, ObjectIdentifier)
+    case admission(RoutedEvent)
     case delivery(Route)
-    case consumed
+
+    @MainActor var event: RoutedEvent {
+        switch self {
+        case .admission(let event): event
+        case .delivery(let route): route.event
+        }
+    }
 }
 
 @MainActor struct Route {
-    let event: any Sendable
-    let type: ObjectIdentifier
+    let event: RoutedEvent
     var remaining: ArraySlice<Recipient>
 
     func deliver(draining receiver: CycleNode? = nil) {
+        guard event.value != nil else { return }
+        if receiver?.closed == true, event.sender != nil {
+            event.retry()
+            return
+        }
         var tail = remaining
         while let recipient = tail.popFirst() {
             guard let node = recipient.node, !node.closed else { continue }
@@ -123,25 +285,54 @@ enum QueuedEvent {
                 var waiting = self
                 waiting.remaining = [recipient] + tail
                 node.timing.info.log(.queued)
+                event.queuedAt = node
                 node.inbox.append(.delivery(waiting))
                 return
             }
             var next = self
             next.remaining = tail
-            if node.events[type]?(event, { [next] in next.deliver() }) == false { return }
+            if event.sender != nil { event.visited.insert(node.id) }
+            if node.events[event.type]?(next) == false || event.value == nil { return }
         }
+        // A callback may have registered another recipient during delivery.
+        event.retry()
     }
 }
 
 extension CycleNode {
-    typealias EventHandler = @MainActor (any Sendable, @escaping @MainActor () -> Void) -> Bool
+    typealias EventHandler = @MainActor (Route) -> Bool
+
+    func offerPendingEvents() {
+        guard !closed, !events.isEmpty else { return }
+        var ancestor = parent
+        while let sender = ancestor {
+            for type in events.keys {
+                if let event = sender.pendingEvents[type], case .unclaimed = event.state { event.retry() }
+            }
+            ancestor = sender.parent
+        }
+    }
+
+    func stopEventDelivery() {
+        for event in pendingEvents.values { event.discard() }
+        var ancestor = parent
+        while let sender = ancestor {
+            for event in sender.pendingEvents.values {
+                event.visited.remove(id)
+                if case .waiting(id, _, let parents) = event.state {
+                    event.receiverStopped(self, waitingFor: parents)
+                }
+            }
+            ancestor = sender.parent
+        }
+    }
 
     fileprivate var defersDelivery: Bool {
         if case .initializing = phase { return true }
         return draining || !inbox.isEmpty
     }
 
-    private func snapshot(_ type: ObjectIdentifier) -> (
+    private func snapshot(_ event: RoutedEvent) -> (
         interceptors: [Recipient], handlers: [Recipient]
     ) {
         var interceptors: [Recipient] = []
@@ -150,10 +341,10 @@ extension CycleNode {
         func visit(_ node: CycleNode) {
             guard !node.closed else { return }
             for child in node.children.reversed() { visit(child.node) }
-            if node.suspension?.interceptor.type == type {
+            if case .admitting = event.state, node.suspension?.interceptor.type == event.type {
                 interceptors.append(Recipient(node: node))
             }
-            if node.events[type] != nil {
+            if node.events[event.type] != nil, !event.visited.contains(node.id) {
                 if node.resident { residents.append(Recipient(node: node)) }
                 else { ephemerals.append(Recipient(node: node)) }
             }
@@ -162,8 +353,17 @@ extension CycleNode {
         return (interceptors, ephemerals + residents)
     }
 
-    func admit(_ event: any Sendable) {
+    func admit(_ value: any Sendable, policy: EventPolicy) {
         guard !closed else { return }
+        let event = RoutedEvent(value)
+        if policy == .supersede {
+            event.sender = self
+            pendingEvents.updateValue(event, forKey: event.type)?.discard()
+        }
+        enqueue(event)
+    }
+
+    fileprivate func enqueue(_ event: RoutedEvent) {
         incoming.append(event)
         // Ready observers may send before the first queued route reaches a child.
         // Keep these events behind the entry point's original admissions.
@@ -176,30 +376,35 @@ extension CycleNode {
         routing = true
         defer {
             routing = false
-            incoming.removeAll()
+            // A payload's deinitializer can send through this execution.
+            // Release it outside the array's exclusive mutation.
+            withExtendedLifetime(incoming) { incoming.removeAll() }
         }
         var index = 0
         while index < incoming.count && !closed {
             let input = incoming[index]
             index += 1
-            let type = ObjectIdentifier(Swift.type(of: input))
-            route(input, type: type)
+            route(input)
         }
     }
 
-    private func intercept(_ event: any Sendable, with matchers: [Recipient]) -> Bool {
+    private func intercept(_ event: RoutedEvent, with matchers: [Recipient]) -> Bool {
         for recipient in matchers {
-            guard !closed else { return true }
+            guard !closed, let value = event.value else { return true }
             guard let node = recipient.node, !node.closed else { continue }
-            let consumed = node.offer(event)
+            let consumed = node.offer(value)
             node.timing.info.log(.routed(passes: !consumed))
-            if consumed { return true }
+            if consumed {
+                event.finish()
+                return true
+            }
         }
         return closed
     }
 
-    private func route(_ event: any Sendable, type: ObjectIdentifier, fromInbox: Bool = false) {
-        let recipients = snapshot(type)
+    private func route(_ event: RoutedEvent, fromInbox: Bool = false) {
+        guard event.value != nil else { return }
+        let recipients = snapshot(event)
         if case .initializing = phase {
             // Each matcher accepts exactly one event type. After this pass it
             // has seen every outstanding admission of that type, in send order.
@@ -208,16 +413,15 @@ extension CycleNode {
                 return visitedMatchers.insert(node.id).inserted
             }
             if !added.isEmpty {
-                for index in inbox.indices {
-                    guard case .admission(let prior, type) = inbox[index] else { continue }
-                    let consumed = intercept(prior, with: added)
+                for case .admission(let prior) in inbox where prior.type == event.type {
+                    _ = intercept(prior, with: added)
                     guard !closed else { return }
-                    if consumed { inbox[index] = .consumed }
                 }
             }
             guard !intercept(event, with: recipients.interceptors) else { return }
             timing.info.log(.queued)
-            inbox.append(.admission(event, type))
+            event.queuedAt = self
+            inbox.append(.admission(event))
             return
         }
         let matchers = fromInbox ? recipients.interceptors.filter { recipient in
@@ -225,7 +429,12 @@ extension CycleNode {
             return !visitedMatchers.contains(node.id)
         } : recipients.interceptors
         guard !intercept(event, with: matchers) else { return }
-        Route(event: event, type: type, remaining: recipients.handlers[...])
+        if recipients.handlers.isEmpty && recipients.interceptors.isEmpty {
+            event.state = .unclaimed
+            return
+        }
+        event.state = .routing
+        Route(event: event, remaining: recipients.handlers[...])
             .deliver(draining: fromInbox ? self : nil)
     }
 
@@ -240,19 +449,18 @@ extension CycleNode {
         while index < inbox.count {
             let queued = inbox[index]
             index += 1
+            queued.event.queuedAt = nil
             switch queued {
-            case .admission(let event, let type):
-                if !closed { route(event, type: type, fromInbox: true) }
+            case .admission(let event):
+                if !closed { route(event, fromInbox: true) }
             case .delivery(let route):
                 route.deliver(draining: self)
-            case .consumed:
-                break
             }
         }
-        inbox.removeAll()
         visitedMatchers.removeAll()
         routing = wasRouting
         draining = false
+        withExtendedLifetime(inbox) { inbox.removeAll() }
         if !incoming.isEmpty { routeIncoming() }
     }
 }

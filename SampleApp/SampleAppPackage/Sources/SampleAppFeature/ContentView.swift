@@ -210,9 +210,7 @@ public struct ContentView: View {
     }
 }
 
-struct Application: Resident {
-    let events: Events
-}
+struct Application: Resident {}
 
 private struct Unlocked: Sendable {}
 
@@ -246,8 +244,8 @@ final class AccountAccess {
         return !prompt.hasAcceptedAnswer
     }
 
-    init(events: Application.Events, instrumentation: Instrumentation) {
-        application = Hajime.start(Application(events: events), instrumentation: instrumentation)
+    init(instrumentation: Instrumentation) {
+        application = Hajime.start(Application(), instrumentation: instrumentation)
         application.spawn(Access(prompt: nil))
     }
 
@@ -357,27 +355,8 @@ final class BootLab {
             return
         }
         guard let services else { return }
-        access.application.send(OpenAccount(servicesID: services.info.id))
-    }
-
-    private struct Navigate: Ephemeral {
-        weak var lab: BootLab?
-        let app: Execution<Application>
-
-        var steps: Steps<Void> {
-            Step("open-account") { @MainActor in
-                if lab?.access.isLocked == true {
-                    lab?.append("Waiting for unlock", kind: .plan)
-                }
-                let (services, _) = try await Hajime.ready(
-                    app[ready: Services.self],
-                    app[ready: Access.self]
-                )
-                guard let lab, services === lab.services else { return }
-                lab.showAccount = true
-                lab.append("Account opened", kind: .completed)
-            }
-        }
+        if access.isLocked { append("Waiting for unlock", kind: .plan) }
+        access.application.send(OpenAccount(servicesID: services.info.id), policy: .supersede)
     }
 
     func run() {
@@ -435,14 +414,7 @@ final class BootLab {
     }
 
     private func makeAccess() -> AccountAccess {
-        let events: Application.Events = .on(OpenAccount.self) { [weak self] link in
-            .handled { @MainActor [weak self] app in
-                guard let services = app[current: Services.self], services.info.id == link.servicesID else { return }
-                // The handler supplies a non-owning root handle. A restart stops navigation.
-                services.spawn(Navigate(lab: self, app: app))
-            }
-        }
-        return AccountAccess(events: events, instrumentation: .measurements { [weak self] measurement in
+        AccountAccess(instrumentation: .measurements { [weak self] measurement in
             guard measurement.execution.is(Services.self) else { return }
             Task { @MainActor [weak self] in
                 guard let self, services?.info.id == measurement.execution.id else { return }
@@ -455,6 +427,19 @@ final class BootLab {
         weak var lab: BootLab?
         let isRestart: Bool
         var name: String { isRestart ? "Services.Restart" : "Services.Start" }
+
+        var events: Events {
+            .on(OpenAccount.self) { link in
+                // A manual restart invalidates the previous attempt's link.
+                guard let app = lab?.access.application,
+                      lab?.services?.info.id == link.servicesID else { return .handled }
+                return .handle(when: app[ready: Access.self]) { services, _ in
+                    guard let lab, lab.services === services else { return }
+                    lab.showAccount = true
+                    lab.append("Account opened", kind: .completed)
+                }
+            }
+        }
 
         var steps: Startup {
             Step("configure-foundation") {

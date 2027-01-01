@@ -1,7 +1,7 @@
 # Hajime
 
 > Swift lifecycle orchestration for iOS 17+ and macOS 14+. Swift 6.3+, no package dependencies. Use plain import Hajime.
-> Labelled subscripts, Hajime.ready and startupProgress are unreleased. For [2.0.0-beta.13](README.md#install), use its [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md). For 1.1.0, see the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
+> Labelled subscripts, Hajime.ready, startupProgress, event policies and response names are unreleased. For [2.0.0-beta.13](README.md#install), use its [readiness guide](https://github.com/mtzaquia/hajime/blob/v2.0.0-beta.13/docs/bootstrap.md). For 1.1.0, see the [stable README](https://github.com/mtzaquia/hajime/blob/v1.1.0/README.md) or [migrate directly](docs/migration.md).
 
 ## Choose the smallest tool
 
@@ -26,10 +26,11 @@
 
 ## Route events and callbacks
 
-- [Routing](docs/events.md#follow-the-route). send returns Void. Exact-type matchers run first. Ordinary handlers wait for the entry point's readiness, then ephemerals precede residents. .on decides synchronously. .handled consumes, .pass continues, .pass { … } delays propagation until owned work returns. Put fallback handling at the root.
+- [Routing](docs/events.md#follow-the-route). send returns Void. Exact-type matchers run first. Ordinary handlers wait for the entry point's readiness, then ephemerals precede residents. .on decides synchronously. .handled and .handle { … } claim immediately. .passed continues immediately. .pass { … } delays propagation until owned work returns.
+- [Pending links](docs/events.md#keep-the-latest-link). Use entry.send(link, policy: .supersede) for the latest unclaimed event per sender and exact type across absence, failure and replacement. Plain sends remain independent. On the receiving resident, return .handle(when: app[ready: Session.self]) { run, session in … } to claim and begin work on the main actor when both are ready. Only this event waits. Replacing a receiver after a claim never replays the link.
 - [Requests](docs/events.md#answer-and-clean-up). Call try await owner.request(input). The nearest registration on the requester or an ancestor wins. Retain PendingRequest<Input> for callbacks. Read pending.input, register pending.onStop during setup and answer with pending.finish(with: result) or pending.finish() for Void.
 - [Native integration](docs/scenarios.md#inject-native-handlers). Pass BankingApp.Requests to the shared root initializer. Extend it with platform.handle(...) in var requests. Keep shared-only requests private. Duplicate registration on one owner fails a precondition. A missing handler throws RequestError.unhandled.
-- [External operations](docs/scenarios.md#link-an-account). End Steps<Output, Event> with Awaiting { event in … } then: { answer in … }. Return .pass or .handled(answer) synchronously. An early answer is buffered. Matching duplicates are consumed while active.
+- [External operations](docs/scenarios.md#link-an-account). End Steps<Output, Event> with Awaiting { event in … } then: { answer in … }. Return .passed or .handled(answer) synchronously. An early answer is buffered. Matching duplicates are consumed while active.
 - [Answer acceptance](docs/scenarios.md#observe-answer-acceptance). Only split executions expose hasAcceptedAnswer. It stays true after acceptance even on failure or cancellation. A queued send may match later. Await value for completion.
 - [Cold recovery](docs/events.md#handle-a-cold-return). Restore once with session.spawn(link, from: .awaiting) before root readiness. Root startup should wait for session restoration. Waiting for the link result can deadlock. Use app.send(url) on cold and warm starts to preserve callback order. The app owns persistence, correlation, validation, atomic claims, access and navigation.
 - [SDK cancellation](docs/ownership.md#prevent-a-late-sdk-start). When starting an SDK separately, check acceptance and outcome. Record cancellation synchronously if stop is scheduled in a Task.

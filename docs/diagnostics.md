@@ -39,6 +39,10 @@ failure, event error, prolonged wait and teardown diagnostics remain active at
 every level. Hajime omits business IDs, callback values, request contents and
 error descriptions. Keep sensitive data out of cycle and step names.
 
+A conditional event whose dependency parent stops or whose wait detects a
+cycle is logged as unhandled in the `events` category. Superseding a pending
+event is silent.
+
 ## Name an execution
 
 By default the display name is the definition's type name. Implement

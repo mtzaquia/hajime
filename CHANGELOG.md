@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Send with `policy: .supersede` to keep the latest unclaimed event of each type through startup, failure and replacement. Plain `send` keeps its existing routing behavior.
+- Return `.handle(when: app[ready: Session.self]) { owner, session in … }` to claim a pending event when the receiver and its dependencies are ready together.
+- Rename the immediate `.pass` decision to `.passed` in both `.on` and `Awaiting`. Use `.handle { … }` for owned work. The immediate `.handled`, matcher `.handled(answer)` and delayed `.pass { … }` keep their names.
 - Read a resident's observable `startupProgress` in SwiftUI for the latest phase of each step, including background work that continues after readiness.
 - Wait for several residents with `try await Hajime.ready(app[ready: Session.self], entry[ready: Run.self])`. All dependencies must be ready together, even across separate roots. One optional timeout covers the whole group.
 - Use `try await app[ready: Session.self]` to wait for a ready direct resident through failed attempts, stops and replacements. An optional `timeout:` covers the whole wait. `session.ready()` still reports the outcome of that attempt.

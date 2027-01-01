@@ -56,7 +56,8 @@ enum Phase {
 
     var requests: [ObjectIdentifier: Handler] = [:]
     var events: [ObjectIdentifier: EventHandler] = [:]
-    var incoming: [any Sendable] = []
+    var incoming: [RoutedEvent] = []
+    var pendingEvents: [ObjectIdentifier: RoutedEvent] = [:]
     var inbox: [QueuedEvent] = []
     var visitedMatchers: Set<UUID> = []
     var routing = false
@@ -79,6 +80,7 @@ enum Phase {
     private let status = Revision()
     private var cleanup: (@Sendable (Outcome) async -> Void)?
     private(set) var phase: Phase
+    private(set) var hasNotifiedStop = false
     private(set) var teardown: Task<Void, Never>?
     private var predecessor: CycleNode?
     private lazy var admission = Waiters()
@@ -151,6 +153,8 @@ enum Phase {
         guard !closed else {
             child.cleanup = nil
             child.phase = .ended(.cancelled(.parentStopped))
+            // A rejected registration is already terminal and skips notifyStop().
+            child.hasNotifiedStop = true
             child.finishStreams()
             return
         }
@@ -167,6 +171,7 @@ enum Phase {
         child.predecessor = previous ?? predecessor
         pending.forEach { $0.notifyStop() }
         membership.publish()
+        child.offerPendingEvents()
     }
 
     private func remove(_ child: CycleNode) {
@@ -174,18 +179,23 @@ enum Phase {
         if currentChildren[child.definitionType]?.node === child { currentChildren[child.definitionType] = nil }
     }
 
-    /// All cycle work waits behind the same replacement. Requests can leave
-    /// that queue on cancellation without waiting for the old cycle to stop.
+    /// All cycle work waits behind the same replacement. A pending event can
+    /// leave the queue on cancellation while startup still joins the predecessor.
     @discardableResult
     func launch(
         priority: TaskPriority? = nil,
+        cancellableAdmission: Bool = false,
         _ body: @escaping @MainActor @Sendable () async -> Void
     ) -> Task<Void, Never>? {
         guard !closed else { return nil }
         let id = UUID()
         let task = Task(priority: priority) {
             defer { jobs[id] = nil }
-            await joinPredecessor()
+            if cancellableAdmission, predecessor != nil {
+                do { try await admission.wait() } catch { return }
+            } else {
+                await joinPredecessor()
+            }
             guard !closed, !Task.isCancelled else { return }
             await body()
         }
@@ -294,9 +304,11 @@ enum Phase {
     }
 
     private func notifyStop() {
+        hasNotifiedStop = true
         waiters.wakeOnStop(resident: resident)
         suspension?.answers.withdraw()
         suspension = nil
+        stopEventDelivery()
         events.removeAll()
         requests.removeAll()
         drainInbox()

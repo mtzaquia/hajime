@@ -79,7 +79,7 @@ public struct Background<Owner: Resident>: Sendable {
 /// A synchronous decision about an event offered to an ``Awaiting`` declaration.
 public enum EventMatch<Answer: Sendable>: Sendable {
     /// Let the next recipient try the event.
-    case pass
+    case passed
     /// Consume the event. Only the first matching answer continues the execution.
     case handled(Answer)
 }

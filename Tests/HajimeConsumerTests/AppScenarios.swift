@@ -48,11 +48,11 @@ private struct App: Resident {
     var events: Events {
         .on(SceneChange.self) { _ in
             host.scenes.append("analytics")
-            return .pass
+            return .passed
         }
         .on(URL.self) { url in
             guard url.host == "account" else { return .handled }
-            return .handled { @MainActor app in
+            return .handle { @MainActor app in
                 try await app.request(RequireAccess())
                 host.navigation.append(url)
             }
@@ -89,7 +89,7 @@ private struct Link: Ephemeral {
             if url.scheme == "demo", url.host == "bank", url.lastPathComponent == String(id) {
                 return .handled(id)
             }
-            return .pass
+            return .passed
         } then: { transaction in
             Step("claim") { @MainActor in
                 guard host.saved == transaction else { throw LinkFailure.stale }
@@ -105,7 +105,7 @@ private struct Link: Ephemeral {
     var events: Events {
         .on(SceneChange.self) { _ in
             host.scenes.append("provider")
-            return .pass
+            return .passed
         }
     }
     @MainActor func onStop(_ outcome: Outcome) async {
@@ -171,7 +171,7 @@ private struct Link: Ephemeral {
     struct Login: Ephemeral {
         var steps: Steps<String, URL> {
             Awaiting { url in
-                url.host == "sso" ? .handled(url.lastPathComponent) : .pass
+                url.host == "sso" ? .handled(url.lastPathComponent) : .passed
             } then: { code in
                 Step("exchange") { "session-" + code }
             }

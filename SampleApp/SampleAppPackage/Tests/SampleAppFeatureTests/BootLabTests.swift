@@ -21,6 +21,7 @@ struct BootLabTests {
             lab.showAccount = false
             lab.access.setLocked(true)
             lab.openAccount()
+            lab.openAccount()
             #expect(!lab.showAccount && lab.access.isLocked)
             lab.access.setLocked(false)
             #expect(!lab.access.isLocked)
@@ -88,7 +89,8 @@ struct BootLabTests {
         let released = { [weak lab, weak root = lab?.access.application] in lab == nil && root == nil }
         lab?.access.setLocked(true)
         lab?.openAccount()
-        await wait { lab?.events.contains { $0.message == "Waiting for unlock" } == true }
+        await wait { lab?.isRunning == false }
+        #expect(lab?.access.isLocked == true && lab?.showAccount == false)
         lab = nil
         #expect(released())
     }
@@ -99,7 +101,8 @@ struct BootLabTests {
         lab.access.setLocked(true)
         let released = { [weak previous = lab.access.application] in previous == nil }
         lab.openAccount()
-        await wait { lab.events.contains { $0.message == "Waiting for unlock" } }
+        await wait { !lab.isRunning }
+        #expect(lab.access.isLocked && !lab.showAccount)
         lab.access.setLocked(false)
         lab.reset()
         await wait { !lab.isRunning }

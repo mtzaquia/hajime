@@ -147,7 +147,7 @@ struct LinkAccount: Ephemeral {
 
         Awaiting { callback in
             if let code = match(callback) { return .handled(code) }
-            return .pass
+            return .passed
         } then: { code in
             Step("access") { link in try await link.request(RequireAccess()) }
             Step("complete") { try await claimAndComplete(code) }
@@ -172,7 +172,7 @@ Wait for the session's readiness during root startup. Waiting for the link's
 ## Handle early and duplicate callbacks
 
 - Match the URL synchronously by scheme, destination and transaction. Return
-  `.pass` for unrelated events and `.handled(answer)` for a match. Keep the
+  `.passed` for unrelated events and `.handled(answer)` for a match. Keep the
   matcher free of side effects. It can run again for a duplicate.
 - The first match reserves the answer immediately, even during preparation.
   Use [one entry point](events.md#handle-a-cold-return) to preserve send order

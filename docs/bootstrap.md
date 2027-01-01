@@ -89,6 +89,10 @@ again, readiness can change. For links tied to a particular account, verify
 the session’s identity before opening them. See [Boot Lab](../SampleApp/README.md#route-an-account-link)
 for a working example of relocking during startup.
 
+If navigation starts with an event, the receiving resident already supplies
+one readiness boundary. Use [`.handle(when:)`](events.md#keep-the-latest-link)
+to declare the others in the same handler.
+
 ## Decide what should wait for unlock
 
 If the whole app needs an unlock before it can accept ordinary events, await

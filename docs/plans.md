@@ -188,7 +188,7 @@ inside its closure if you want both paths to share one progress entry.
 
 An event and its answer can have different types. In the [bank example](scenarios.md#link-an-account)
 a URL produces an authorization. Swift infers the answer when the first return
-is `.handled(value)`. If a guard returns `.pass` first, specify the matcher's
+is `.handled(value)`. If a guard returns `.passed` first, specify the matcher's
 return type, for example `Awaiting { url -> EventMatch<Authorization> in … }`.
 When sending through a shared root, correlate the callback to its transaction
 before returning `.handled`. A matcher that accepts every event of its type is

@@ -196,7 +196,7 @@ private struct Transfer: Ephemeral {
                 log.entries.append(id)
                 return .handled(event.code)
             }
-            return .pass
+            return .passed
         } then: { code in
             Step("confirm") { @MainActor in
                 log.entries.append(200)
@@ -248,7 +248,7 @@ private struct Fallback: Resident {
         var steps: Steps<Void, Return> {
             Awaiting { event -> EventMatch<Int> in
                 log.entries.append(-event.id)
-                return .pass
+                return .passed
             } then: { _ in Step("unused") {} }
         }
     }
@@ -341,7 +341,7 @@ private struct Fallback: Resident {
         var steps: Steps<Int, Int> {
             Awaiting { event in
                 log.entries.append(event)
-                return event == id ? .handled(event) : .pass
+                return event == id ? .handled(event) : .passed
             } then: { answer in Step("use") { answer } }
         }
     }
