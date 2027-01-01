@@ -220,7 +220,9 @@ Late and duplicate answers return `false`.
 
 If setup returns successfully with the request still open, the calling step
 reports [`.waiting`](progress.md#recognize-a-request-waiting-for-an-answer).
-An answer reserved during setup skips this phase.
+An answer reserved during setup skips this phase. Once a waiting request's
+answer is accepted, it immediately stops counting toward the step's wait,
+even while its cleanup is pending.
 
 Register one `pending.onStop` during setup. It runs on every outcome and can
 dismiss a sheet while presentation is still in progress. The caller waits

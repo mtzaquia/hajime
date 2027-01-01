@@ -56,10 +56,15 @@ errors and withdrawal during setup skip this phase. To use it as a signal
 that a prompt is visible, have the handler return once presentation finishes.
 
 With concurrent requests, the step stays in `.waiting` while any prepared
-request still needs an answer. When the main actor receives the last answer,
-timeout or withdrawal, the step returns to `.running` before request cleanup.
-Either phase can repeat under the same step ID.
-After a background budget expires, the step stays `.continuing` until it ends.
+request still needs an answer. Once the last answer is accepted, a synchronous
+read of `startupProgress` and a new `progress` subscription both show `.running`
+immediately, even in the same turn as `pending.finish()`. Existing subscribers
+receive the transition once. Request cleanup and caller resumption remain
+asynchronous.
+
+A timeout or withdrawal also ends a wait. Both phases can repeat under the
+same step ID. After a background budget expires, the step stays `.continuing`
+until it ends.
 
 Each `Parallel` branch reports independently. Other work can still be running
 while one step waits. A late subscriber to `progress` sees the current phase,

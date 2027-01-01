@@ -45,6 +45,9 @@ public final class PendingRequest<Input: Request>: Sendable {
     deinit { context.answers.reserve(.failure(RequestError.abandoned)) }
 
     /// Reserve a result from any executor. Returns false for duplicate or withdrawn requests.
+    ///
+    /// After setup, an accepted answer immediately stops counting toward the
+    /// calling step's ``StepProgress/Phase/waiting`` phase. Cleanup remains asynchronous.
     @discardableResult public func finish(with result: Result<Input.Answer, any Error>) -> Bool {
         context.answers.reserve(result)
     }
@@ -147,7 +150,6 @@ private final class RequestContext<Input: Request>: Sendable {
         _ input: Input, handler: @escaping CycleNode.Handler, on node: CycleNode,
         deadline: ContinuousClock.Instant?, step: ExecutionOwner.Step?
     ) async -> Result<Input.Answer, any Error> {
-        var waiting = false
         let setup = Task { [self] in
             do {
                 try await node.waitForAdmission()
@@ -157,7 +159,7 @@ private final class RequestContext<Input: Request>: Sendable {
                     try await handler(PendingRequest(input, self))
                 }
                 if answers.prepared(), let step {
-                    waiting = step.progress?.beginWaiting(step.id) == true
+                    step.progress?.beginWaiting(step.id, for: answers)
                 }
             } catch {
                 answers.withdraw(error)
@@ -170,7 +172,7 @@ private final class RequestContext<Input: Request>: Sendable {
             }
         }
         let reply = await answers.result()
-        if waiting, let step { step.progress?.endWaiting(step.id) }
+        if let step { step.progress?.endWaiting(step.id, for: answers) }
         timer?.cancel()
         let outcome: Outcome
         switch reply {

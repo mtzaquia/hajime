@@ -42,6 +42,52 @@ private func phases(_ progress: AsyncStream<StepProgress>) async -> [String] {
 }
 
 @MainActor struct WaitingTests {
+    @Test(arguments: [true, false])
+    func acceptedAnswerIsVisibleBeforeTheRequestResumes(readSnapshotFirst: Bool) async throws {
+        struct Run: Resident {
+            var steps: Startup {
+                Step("unlock") { run in try await run.request(Prompt()) }
+            }
+        }
+
+        let prompts = Prompts()
+        let root = Hajime.start(Provider(prompts: prompts))
+        let run = root.spawn(Run())
+        let live = run.progress
+        try await until { run.startupProgress.first?.phaseName == "waiting" }
+        let request = try #require(prompts.pending[0])
+        let parked = try #require(run.startupProgress.first)
+        let beforeAnswer = run.progress
+        let changes = Log()
+        withObservationTracking {
+            _ = run.startupProgress
+        } onChange: {
+            MainActor.assumeIsolated {
+                changes.entries.append(run.startupProgress.first?.phaseName == "running" ? 1 : 0)
+            }
+        }
+
+        // No suspension between accepting the answer and either kind of read.
+        #expect(request.finish())
+        let firstStream = readSnapshotFirst ? nil : run.progress
+        let current = try #require(run.startupProgress.first)
+        let afterAnswer = firstStream ?? run.progress
+        #expect(current.id == parked.id)
+        #expect(current.phaseName == "running")
+        #expect(parked.phaseName == "waiting")
+        #expect(!request.finish())
+        #expect(!run.isReady)
+        let secondReplay = run.progress
+
+        try await run.ready(timeout: .seconds(2))
+        #expect(changes.entries == [1])
+        await root.stop()
+        #expect(await phases(live) == ["running", "waiting", "running", "succeeded"])
+        #expect(await phases(beforeAnswer) == ["waiting", "running", "succeeded"])
+        #expect(await phases(afterAnswer) == ["running", "succeeded"])
+        #expect(await phases(secondReplay) == ["running", "succeeded"])
+    }
+
     @Test func observesTheWaitBetweenSetupAndCleanup() async throws {
         struct Run: Resident {
             let prompts: Prompts

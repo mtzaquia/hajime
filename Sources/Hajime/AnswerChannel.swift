@@ -22,10 +22,15 @@
 
 import os
 
+// Step progress needs to check outstanding requests with different answer types.
+protocol AnswerStatus: AnyObject, Sendable {
+    var isOpen: Bool { get }
+}
+
 /// One producer may answer before preparation returns. The execution consumes
 /// exactly one result, after preparation succeeds or either side is withdrawn.
 /// SDKs can answer on any executor. Never wake the consumer under the lock.
-final class AnswerChannel<Answer: Sendable>: Sendable {
+final class AnswerChannel<Answer: Sendable>: AnswerStatus {
     typealias Reply = Result<Answer, any Error>
     private enum State {
         case preparing(Reply?)

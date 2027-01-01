@@ -28,6 +28,7 @@ public struct StepProgress: Identifiable, Sendable {
     public enum Phase: Sendable {
         case skipped, running
         /// At least one request from this step finished setup and still needs an answer.
+        /// Snapshots and replay reflect the last answer as soon as it is accepted.
         /// After a background budget expires, ``continuing`` takes precedence.
         case waiting
         case continuing, succeeded
@@ -85,7 +86,7 @@ public struct StepProgress: Identifiable, Sendable {
     private var order: [UUID] = []
     private var latest: [UUID: StepProgress] = [:]
     private var active: [UUID: Budget] = [:]
-    private var waiting: [UUID: Int] = [:]
+    private var waiting: [UUID: [ObjectIdentifier: any AnswerStatus]] = [:]
     private let updates = Updates<StepProgress>()
     private let countRevision = Revision()
     private var snapshotRevision: Revision?
@@ -101,28 +102,56 @@ public struct StepProgress: Identifiable, Sendable {
         countRevision.publish()
     }
 
-    private var snapshot: [StepProgress] {
-        order.compactMap { latest[$0] }
+    // Answer acceptance can precede the request task's return to the main actor.
+    // Read the channels directly, without invoking observers from a getter.
+    private func snapshot(forReplay: Bool) -> [StepProgress] {
+        order.compactMap { id in
+            guard let step = latest[id] else { return nil }
+            guard let requests = waiting[id] else { return step }
+            let phase: StepProgress.Phase
+            if active[id]?.released == true {
+                phase = .continuing
+            } else if !requests.values.contains(where: \.isOpen) {
+                phase = .running
+            } else {
+                return step
+            }
+
+            let current = StepProgress(id: id, name: step.name, phase: phase, isNonFatalFailure: false)
+            // Advance existing streams before registering a new one. The
+            // request task still notifies Observation before cleanup.
+            if forReplay { record(current) }
+            return current
+        }
     }
 
     var observedSnapshot: [StepProgress] {
         if snapshotRevision == nil { snapshotRevision = Revision() }
         _ = snapshotRevision?.value
-        return snapshot
+        return snapshot(forReplay: false)
     }
 
     func stream() -> AsyncStream<StepProgress> {
-        updates.stream(replaying: snapshot)
+        updates.stream(replaying: snapshot(forReplay: true))
+    }
+
+    private func record(_ step: StepProgress) {
+        // Replay may already have sent this transition.
+        let prior = latest.updateValue(step, forKey: step.id)
+        switch (prior?.phase, step.phase) {
+        case (nil, _): order.append(step.id)
+        case (.running, .running), (.continuing, .continuing): return
+        default: break
+        }
+        updates.send(step)
     }
 
     func report(_ id: UUID, _ name: String, _ phase: StepProgress.Phase, nonFatal: Bool = false) {
-        let step = StepProgress(id: id, name: name, phase: phase, isNonFatalFailure: nonFatal)
-        if latest.updateValue(step, forKey: id) == nil { order.append(id) }
         if phase.isTerminal {
             active[id] = nil
             waiting[id] = nil
         }
-        updates.send(step)
+        record(StepProgress(id: id, name: name, phase: phase, isNonFatalFailure: nonFatal))
         snapshotRevision?.publish()
     }
 
@@ -146,21 +175,24 @@ public struct StepProgress: Identifiable, Sendable {
         }
     }
 
-    func beginWaiting(_ id: UUID) -> Bool {
-        guard let step = stepForRequest(id) else { return false }
-        waiting[id, default: 0] += 1
-        if waiting[id] == 1 { report(id, step.name, .waiting) }
-        return true
+    func beginWaiting(_ id: UUID, for request: any AnswerStatus) {
+        guard let step = stepForRequest(id) else { return }
+        // A new wait can begin before the previous answer has been consumed.
+        finishWaitIfAnswered(step)
+        waiting[id, default: [:]][ObjectIdentifier(request)] = request
+        if waiting[id]?.count == 1 { report(id, step.name, .waiting) }
     }
 
-    func endWaiting(_ id: UUID) {
-        guard let step = stepForRequest(id), let count = waiting[id] else { return }
-        if count > 1 {
-            waiting[id] = count - 1
-        } else {
-            waiting[id] = nil
-            report(id, step.name, .running)
-        }
+    func endWaiting(_ id: UUID, for request: any AnswerStatus) {
+        guard waiting[id]?.removeValue(forKey: ObjectIdentifier(request)) != nil,
+              let step = stepForRequest(id) else { return }
+        finishWaitIfAnswered(step)
+    }
+
+    private func finishWaitIfAnswered(_ step: StepProgress) {
+        guard let requests = waiting[step.id], !requests.values.contains(where: \.isOpen) else { return }
+        waiting[step.id] = nil
+        report(step.id, step.name, .running)
     }
 
     func released(_ budget: Budget) {

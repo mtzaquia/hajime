@@ -13,8 +13,9 @@ The plan rows read the resident's observable [`startupProgress`](../docs/progres
 The trace subscribes to `progress` to record each transition. The lab gives
 each step a unique name so it can match the step to its row. The rows and
 trace support [`.waiting`](../docs/progress.md#recognize-a-request-waiting-for-an-answer)
-for steps that call `request`. The lab's unlock prompt uses an ephemeral
-with `Awaiting`, so it waits for an event instead.
+for steps that call `request`. The row reads the updated phase as soon as
+the last answer is accepted, even during cleanup. The lab's unlock prompt
+uses an ephemeral with `Awaiting`, so it waits for an event instead.
 
 ## Compare lifetimes
 
