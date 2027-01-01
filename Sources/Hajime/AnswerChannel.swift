@@ -63,13 +63,15 @@ final class AnswerChannel<Answer: Sendable>: Sendable {
         return reservation != .rejected
     }
 
-    func prepared() {
-        let early = state.withLock { state -> Reply? in
-            guard case .preparing(let reply) = state else { return nil }
+    // Only the transition to waiting starts a request wait in step progress.
+    @discardableResult func prepared() -> Bool {
+        let (early, waiting) = state.withLock { state -> (Reply?, Bool) in
+            guard case .preparing(let reply) = state else { return (nil, false) }
             state = reply == nil ? .waiting : .finished
-            return reply
+            return (reply, reply == nil)
         }
         if let early { delivery.continuation.yield(early) }
+        return waiting
     }
 
     func withdraw(_ error: any Error = CancellationReason.explicit) {

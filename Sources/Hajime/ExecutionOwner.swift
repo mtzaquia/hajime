@@ -40,8 +40,8 @@ struct ExecutionOwner: Sendable {
         return scope.owner
     }
 
-    // A synchronous observer can schedule its own tasks. Those tasks never
-    // participate in the work that the observer is measuring.
+    // Tasks started by synchronous observers or event decisions belong to
+    // the callback, independently of the operation that triggered it.
     static func observing<T>(_ body: () -> T) -> T {
         $scope.withValue(nil, operation: body)
     }
@@ -50,22 +50,33 @@ struct ExecutionOwner: Sendable {
     // operation. Both must avoid joining themselves during a nested stop.
     private var requesters: Set<UUID> = []
 
-    static func request(on id: UUID) -> Self {
-        guard var owner = current else { return Self(id) }
+    static func request(on id: UUID) -> (owner: Self, step: Step?) {
+        guard var owner = current else { return (Self(id), nil) }
+        // Provider setup and cleanup inherit self-wait guards, but their own
+        // requests do not describe the calling step's progress.
+        let step = owner.step
+        owner.step = nil
         if owner.id != id { owner.requesters.insert(id) }
-        return owner
+        return (owner, step)
     }
 
     func belongs(to id: UUID) -> Bool { self.id == id || requesters.contains(id) }
 
+    struct Step: Sendable {
+        let id: UUID
+        weak var progress: ProgressFeed?
+    }
+
     let id: UUID
+    private var step: Step?
     private let required: Bool
     private let budget: Budget?
     var blocks: Bool { required && budget?.released != true }
 
-    init(_ id: UUID, required: Bool = false, budget: Budget? = nil) {
+    init(_ id: UUID, step: Step? = nil, budget: Budget? = nil) {
         self.id = id
-        self.required = required
+        self.step = step
+        self.required = step != nil
         self.budget = budget
     }
 

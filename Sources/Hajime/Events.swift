@@ -169,7 +169,7 @@ extension Execution {
         node.events = definition.events.entries.mapValues { handler in
             { [self] route in
                 guard let value = route.event.value else { return false }
-                let response = handler(value)
+                let response = ExecutionOwner.observing { handler(value) }
                 return apply(response, to: route)
             }
         }

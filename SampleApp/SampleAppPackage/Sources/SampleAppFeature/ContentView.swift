@@ -332,6 +332,7 @@ final class BootLab {
         step.state = switch progress.phase {
         case .skipped: .skipped
         case .running: .running
+        case .waiting: .waiting
         case .continuing: .continuing
         case .succeeded: .completed
         case .failed: .failed
@@ -482,8 +483,11 @@ final class BootLab {
             message = "\(title) skipped"
             kind = .plan
         case .running:
-            message = "\(title) started"
+            message = "\(title) running"
             kind = .started
+        case .waiting:
+            message = "\(title) waiting for an answer"
+            kind = .plan
         case .continuing:
             message = "\(title) released readiness"
             kind = .plan
@@ -581,6 +585,7 @@ struct LabStep: Identifiable {
         case pending
         case skipped
         case running
+        case waiting
         case continuing
         case completed
         case failed
@@ -591,6 +596,7 @@ struct LabStep: Identifiable {
             case .skipped: "Skipped"
             case .pending: "Pending"
             case .running: "Running"
+            case .waiting: "Waiting for an answer"
             case .continuing: "Continuing"
             case .completed: "Complete"
             case .failed: "Failed"
@@ -603,6 +609,7 @@ struct LabStep: Identifiable {
             case .skipped: "arrow.right.to.line.circle"
             case .pending: "circle.dashed"
             case .running: "arrow.trianglehead.2.clockwise.rotate.90"
+            case .waiting: "hourglass"
             case .continuing: "arrow.turn.up.right"
             case .completed: "checkmark.circle.fill"
             case .failed: "xmark.octagon.fill"
@@ -614,6 +621,7 @@ struct LabStep: Identifiable {
             switch self {
             case .pending, .skipped: .secondary
             case .running: .orange
+            case .waiting: .indigo
             case .continuing: .teal
             case .completed: .green
             case .failed: .red

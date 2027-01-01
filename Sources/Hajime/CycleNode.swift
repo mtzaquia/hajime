@@ -43,8 +43,10 @@ enum Phase {
 @MainActor @Observable final class Revision {
     private(set) var value: UInt = 0
     func publish() {
-        let next = value &+ 1
-        value = next
+        ExecutionOwner.observing {
+            let next = value &+ 1
+            value = next
+        }
     }
 }
 
@@ -115,7 +117,8 @@ enum Phase {
     }
 
     func offer(_ event: any Sendable) -> Bool {
-        guard let suspension, let build = suspension.interceptor.match(event) else { return false }
+        guard let suspension,
+              let build = ExecutionOwner.observing({ suspension.interceptor.match(event) }) else { return false }
         // Keep only the fact of acceptance after teardown releases the matcher.
         // Duplicates are consumed without notifying observers again.
         if suspension.answers.reserve(.success(build)) {

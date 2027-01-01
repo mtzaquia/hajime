@@ -213,6 +213,10 @@ can finish on any executor. The first answer is reserved until setup returns
 successfully. A setup error or withdrawal can still win during that time.
 Late and duplicate answers return `false`.
 
+If setup returns successfully with the request still open, the calling step
+reports [`.waiting`](progress.md#recognize-a-request-waiting-for-an-answer).
+An answer reserved during setup skips this phase.
+
 Register one `pending.onStop` during setup. It runs on every outcome and can
 dismiss a sheet while presentation is still in progress. The caller waits
 for setup and cleanup to return. A timeout includes time queued behind a

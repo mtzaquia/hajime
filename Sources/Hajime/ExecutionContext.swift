@@ -135,10 +135,10 @@ extension CycleNode {
     private func perform(
         _ op: Operation, owner: any Sendable, budget: Budget?
     ) async throws -> any Sendable {
-        let execution = ExecutionOwner(id, required: true, budget: budget)
         let timing = self.timing
         let occurrence = UUID()
         let progress = self.progress
+        let execution = ExecutionOwner(id, step: .init(id: occurrence, progress: progress), budget: budget)
         do {
             return try await execution.run(priority: op.priority) {
                 for condition in op.conditions {

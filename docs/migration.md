@@ -109,6 +109,9 @@ Keep using `value` for the final result.
   `.initializing`. Handle `.stopping(outcome)` before the terminal state.
 - Read a resident's observable [`startupProgress`](progress.md#track-work) in
   SwiftUI for the latest phase of each step, including ongoing background work.
+- Add [`.waiting`](progress.md#recognize-a-request-waiting-for-an-answer) to
+  exhaustive switches over `StepProgress.Phase`. A step can return to `.running`
+  after a request. Count completed steps by ID and `phase.isTerminal`.
 - Subscribe to `stateUpdates` and `progress` on each new execution. Their
   streams end at teardown. Replace `BootProgress.attempt` with `execution.info.id`
   for correlation. Track [`StepProgress.id`](progress.md) within that lifetime.

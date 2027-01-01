@@ -28,12 +28,47 @@ before its steps report. Restoration emits skips for bypassed steps. Neither
 groups, suspension, requests nor children count as steps. Unreached steps after
 failure need never emit a phase.
 
-A running step stays active as `.continuing` once its group releases readiness.
+A running or waiting step becomes `.continuing` once its group releases readiness.
 Skips, success, failure and cancellation are terminal phases. A failed step carries
 the original error in `failure.error`. Check `step.isNonFatalFailure` even on replay.
 Cancellation is reported when the work returns. If cancellation arrives while
 an asynchronous `.when` predicate is running, its step reports `.cancelled`
 even when the predicate returns `false`.
+
+## Recognize a request waiting for an answer
+
+When an unlock prompt takes over from a launch spinner, the view can read
+the current run's progress directly.
+
+```swift
+@MainActor
+func isWaitingForAnswer<Run: Resident>(_ run: Execution<Run>) -> Bool {
+    run.startupProgress.contains { step in
+        if case .waiting = step.phase { return true }
+        return false
+    }
+}
+```
+
+A step enters `.waiting` when [request setup](events.md#answer-and-clean-up)
+succeeds with an answer outstanding. Missing handlers, early answers, setup
+errors and withdrawal during setup skip this phase. To use it as a signal
+that a prompt is visible, have the handler return once presentation finishes.
+
+With concurrent requests, the step stays in `.waiting` while any prepared
+request still needs an answer. When the main actor receives the last answer,
+timeout or withdrawal, the step returns to `.running` before request cleanup.
+Either phase can repeat under the same step ID.
+After a background budget expires, the step stays `.continuing` until it ends.
+
+Each `Parallel` branch reports independently. Other work can still be running
+while one step waits. A late subscriber to `progress` sees the current phase,
+including `.waiting`. Ephemeral steps report it too. The ephemeral itself enters
+`.awaiting` only at an `Awaiting` declaration.
+
+Keep checking `isReady` or `state` for startup success or failure. Waiting
+for a request leaves the resident in `.initializing`, and the progress stream
+stays open after readiness.
 
 ## Weight a progress bar
 

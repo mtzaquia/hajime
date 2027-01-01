@@ -122,7 +122,10 @@ private struct Link: Ephemeral {
     app.send(callback)
     app.send(account)
     let session = try await app[ready: Banking.self, timeout: .seconds(2)]
-    try await until { host.pending != nil && host.saved == nil }
+    try await until {
+        guard case .waiting = app[current: Access.self]?.startupProgress.first?.phase else { return false }
+        return host.saved == nil
+    }
     #expect(host.opened.isEmpty && host.navigation.isEmpty && host.linked.isEmpty)
     host.pending?.finish()
     try await until { host.linked == [1] && host.navigation == [account] }

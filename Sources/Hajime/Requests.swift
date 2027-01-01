@@ -145,8 +145,9 @@ private final class RequestContext<Input: Request>: Sendable {
 
     @MainActor func run(
         _ input: Input, handler: @escaping CycleNode.Handler, on node: CycleNode,
-        deadline: ContinuousClock.Instant?
+        deadline: ContinuousClock.Instant?, step: ExecutionOwner.Step?
     ) async -> Result<Input.Answer, any Error> {
+        var waiting = false
         let setup = Task { [self] in
             do {
                 try await node.waitForAdmission()
@@ -155,7 +156,9 @@ private final class RequestContext<Input: Request>: Sendable {
                     if let deadline, deadline <= .now { throw Timeout() }
                     try await handler(PendingRequest(input, self))
                 }
-                answers.prepared()
+                if answers.prepared(), let step {
+                    waiting = step.progress?.beginWaiting(step.id) == true
+                }
             } catch {
                 answers.withdraw(error)
             }
@@ -167,6 +170,7 @@ private final class RequestContext<Input: Request>: Sendable {
             }
         }
         let reply = await answers.result()
+        if waiting, let step { step.progress?.endWaiting(step.id) }
         timer?.cancel()
         let outcome: Outcome
         switch reply {
@@ -193,6 +197,8 @@ extension Execution {
     ///
     /// Call a local service directly when the feature already owns it. A request
     /// delegates to a provider and throws `RequestError.unhandled` if none exists.
+    /// A step reports ``StepProgress/Phase/waiting`` if setup returns with an
+    /// outstanding request. The wait ends before request cleanup runs.
     /// Cancelling the caller withdraws the pending request and joins cleanup.
     public func request<R: Request>(_ input: R, timeout: Duration? = nil) async throws -> R.Answer {
         guard !node.closed else { throw CancellationReason.parentStopped }
@@ -206,10 +212,11 @@ extension Execution {
             span?.finish(.init(error))
             throw error
         }
-        let context = RequestContext<R>(owner: .request(on: node.id))
+        let (owner, step) = ExecutionOwner.request(on: node.id)
+        let context = RequestContext<R>(owner: owner)
         return try await withTaskCancellationHandler {
             let task = node.launchRequest(withdraw: { context.answers.withdraw($0) }) { [node] in
-                let reply = await context.run(input, handler: handler, on: node, deadline: deadline)
+                let reply = await context.run(input, handler: handler, on: node, deadline: deadline, step: step)
                 switch reply {
                 case .success: span?.finish(.succeeded)
                 case .failure(let error): span?.finish(.init(error))

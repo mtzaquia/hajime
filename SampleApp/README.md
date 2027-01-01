@@ -11,7 +11,10 @@ concurrently. See [reusable steps](../docs/plans.md#reuse-steps).
 
 The plan rows read the resident's observable [`startupProgress`](../docs/progress.md#track-work).
 The trace subscribes to `progress` to record each transition. The lab gives
-each step a unique name so it can match the step to its row.
+each step a unique name so it can match the step to its row. The rows and
+trace support [`.waiting`](../docs/progress.md#recognize-a-request-waiting-for-an-answer)
+for steps that call `request`. The lab's unlock prompt uses an ephemeral
+with `Awaiting`, so it waits for an event instead.
 
 ## Compare lifetimes
 

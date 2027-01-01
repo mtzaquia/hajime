@@ -26,13 +26,17 @@ import Observation
 /// Latest phase of one occurrence of a named operation, local to its execution.
 public struct StepProgress: Identifiable, Sendable {
     public enum Phase: Sendable {
-        case skipped, running, continuing, succeeded
+        case skipped, running
+        /// At least one request from this step finished setup and still needs an answer.
+        /// After a background budget expires, ``continuing`` takes precedence.
+        case waiting
+        case continuing, succeeded
         case failed(Failure)
         case cancelled
-        /// True for skips, success, failure or cancellation. Continuing work is still active.
+        /// True for skips, success, failure or cancellation.
         public var isTerminal: Bool {
             switch self {
-            case .running, .continuing: false
+            case .running, .waiting, .continuing: false
             default: true
             }
         }
@@ -81,6 +85,7 @@ public struct StepProgress: Identifiable, Sendable {
     private var order: [UUID] = []
     private var latest: [UUID: StepProgress] = [:]
     private var active: [UUID: Budget] = [:]
+    private var waiting: [UUID: Int] = [:]
     private let updates = Updates<StepProgress>()
     private let countRevision = Revision()
     private var snapshotRevision: Revision?
@@ -113,11 +118,12 @@ public struct StepProgress: Identifiable, Sendable {
     func report(_ id: UUID, _ name: String, _ phase: StepProgress.Phase, nonFatal: Bool = false) {
         let step = StepProgress(id: id, name: name, phase: phase, isNonFatalFailure: nonFatal)
         if latest.updateValue(step, forKey: id) == nil { order.append(id) }
-        if phase.isTerminal { active[id] = nil }
-        updates.send(step)
-        if let snapshotRevision {
-            ExecutionOwner.observing { snapshotRevision.publish() }
+        if phase.isTerminal {
+            active[id] = nil
+            waiting[id] = nil
         }
+        updates.send(step)
+        snapshotRevision?.publish()
     }
 
     func begin(_ id: UUID, _ name: String, _ budget: Budget?) {
@@ -126,10 +132,42 @@ public struct StepProgress: Identifiable, Sendable {
         if budget.released { report(id, name, .continuing) } else { active[id] = budget }
     }
 
+    private func stepForRequest(_ id: UUID) -> StepProgress? {
+        // The request can reach the main actor before the budget's timer.
+        if let budget = active[id], budget.released {
+            released(budget)
+            return nil
+        }
+        // An inherited task can outlive the step that started it.
+        guard let step = latest[id] else { return nil }
+        switch step.phase {
+        case .running, .waiting: return step
+        default: return nil
+        }
+    }
+
+    func beginWaiting(_ id: UUID) -> Bool {
+        guard let step = stepForRequest(id) else { return false }
+        waiting[id, default: 0] += 1
+        if waiting[id] == 1 { report(id, step.name, .waiting) }
+        return true
+    }
+
+    func endWaiting(_ id: UUID) {
+        guard let step = stepForRequest(id), let count = waiting[id] else { return }
+        if count > 1 {
+            waiting[id] = count - 1
+        } else {
+            waiting[id] = nil
+            report(id, step.name, .running)
+        }
+    }
+
     func released(_ budget: Budget) {
         for (id, group) in active where group === budget {
-            report(id, latest[id]!.name, .continuing)
             active[id] = nil
+            waiting[id] = nil
+            report(id, latest[id]!.name, .continuing)
         }
     }
 
