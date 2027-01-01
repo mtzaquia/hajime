@@ -29,7 +29,7 @@ inside a step already runs as part of that step.
 | Run a finite operation with its own lifetime | [`spawn` an `Ephemeral`](docs/ownership.md) | Keep a transfer alive after its screen closes. Await its `value` from another screen. |
 | Ask a registered provider for one answer | [`request`](docs/events.md#request-an-answer) | Ask the native app to present an unlock screen. |
 | Deliver something that happened | [`send` and `.on`](docs/events.md#send-an-event) | Let a temporary SDK session see a foreground event and pass it on. |
-| Keep the newest pending link | [`send(_:policy:)` and `.handle(when:)`](docs/events.md#keep-the-latest-link) | Open the account when the window and session are ready together. |
+| Keep the newest pending link | [`send(link, policy: .supersede)` and `.handle(when:)`](docs/events.md#keep-the-latest-link) | Open the account when the window and session are ready together. |
 | Continue a specific operation when an event matches | [`Awaiting` inside an ephemeral](docs/scenarios.md#link-an-account) | Accept the return URL for this transfer and finish it once. |
 
 **What if the caller goes away?** Cancelling a task awaiting a request

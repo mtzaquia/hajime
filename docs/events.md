@@ -56,19 +56,24 @@ The SDK sees the event first and passes it to session analytics.
 After `transfer.value` returns, only analytics sees the next event.
 The transfer's `Awaiting` matcher still accepts only `BankReturn`.
 
-Each definition can register at most one `.on` per event type. Matching uses the exact
-runtime type. The decision runs synchronously on the main actor.
+Each definition can register at most one `.on` per exact runtime type.
+The handler decides synchronously on the main actor. **A claim ends routing.**
+Once claimed, the event cannot be superseded or replayed, even if its work
+has yet to start.
 
-| Decision | Result |
-| --- | --- |
-| `.handled` | Consume immediately |
-| `.handle { owner in … }` | Claim immediately, then run owned work |
-| `.handle(when: app[ready: Session.self]) { owner, session in … }` | Wait to claim until the receiver and session are ready together |
-| `.passed` | Continue immediately |
-| `.pass { owner in … }` | Run owned work before continuing |
+| Response | When does it claim the event? | What happens next? |
+| --- | --- | --- |
+| `.handled` | Immediately | Delivery ends. |
+| `.handle { owner in … }` | Immediately | Hajime schedules the work. |
+| `.handle(when: …) { owner, session in … }` | When the receiver and session are ready together | The body starts in the same main-actor turn. |
+| `.passed` | Never | The next recipient can try immediately. |
+| `.pass { owner in … }` | Never | Routing waits for the work to finish. |
 
-A trailing closure runs as owned async work. Hajime logs errors by type.
-A failed pass continues if its owner survives. With ordinary sends, stopping that work ends the route.
+The receiving execution owns the work. Hajime logs errors by type.
+If a pass throws, routing continues if its owner survives and the event is
+still pending. With ordinary sends, stopping the owner during a pass ends the route.
+Superseding an event during `.pass { … }` ends further delivery and lets
+the work already in progress finish.
 
 `send` returns `Void`. Delivery can continue after it returns, so put
 fallback navigation in the root handler. To check whether a specific
@@ -85,22 +90,25 @@ operation has accepted an answer, [observe that execution](scenarios.md#observe-
    can consume the event, so an ancestor is never guaranteed to see it.
 
 Within each group, Hajime visits newer sibling subtrees first and descendants
-before their parents. Ordinary delivery uses a snapshot. A child created by
-a handler joins future routes. An initializing resident on the route holds
-delivery until ready. If it stops before claiming the event, routing continues
-along the original snapshot. Its replacement does not inherit the queue.
+before their parents. An initializing resident holds delivery until ready.
+
+Plain `send(event)` uses `.automatic`. Ordinary handlers follow a snapshot
+of the route. If a child stops while the event is queued, routing continues
+along the original snapshot. A replacement joins future routes. If nobody
+claims the event, Hajime discards it.
 
 Reentrant sends through the same entry point join its queue in order. Separate
 events can finish their asynchronous work in a different order.
 
 ## Keep the latest link
 
-Send a navigation event through the execution that survives a lock. Use
-`.supersede` when a newer link should replace a pending one. Put the
-session requirement in the receiving window's handler.
+Use `.supersede` to **keep a link even before the first window exists**.
+Send it through the execution that survives a lock. The sender keeps one
+unclaimed event per exact runtime type across startup, failure and receiver
+replacement. Stopping the sender clears its pending events.
 
 ```swift
-enum Link: Sendable { case account }
+enum Link: Sendable { case account, settings }
 
 struct Window: Resident {
     let app: Execution<Application>
@@ -123,28 +131,38 @@ func receive(_ link: Link, entry: Execution<Entry>) {
 
 Here the [entry root](bootstrap.md#wait-for-two-residents) owns the window
 and a separate [application root](../README.md#five-minute-start) owns the session.
-The entry needs no handler. Normal matching and handler order still apply.
-A root fallback that returns `.handled` claims the link, even before a window
-exists. Return `.passed` to keep it available for a future handler.
+The entry needs no handler.
 
-- **Before a claim**, the sender keeps one pending event per exact runtime type.
-  Another `.supersede` send of that type through the same execution replaces it.
-  Ordinary sends stay independent. The new event gets a fresh decision, so
-  different links can require different residents.
-- **While starting**, a resident queues delivery. If the window is missing,
-  fails or gets replaced, the event stays with the sender. A new window gets
-  its own decision when ready. A handler that already passed gets no repeat
-  offer. Stopping the sender clears its pending events.
-- **While waiting**, only this event pauses. Other events, including unlock
-  callbacks, still follow their own routes. Pass multiple `[ready:]` lookups
-  separated by commas to receive their typed handles in argument order.
-  A missing or replaced dependency waits for the next attempt. If its parent
-  stops or Hajime detects a dependency cycle, Hajime drops the event and
-  logs it as unhandled. It does not pass to a fallback.
-- **At delivery**, Hajime checks readiness, claims the event and enters the
-  conditional body in one main-actor turn. Put presentation there. After a
-  suspension, check access again. New links leave claimed work alone.
-  Replacing the receiver cancels its work without replaying the event.
+Suppose `entry` receives `.account` followed by `.settings`, both sent with
+`.supersede`. The two cases share the same event type, `Link`.
+
+- If both arrive while the app is locked, only `.settings` opens when the
+  window and session are ready.
+- If `.settings` arrives after the window claims `.account`, both links are
+  delivered. The second link leaves the first presentation running.
+
+### What happens while a link is pending
+
+- **Replacement happens before routing the new event.** Even if an `Awaiting`
+  matcher consumes the new link, the older pending link is gone. Plain sends,
+  other event types and sends through other executions are independent.
+- **Normal routing still applies.** A root fallback that returns `.handled`
+  claims the link even when no window exists. Return `.passed` to leave it
+  pending. A handler that passed sees that event only once.
+- **Only the pending link waits.** Unlock callbacks keep flowing. If the
+  window is replaced while starting or waiting for the session, the next
+  ready window makes its own decision. A new link also gets a fresh `.on`
+  decision and can choose different requirements.
+- **Presentation starts with both residents ready.** Hajime checks readiness,
+  claims the link and enters the conditional body in one main-actor turn.
+  Recheck access after suspending. Replacing the window after the claim
+  cancels its work without replaying the link.
+
+To wait for more residents, pass multiple `[ready:]` lookups separated by
+commas. The body receives their handles in argument order. If a dependency
+fails or is replaced, the wait follows the next attempt. If its parent stops
+or Hajime detects a dependency cycle, Hajime drops the event and logs it as
+unhandled. No fallback runs.
 
 Use a dedicated `Sendable` event type. A main-actor navigation enum can be
 declared `@MainActor` when its routes belong to the main actor. Keep payment

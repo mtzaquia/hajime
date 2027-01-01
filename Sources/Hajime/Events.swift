@@ -23,11 +23,20 @@
 import Foundation
 import os
 
-/// How an execution routes an event that nobody has claimed.
+/// How long the sending execution keeps an unclaimed event.
 public enum EventPolicy: Sendable {
-    /// Follow the original route once, including any startup queues.
+    /// Follow the original route once, then discard the event if nobody claims it.
     case automatic
-    /// Keep the latest unclaimed event of this exact type at the sending execution.
+
+    /// Keep the latest unclaimed event even when no receiver exists yet.
+    ///
+    /// A new `.supersede` send replaces the pending event of the same exact
+    /// runtime type on this execution before routing the new event. Ordinary
+    /// sends and sends through other executions are independent.
+    ///
+    /// The event stays pending through receiver startup, failure, replacement
+    /// and a `.handle(when:)` wait. Stopping the sender discards it. Once a
+    /// receiver claims the event, later sends leave its work alone.
     case supersede
 }
 
@@ -41,7 +50,10 @@ public struct EventResponse<C: Cycle>: Sendable {
     /// Claim the event immediately.
     public static var handled: Self { Self(decision: .handle, work: nil) }
 
-    /// Claim the event and schedule owned work. Later events may overlap.
+    /// Claim the event immediately, before the scheduled work begins.
+    ///
+    /// Even two consecutive `.supersede` sends can each start work if the
+    /// handler claims both events synchronously.
     public static func handle(
         _ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void
     ) -> Self {
@@ -50,10 +62,13 @@ public struct EventResponse<C: Cycle>: Sendable {
 
     /// Pause this event until the receiver and a selected resident are ready together.
     ///
-    /// Pass each parent's `[ready:]` lookup directly. The main-actor body receives
-    /// the owner followed by the resolved children in argument order. Hajime claims
-    /// the event immediately before entering the body. Recheck after suspending.
-    /// A dependency parent stopping or a dependency cycle ends delivery as unhandled.
+    /// Pass the parent's `[ready:]` lookup directly. The event stays unclaimed
+    /// while waiting, so a newer event can replace it under ``EventPolicy/supersede``.
+    /// Hajime checks readiness, claims the event and enters the body in one
+    /// main-actor turn. Recheck readiness after suspending.
+    ///
+    /// If the dependency's parent stops or Hajime detects a dependency cycle,
+    /// Hajime drops the event and logs it as unhandled.
     @MainActor public static func handle<P: Cycle, Child: Resident>(
         when dependency: (Execution<P>, Child.Type),
         body: @escaping @MainActor @Sendable (Execution<C>, Execution<Child>) async throws -> Void
@@ -61,8 +76,11 @@ public struct EventResponse<C: Cycle>: Sendable {
         conditional((dependency.0.node, dependency.1), body: body)
     }
 
-    /// Wait for several residents together. The body receives the owner and
-    /// each ready child in lookup order, even across separate roots.
+    /// Keep this event unclaimed until the receiver and all selected residents are ready together.
+    ///
+    /// Hajime claims the event immediately before entering the main-actor body.
+    /// The body receives the owner and each ready child in lookup order, even
+    /// across separate roots. Recheck readiness after suspending.
     @MainActor public static func handle<P: Cycle, First: Resident, each Parent: Cycle, each Child: Resident>(
         when first: (Execution<P>, First.Type), _ rest: repeat (Execution<each Parent>, (each Child).Type),
         body: @escaping @MainActor @Sendable (
@@ -90,10 +108,12 @@ public struct EventResponse<C: Cycle>: Sendable {
         }
     }
 
-    /// Continue synchronously along the current route.
+    /// Let the next recipient try the event immediately without claiming it.
     public static var passed: Self { Self(decision: .pass, work: nil) }
 
-    /// Continue after the work returns, provided the owner survives.
+    /// Run owned work without claiming the event, then continue if the owner survives.
+    ///
+    /// Superseding the event ends further delivery. Work already running continues.
     public static func pass(_ body: @escaping @isolated(any) @Sendable (Execution<C>) async throws -> Void) -> Self {
         Self(decision: .pass) { owner, _ in try await body(owner) }
     }
@@ -130,9 +150,14 @@ extension Execution {
         send(event, policy: .automatic)
     }
 
-    /// With `.supersede`, this execution holds the newest unclaimed event of
-    /// its exact type across child absence, failure and replacement. Stopping
-    /// this execution discards it. Ordinary sends are independent.
+    /// Send an event through this subtree using the selected delivery policy.
+    ///
+    /// Use ``EventPolicy/supersede`` on the execution that survives receiver
+    /// replacement. For example, `entry.send(link, policy: .supersede)` keeps
+    /// the latest pending link even before the first window starts. A new
+    /// window can claim it if the previous window stops before delivery.
+    ///
+    /// ``EventPolicy/automatic`` behaves like ``send(_:)``.
     public func send<E: Sendable>(_ event: E, policy: EventPolicy) {
         node.admit(event, policy: policy)
     }
